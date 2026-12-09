@@ -356,8 +356,8 @@ int main(int argc, char* argv[]) {
 
         ServerConfig config = parseArgs(argc, argv);
 
-        std::cout << "jota-transcriber" << std::endl;
-        std::cout << "────────────────" << std::endl;
+        std::cout << "fogar-transcriber" << std::endl;
+        std::cout << "─────────────────" << std::endl;
 
         bool use_ssl    = !config.cert_path.empty() && !config.key_path.empty();
 

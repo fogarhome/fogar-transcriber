@@ -1,33 +1,33 @@
 # Build Stage
 #
-# ⚠️  AVISO DE COMPATIBILIDAD CUDA — NO ACTUALIZAR A 12.3+ ⚠️
+# ⚠️  CUDA COMPATIBILITY WARNING — DO NOT UPGRADE TO 12.3+ ⚠️
 #
-# Este Dockerfile usa CUDA 12.2 explícitamente. Es la última versión del toolkit
-# NVIDIA compatible con GPUs de arquitectura Pascal (compute capability 6.1).
+# This Dockerfile deliberately uses CUDA 12.2. It is the last NVIDIA toolkit
+# version compatible with Pascal-architecture GPUs (compute capability 6.1).
 #
-# GPUs afectadas: GTX 1060, GTX 1050 Ti, Tesla P4/P40/P100, Quadro Pxxxx, etc.
+# Affected GPUs: GTX 1060, GTX 1050 Ti, Tesla P4/P40/P100, Quadro Pxxxx, etc.
 #
-# A partir de CUDA 12.3, NVIDIA incluyó soporte para "forward compatibility" que
-# requiere GPUs con compute capability ≥9.0 (Ampere o superior). Las GPUs Pascal
-# no son compatibles y fallan con:
+# Starting with CUDA 12.3, NVIDIA introduced "forward compatibility" support that
+# requires GPUs with compute capability ≥9.0 (Ampere or newer). Pascal GPUs are
+# not compatible and fail with:
 #
 #   ggml_cuda_init: failed to initialize CUDA:
 #   forward compatibility was attempted on non supported HW
 #
-# Más información:
-#   - PR original: https://github.com/Jota-project/jota-transcriber/pull/63
-#   - NVIDIA CUDA 12.2 Release Notes: compatible con Pascal
-#   - NVIDIA CUDA 12.3+ Release Notes: requiere Ampere o superior
+# More information:
+#   - Original PR: https://github.com/fogarhome/fogar-transcriber/pull/63
+#   - NVIDIA CUDA 12.2 Release Notes: Pascal compatible
+#   - NVIDIA CUDA 12.3+ Release Notes: requires Ampere or newer
 #
-# AVISO: Dependabot está configurado para IGNORAR nvidia/cuda. Si necesitas
-# actualizar por alguna razón, verifica primero la compatibilidad en:
-#   https://github.com/Jota-project/jota-transcriber/pull/63
+# NOTE: Dependabot is configured to IGNORE nvidia/cuda. If you need to upgrade
+# for any reason, check compatibility first at:
+#   https://github.com/fogarhome/fogar-transcriber/pull/63
 #
 FROM nvidia/cuda:12.2.0-devel-ubuntu22.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Instalamos dependencias de compilación
+# Install build dependencies
 RUN apt-get update && apt-get install -y \
     build-essential \
     cmake \
@@ -43,14 +43,15 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
-# Stubs de CUDA driver necesarios para linkar libggml-cuda
+# CUDA driver stubs needed to link libggml-cuda
 ENV LIBRARY_PATH="/usr/local/cuda/lib64/stubs:${LIBRARY_PATH}"
 
-# ── Fase A: whisper.cpp + dependencias externas ────────────────────────────
-# Esta capa solo se invalida cuando cambia third_party/ o CMakeLists.txt.
-# Configura con BUILD_SERVER=ON para que FetchContent descargue nlohmann/json
-# aquí (cmake no verifica existencia de .cpp al configurar, solo al compilar).
-# Boost y OpenSSL ya están instalados arriba — los find_package pasan sin error.
+# ── Stage A: whisper.cpp + external dependencies ───────────────────────────
+# This layer is only invalidated when third_party/ or CMakeLists.txt changes.
+# Configure with BUILD_SERVER=ON so FetchContent downloads nlohmann/json
+# here (cmake does not check that .cpp files exist at configure time, only at
+# build time). Boost and OpenSSL are already installed above, so find_package
+# succeeds.
 COPY third_party/ third_party/
 COPY CMakeLists.txt .
 # CMake checks that sources exist at configure time; create empty stubs so
@@ -80,10 +81,10 @@ RUN cmake -B build \
     -DGGML_CUDA=1 \
     -DCMAKE_CUDA_ARCHITECTURES=61
 
-# Compila whisper + ggml (incluye kernels CUDA — la parte lenta).
+# Build whisper + ggml (includes the CUDA kernels — the slow part).
 RUN cmake --build build --target whisper -j2
 
-# ── Fase B: código del servidor ────────────────────────────────────────────
+# ── Stage B: server code ───────────────────────────────────────────────────
 # Only invalidated when src/ changes.
 # cmake detects that whisper/ggml are already built and skips them.
 COPY src/ src/
@@ -93,16 +94,16 @@ RUN cmake -B build \
     -DBUILD_TESTS=OFF \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_CUDA=1
-RUN cmake --build build --target jota-transcriber -j2
+RUN cmake --build build --target fogar-transcriber -j2
 
 # Runtime Stage
-# ⚠️  Mismo aviso de compatibilidad CUDA que en Build Stage (arriba).
-# Usar siempre nvidia/cuda:12.2.0-runtime-ubuntu22.04 — NO actualizar.
+# ⚠️  Same CUDA compatibility warning as in the Build Stage (above).
+# Always use nvidia/cuda:12.2.0-runtime-ubuntu22.04 — do NOT upgrade.
 FROM nvidia/cuda:12.2.0-runtime-ubuntu22.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Librerías de ejecución esenciales
+# Essential runtime libraries
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-system1.74.0 \
     libboost-thread1.74.0 \
@@ -119,7 +120,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Binary and helper scripts
-COPY --from=builder /app/build/jota-transcriber /app/jota-transcriber
+COPY --from=builder /app/build/fogar-transcriber /app/fogar-transcriber
 COPY scripts/generate_certs.sh /app/generate_certs.sh
 
 RUN mkdir -p /app/models && chown -R appuser:appuser /app
@@ -127,4 +128,4 @@ USER appuser
 
 EXPOSE 8003
 
-CMD ["./jota-transcriber"]
+CMD ["./fogar-transcriber"]
