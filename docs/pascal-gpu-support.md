@@ -1,7 +1,7 @@
 # Compatibilidad con GPUs Pascal
 
 > ⚠️ **Última actualización:** 2026-07-09  
-> **PR de referencia:** [#63](https://github.com/Jota-project/jota-transcriber/pull/63)
+> **PR de referencia:** [#63](https://github.com/fogarhome/fogar-transcriber/pull/63)
 
 ---
 

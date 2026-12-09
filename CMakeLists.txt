@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(jota-transcriber)
+project(fogar-transcriber)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,7 +40,7 @@ if(BUILD_SERVER)
     )
     FetchContent_MakeAvailable(json)
 
-    add_executable(jota-transcriber
+    add_executable(fogar-transcriber
         src/server.cpp
         src/server/SessionHandler.cpp
         src/server/StreamingSession.cpp
@@ -57,14 +57,14 @@ if(BUILD_SERVER)
         src/server/handlers/HandleTranscribe.cpp
     )
 
-    target_include_directories(jota-transcriber PRIVATE
+    target_include_directories(fogar-transcriber PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/json/include
         ${Boost_INCLUDE_DIRS}
         ${LIBAV_INCLUDE_DIRS}
     )
 
-    target_link_libraries(jota-transcriber PRIVATE
+    target_link_libraries(fogar-transcriber PRIVATE
         whisper
         Boost::boost
         pthread
