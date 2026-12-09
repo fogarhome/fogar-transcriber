@@ -82,7 +82,7 @@ cd third_party/whisper.cpp/models
   --trusted-proxy-hosts jota-gateway --trusted-proxy-refresh-sec 30
 
 # Generate self-signed certs for development
-./generate_certs.sh
+./scripts/generate_certs.sh
 ```
 
 > **Note on auth:** the only auth mode is a per-service static `AUTH_TOKEN` (`--auth-token`). The old external auth API (`AUTH_API_*` variables, `--auth-api-*` flags) was removed; the server refuses to start if any `AUTH_API_*` variable is still set. Leaving `AUTH_TOKEN` empty disables authentication entirely — every token is accepted. Only rely on this when network placement already restricts who can reach the port (e.g. `network_mode: host` with no public bind, or a firewalled internal network).
