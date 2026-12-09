@@ -225,7 +225,8 @@ StreamingWhisperEngine::TranscribeResult StreamingWhisperEngine::transcribeSlidi
                     size_t samples_to_erase = vad_gate_
                         ? static_cast<size_t>(vad_gate_->toOriginalSamples(commit_t1))
                         : static_cast<size_t>(commit_t1) * 160;
-                    Log::debug("Committing " + std::to_string(samples_to_erase) + " samples: '" + res.committed_text + "'");
+                    Log::debug("Committing " + std::to_string(samples_to_erase) + " samples (len=" +
+                               std::to_string(res.committed_text.length()) + ")");
                     if (samples_to_erase < audio_buffer_.size()) {
                         audio_buffer_.erase(audio_buffer_.begin(),
                                             audio_buffer_.begin() + samples_to_erase);
@@ -236,7 +237,7 @@ StreamingWhisperEngine::TranscribeResult StreamingWhisperEngine::transcribeSlidi
                     // force_commit is only called from handleEnd(), which runs after
                     // stopFlushLoop() has joined the flush thread — no concurrent
                     // processAudioChunk() at this point, so clear() is safe.
-                    Log::debug("Force commit, clearing buffer: '" + res.committed_text + "'");
+                    Log::debug("Force commit, clearing buffer (len=" + std::to_string(res.committed_text.length()) + ")");
                     audio_buffer_.clear();
                 }
             }
@@ -252,7 +253,7 @@ StreamingWhisperEngine::TranscribeResult StreamingWhisperEngine::transcribeSlidi
         if (text) res.partial_text += text;
     }
 
-    Log::debug("Partial (n_seg=" + std::to_string(n_segments) + "): '" + res.partial_text + "'");
+    Log::debug("Partial (n_seg=" + std::to_string(n_segments) + ", len=" + std::to_string(res.partial_text.length()) + ")");
 
     return res;
 }

@@ -50,6 +50,11 @@ public:
         ws_.write(net::buffer(msg.dump()));
     }
 
+    void sendText(const std::string& raw) {
+        ws_.text(true);
+        ws_.write(net::buffer(raw));
+    }
+
     void sendBinary(const std::vector<unsigned char>& data) {
         ws_.binary(true);
         ws_.write(net::buffer(data));
@@ -202,6 +207,44 @@ TEST_F(StreamingSessionTest, ConfigWithInvalidToken) {
     auto msg = client.recvJson();
     EXPECT_EQ(msg["type"], "error");
     EXPECT_EQ(msg["code"], "AUTH_FAILED");
+}
+
+// Logs must never contain any part of a client token (accepted or rejected).
+// The fixture's accepted token is "valid-token"; the old maskKey() logged "valid-...".
+TEST_F(StreamingSessionTest, LogsNeverContainTokenFragments) {
+    auto port = startServer(true);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    {
+        auto rejected = connect(port);
+        rejected.sendJson({{"type", "config"}, {"token", "zq9wrong-token"}});
+        EXPECT_EQ(rejected.recvJson()["code"], "AUTH_FAILED");
+    }
+    {
+        auto accepted = connect(port);
+        accepted.sendJson({{"type", "config"}, {"token", "valid-token"}});
+        EXPECT_EQ(accepted.recvJson()["type"], "ready");
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("Auth passed"), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("valid-"), std::string::npos) << logs;
+}
+
+// A malformed config must not leak the token through the JSON parser's error text,
+// which echoes the bytes it last read.
+TEST_F(StreamingSessionTest, ParseErrorLogDoesNotEchoInput) {
+    auto port = startServer(true);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    {
+        auto client = connect(port);
+        client.sendText(std::string("{\"type\":\"config\",\"token\":\"zq9wleak") + '\x01');
+        EXPECT_EQ(client.recvJson()["code"], "PARSE_ERROR");
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("JSON parse error"), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
 }
 
 TEST_F(StreamingSessionTest, ValidConfigReturnsReady) {
@@ -513,6 +556,42 @@ TEST_F(StreamingSessionTest, FlowControlResumeAfterRealDrainAndCounterResetsNext
     }
     ASSERT_FALSE(second_warning.is_null()) << "Expected a warning in the second episode";
     EXPECT_EQ(second_warning["dropped_chunks"], 10);
+}
+
+// Transcripts are personal data: they reach the client but never the logs
+// (partials, commits and the final text are logged by length only).
+TEST_F(StreamingSessionTest, LogsNeverContainTranscriptText) {
+    const std::string wav = std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/samples/jfk.wav";
+    const std::string real_model = std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/models/ggml-base.bin";
+    if (!std::filesystem::exists(wav) || !std::filesystem::exists(real_model)) {
+        GTEST_SKIP() << "jfk.wav or real model not found";
+    }
+    std::vector<float> speech = loadWavMono16k(wav);
+    ASSERT_FALSE(speech.empty());
+
+    auto port = startServer(false, 30, real_model);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    std::string final_text;
+    {
+        auto client = connect(port);
+        client.sendJson({{"type", "config"}, {"language", "en"}});
+        EXPECT_EQ(client.recvJson()["type"], "ready");
+        client.sendBinary(toBytes(speech));
+        client.sendJson({{"type", "end"}});
+        for (int i = 0; i < 50; ++i) {
+            auto msg = client.recvJson();
+            if (msg.contains("is_final") && msg["is_final"].get<bool>()) {
+                final_text = msg["text"];
+                break;
+            }
+        }
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    ASSERT_NE(final_text.find("country"), std::string::npos) << "expected a real transcript, got: " << final_text;
+    EXPECT_NE(logs.find("Final transcription (len="), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("country"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("Americans"), std::string::npos) << logs;
 }
 
 TEST_F(StreamingSessionTest, DoubleConfig) {

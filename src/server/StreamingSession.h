@@ -263,7 +263,8 @@ private:
             }
         }
         catch (json::parse_error& e) {
-            Log::warn(std::string("JSON parse error: ") + e.what(), session_id_);
+            // e.what() echoes the bytes it last read (possibly a token): log only id and position.
+            Log::warn("JSON parse error (id=" + std::to_string(e.id) + ", byte=" + std::to_string(e.byte) + ")", session_id_);
             sendError("Invalid JSON: " + std::string(e.what()), "PARSE_ERROR");
         }
     }
@@ -340,17 +341,16 @@ private:
                     return;
                 }
 
+                // Never log any part of the token.
                 std::string token = msg["token"];
-                Log::debug("Validating token: " + Log::maskKey(token), session_id_);
-
                 if (!auth_manager_->validate(token)) {
-                    Log::warn("Auth failed: token rejected (key=" + Log::maskKey(token) + ")", session_id_);
+                    Log::warn("Auth failed: token rejected", session_id_);
                     sendError("Invalid token", "AUTH_FAILED");
                     ws_.close(websocket::close_code::policy_error);
                     return;
                 }
 
-                Log::info("Auth passed (key=" + Log::maskKey(token) + ")", session_id_);
+                Log::info("Auth passed", session_id_);
             }
 
             if (msg.contains("language")) {
@@ -457,7 +457,8 @@ private:
             final_text = full_transcription_;
         }
 
-        Log::info("Final transcription: \"" + final_text + "\"", session_id_);
+        // Transcripts are personal data: log only their size.
+        Log::info("Final transcription (len=" + std::to_string(final_text.length()) + ")", session_id_);
         json msg = {
             {"type", "transcription"},
             {"text", final_text},
@@ -683,8 +684,7 @@ private:
                     full_transcription_ += res.committed_text;
                 } else {
                     Log::warn("Dropping hallucinated commit (len=" +
-                              std::to_string(res.committed_text.length()) + "): '" +
-                              res.committed_text.substr(0, 80) + "'", session_id_);
+                              std::to_string(res.committed_text.length()) + ")", session_id_);
                 }
                 last_transcribed_size_ = engine_->getBufferSize();
             } else {
