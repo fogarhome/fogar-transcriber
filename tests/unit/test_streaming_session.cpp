@@ -6,7 +6,6 @@
 #include <nlohmann/json.hpp>
 #include "server/StreamingSession.h"
 #include "server/AuthManager.h"
-#include "auth/ApiAuthConfig.h"
 #include "server/SessionTracker.h"
 #include "whisper/ModelCache.h"
 #include "whisper/InferenceLimiter.h"
@@ -117,12 +116,7 @@ protected:
         acceptor_ = std::make_unique<tcp::acceptor>(ioc_, endpoint);
         uint16_t port = acceptor_->local_endpoint().port();
 
-        ApiAuthConfig auth_cfg;
-        if (require_auth) {
-            auth_cfg.api_base_url = "http://fake-auth";
-            auth_cfg.static_token = "valid-token";
-        }
-        auto auth_manager = std::make_shared<AuthManager>(auth_cfg);
+        auto auth_manager = std::make_shared<AuthManager>(require_auth ? "valid-token" : "");
 
         doAccept(auth_manager, session_timeout_sec, model_path_override);
 

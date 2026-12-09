@@ -75,12 +75,6 @@ cd third_party/whisper.cpp/models
   --whisper-beam-size 5 \
   --whisper-threads 4
 
-# With external auth API (validates tokens against your own backend)
-./build/jota-transcriber \
-  --model /path/to/ggml-small.bin \
-  --auth-api-url http://auth-service:8080/validate \
-  --auth-api-secret API_SECRET
-
 # With a trusted gateway proxy (exempt from the per-IP cap — see below)
 ./build/jota-transcriber \
   --model /path/to/ggml-small.bin \
@@ -91,7 +85,7 @@ cd third_party/whisper.cpp/models
 ./generate_certs.sh
 ```
 
-> **Note on auth:** `AUTH_API_URL` was originally designed to point to `jota-db`. The recommended path forward is per-service `AUTH_TOKEN` (static), with `AUTH_API_URL` kept only for setups that still centralize auth via `jota-db`. The deprecation of `jota-db` as default auth backend is tracked in [`Jota-project/jota-gateway` issues](https://github.com/Jota-project/jota-gateway/issues). Leaving **both** `AUTH_TOKEN` and `AUTH_API_URL` empty disables authentication entirely — every token is accepted. Only rely on this when network placement already restricts who can reach the port (e.g. `network_mode: host` with no public bind, or a firewalled internal network).
+> **Note on auth:** the only auth mode is a per-service static `AUTH_TOKEN` (`--auth-token`). The old external auth API (`AUTH_API_*` variables, `--auth-api-*` flags) was removed; the server refuses to start if any `AUTH_API_*` variable is still set. Leaving `AUTH_TOKEN` empty disables authentication entirely — every token is accepted. Only rely on this when network placement already restricts who can reach the port (e.g. `network_mode: host` with no public bind, or a firewalled internal network).
 
 ### Run tests
 
@@ -122,10 +116,6 @@ Model files must be placed in `./models/` before starting (mounted at `/app/mode
 | `--cert FILE` | — | TLS certificate (enables WSS) |
 | `--key FILE` | — | TLS private key |
 | `--auth-token TOKEN` | — | Static token — constant-time comparison, no external API needed |
-| `--auth-api-url URL` | — | External auth API (takes precedence over `--auth-token`) |
-| `--auth-api-secret SECRET` | — | Bearer secret for the auth API |
-| `--auth-cache-ttl N` | `300` | Auth result cache TTL in seconds |
-| `--auth-api-timeout N` | `5` | Auth API request timeout in seconds |
 | `--max-connections N` | `8` | Global connection cap |
 | `--max-connections-per-ip N` | `2` | Per-IP connection cap |
 | `--trusted-proxy-hosts HOSTS` | — | CSV hostnames exempt from the per-IP cap (empty = disabled). See [Trusted Proxy Exemption](#trusted-proxy-exemption-per-ip-limit) |
@@ -159,7 +149,7 @@ All flags are also available as environment variables (see `.env.example`), **ex
 
 `--max-connections-per-ip` caps how many simultaneous sessions a single IP can hold, to stop one client from monopolizing the service. In production the only real client is often a single shared gateway process (e.g. `jota-gateway`) proxying many real users from one IP — which turns the per-IP cap into a de-facto global cap, independent of how many real users are active.
 
-`--trusted-proxy-hosts` exempts a configured gateway (identified by hostname, resolved via DNS) from the per-IP cap. This **only** widens the per-IP allowance — the global `--max-connections` cap and authentication (`--auth-token` / `--auth-api-url`) are never affected.
+`--trusted-proxy-hosts` exempts a configured gateway (identified by hostname, resolved via DNS) from the per-IP cap. This **only** widens the per-IP allowance — the global `--max-connections` cap and authentication (`--auth-token`) are never affected.
 
 **How it works:**
 - Configure one or more hostnames (not IPs), comma-separated. Empty (the default) = feature off, zero behavior change.
@@ -302,7 +292,7 @@ See [`clients/`](clients/) for a Python test client (file / mic / synthetic audi
 
 - **Status:** Maintained. Recent work (2026-05) focused on stability fixes — `ModelCache` RAII, `AudioDecoder` robustness, `InferenceLimiter` TOCTOU.
 - **Known issue:** race condition between `flushLoop` and `handleEnd` may emit duplicate `is_final` transcriptions. Fix is straightforward; see issue #27.
-- **Auth migration:** the default auth path will move from `jota-db` external API to per-service `AUTH_TOKEN` static. `AUTH_API_URL` will remain as an option.
+- **Auth:** per-service static `AUTH_TOKEN` only; the external auth API (`jota-db`) was removed.
 
 ---
 

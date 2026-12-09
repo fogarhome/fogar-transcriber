@@ -8,7 +8,6 @@
 #include "server/HttpRouter.h"
 #include "server/ConnectionLimiter.h"
 #include "server/AuthManager.h"
-#include "auth/ApiAuthConfig.h"
 #include "server/ServerConfig.h"
 #include <chrono>
 #include <thread>
@@ -58,10 +57,9 @@ TEST(SessionHandler, SlowHandlerSurvivesHandshakeTimeout) {
 
     HttpRouter router = buildSlowRouter(handler_delay);
     auto limiter = std::make_shared<ConnectionLimiter>(8, 2);
-    ApiAuthConfig auth_cfg; // handleSession() requires a non-null AuthManager;
-                             // the /slow route never consults it, so its
-                             // enabled/disabled state is irrelevant here
-    auto auth_manager = std::make_shared<AuthManager>(auth_cfg);
+    // handleSession() requires a non-null AuthManager; the /slow route never
+    // consults it, so its enabled/disabled state is irrelevant here
+    auto auth_manager = std::make_shared<AuthManager>("");
 
     std::thread server_thread([&]() {
         tcp::socket socket(ioc);
@@ -120,10 +118,9 @@ TEST(SessionHandler, WebSocketUpgradeSurvivesHandshakeTimeoutAfterHandoff) {
 
     HttpRouter router; // no HTTP routes registered — this request must fall through to WS upgrade
     auto limiter = std::make_shared<ConnectionLimiter>(8, 2);
-    ApiAuthConfig auth_cfg; // handleSession() requires a non-null AuthManager;
-                             // no "config" message is ever sent in this test,
-                             // so its enabled/disabled state is irrelevant
-    auto auth_manager = std::make_shared<AuthManager>(auth_cfg);
+    // handleSession() requires a non-null AuthManager; no "config" message is
+    // ever sent in this test, so its enabled/disabled state is irrelevant
+    auto auth_manager = std::make_shared<AuthManager>("");
 
     std::thread server_thread([&]() {
         tcp::socket socket(ioc);

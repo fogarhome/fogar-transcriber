@@ -16,11 +16,7 @@ struct ServerConfig {
     int handshake_timeout_sec = 10;     // seconds to complete TLS/HTTP-upgrade handshake before forcing the socket closed
 
     // Auth
-    std::string auth_token;             // static token (simple deployments, no API needed)
-    std::string auth_api_url;           // external auth API (takes precedence over auth_token)
-    std::string auth_api_secret;        // Authorization: Bearer <...>
-    int auth_cache_ttl = 300;           // seconds
-    int auth_api_timeout = 5;           // seconds
+    std::string auth_token;             // static token; empty = auth disabled
 
     int whisper_beam_size = 1;          // beam search size (1 = greedy, fastest for streaming)
     int whisper_threads = 4;            // threads per transcription
