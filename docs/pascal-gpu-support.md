@@ -1,74 +1,74 @@
-# Compatibilidad con GPUs Pascal
+# Pascal GPU compatibility
 
-> ⚠️ **Última actualización:** 2026-07-09  
-> **PR de referencia:** [#63](https://github.com/fogarhome/fogar-transcriber/pull/63)
-
----
-
-## Resumen
-
-Este proyecto usa **CUDA 12.2** como versión pinned del toolkit NVIDIA. No debe actualizarse a CUDA 12.3 o superior mientras se usen GPUs con arquitectura **Pascal**.
+> ⚠️ **Last updated:** 2026-07-09  
+> **Reference PR:** [#63](https://github.com/fogarhome/fogar-transcriber/pull/63)
 
 ---
 
-## GPUs afectadas (arquitectura Pascal, compute capability 6.1)
+## Summary
 
-| GPU | VRAM | Estado |
+This project pins the NVIDIA toolkit to **CUDA 12.2**. Do not upgrade to CUDA 12.3 or later while **Pascal**-architecture GPUs are in use.
+
+---
+
+## Affected GPUs (Pascal architecture, compute capability 6.1)
+
+| GPU | VRAM | Status |
 |---|---|---|
-| GTX 1060 | 3GB / 6GB | ✅ Soportada |
-| GTX 1050 Ti | 4GB | ✅ Soportada |
-| Tesla P4 | 8GB | ✅ Soportada |
-| Tesla P40 | 24GB | ✅ Soportada |
-| Tesla P100 | 12GB / 16GB | ✅ Soportada |
-| Quadro P4000 | 8GB | ✅ Soportada |
-| Quadro P5000 | 16GB | ✅ Soportada |
+| GTX 1060 | 3GB / 6GB | ✅ Supported |
+| GTX 1050 Ti | 4GB | ✅ Supported |
+| Tesla P4 | 8GB | ✅ Supported |
+| Tesla P40 | 24GB | ✅ Supported |
+| Tesla P100 | 12GB / 16GB | ✅ Supported |
+| Quadro P4000 | 8GB | ✅ Supported |
+| Quadro P5000 | 16GB | ✅ Supported |
 
 ---
 
-## Por qué CUDA 12.2 y no 12.8
+## Why CUDA 12.2 and not 12.8
 
-A partir de **CUDA 12.3**, NVIDIA incluyó soporte para *forward compatibility* — la capacidad de que un binario compilado para una arquitectura GPU más nueva se ejecute en una GPU más antigua. Esta feature requiere que la GPU física tenga compute capability **≥9.0** (Ampere o superior).
+Starting with **CUDA 12.3**, NVIDIA introduced *forward compatibility* — the ability to run a binary built for a newer GPU architecture on an older GPU. This feature requires the physical GPU to have compute capability **≥9.0** (Ampere or newer).
 
-Las GPUs Pascal (compute 6.1) **no soportan** esta característica, y cuando `ggml-cuda` intenta inicializarse con un toolkit 12.3+, falla con:
+Pascal GPUs (compute 6.1) **do not support** this feature, and when `ggml-cuda` tries to initialize with a 12.3+ toolkit, it fails with:
 
 ```
 ggml_cuda_init: failed to initialize CUDA:
 forward compatibility was attempted on non supported HW
 ```
 
-**CUDA 12.2** es la última versión del toolkit NVIDIA con soporte completo y estable para Pascal.
+**CUDA 12.2** is the last NVIDIA toolkit version with full, stable Pascal support.
 
 ---
 
-## Qué pasa si intentas actualizar CUDA
+## What happens if you upgrade CUDA
 
-1. **Dependabot** está configurado para ignorar PRs de `nvidia/cuda`. No debería generarte trabajo extra.
-2. Si actualizas manualmente a 12.3+, el contenedor **arrancará** pero Whisper **no usará la GPU** — volverá a CPU silenciosamente.
-3. El log mostrará el error de `forward compatibility` y la inferencia será lenta.
+1. **Dependabot** is configured to ignore `nvidia/cuda` PRs, so it should not create extra work for you.
+2. If you upgrade manually to 12.3+, the container will **start**, but Whisper will **not use the GPU** — it silently falls back to CPU.
+3. The log will show the `forward compatibility` error and inference will be slow.
 
 ---
 
-## Cómo verificar que la GPU se está usando
+## How to check that the GPU is being used
 
 ```bash
-# Durante una transcripción, mira la GPU:
+# During a transcription, watch the GPU:
 docker exec jota-transcriber nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader
 
-# Salida esperada (GPU activa):
+# Expected output (GPU active):
 # 1424 MiB, 100 %
 
-# Salida si está en CPU (NO usar):
+# Output when running on CPU (NOT what you want):
 # 2 MiB, 0 %
 ```
 
 ---
 
-## Por qué se usa `CMAKE_CUDA_ARCHITECTURES=61`
+## Why `CMAKE_CUDA_ARCHITECTURES=61` is used
 
-El Dockerfile compila `ggml-cuda` con `-DCMAKE_CUDA_ARCHITECTURES=61`, donde `61` = Pascal (GTX 1060).
+The Dockerfile builds `ggml-cuda` with `-DCMAKE_CUDA_ARCHITECTURES=61`, where `61` = Pascal (GTX 1060).
 
-Si en el futuro quieres soportar otra GPU, cambia esto:
-- **60** = Fermi (viejo, no recomendado)
+If you want to support another GPU in the future, change this value:
+- **60** = Fermi (old, not recommended)
 - **61** = Pascal (GTX 10xx, Tesla P-series)
 - **70** = Volta (Titan V, Tesla V100)
 - **75** = Turing (GTX 16xx, RTX 20xx)
@@ -77,11 +77,11 @@ Si en el futuro quieres soportar otra GPU, cambia esto:
 
 ---
 
-## Contacto con NVIDIA sobre CUDA + Pascal
+## If NVIDIA drops CUDA 12.2
 
-Si NVIDIA elimina CUDA 12.2 de sus containers oficiales, habría que evaluar:
-1. Usar CUDA 11.x (última versión 11.8 con soporte Pascal completo)
-2. Compilar ggml-cuda desde código fuente con toolchain de CUDA 11.x
-3. Cambiar a GPU Ampere o superior
+If NVIDIA removes CUDA 12.2 from its official containers, the options would be:
+1. Use CUDA 11.x (11.8 is the last version with full Pascal support)
+2. Build ggml-cuda from source with a CUDA 11.x toolchain
+3. Move to an Ampere or newer GPU
 
-Consulta la [tabla de compatibilidad CUDA](https://docs.nvidia.com/deploy/cuda-compatibility/) antes de cualquier cambio.
+Check the [CUDA compatibility table](https://docs.nvidia.com/deploy/cuda-compatibility/) before any change.

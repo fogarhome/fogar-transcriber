@@ -166,10 +166,10 @@ partial_text:        current in-flight transcription (changes each cycle)
 Display to user: full_transcription_ + partial_text
 ```
 
-The merge happens in `processAudioChunk()` and `flushLoop()`:
+The merge happens in `StreamingSession::flushLoop()` (`processAudioChunk()` only buffers audio; all inference runs in `flushLoop()`):
 ```cpp
-std::string merged_so_far = full_transcription_ + res.partial_text;
-json msg = {{"type", "transcription"}, {"text", merged_so_far}, {"is_final", false}};
+std::string merged = full_transcription_ + (partial_ok ? res.partial_text : "");
+json msg = {{"type", "transcription"}, {"text", merged}, {"is_final", false}};
 ```
 
 **Risk of duplication**: If `committed_text` is non-empty AND `full_transcription_` already

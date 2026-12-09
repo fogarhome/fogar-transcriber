@@ -1,119 +1,131 @@
-# Clientes de Prueba
+# Test clients
 
-Este directorio contiene clientes de ejemplo para probar el servidor de transcripción en streaming.
+This directory contains example clients for testing the streaming transcription server.
 
-## Cliente Python
+## Python client
 
-### Requisitos
+### Requirements
 
 ```bash
 pip install websockets numpy sounddevice
 ```
 
-### Uso
+### Usage
 
-El cliente soporta tres modos de operación:
+The client supports three modes of operation:
 
-#### 1. Archivo de Audio
-Envía un archivo WAV existente:
+#### 1. Audio file
+Sends an existing WAV file:
 ```bash
-python test_client.py --file <archivo.wav>
+python test_client.py --file <file.wav>
 ```
 
-#### 2. Micrófono
-Transmite audio en tiempo real desde el micrófono predeterminado:
+#### 2. Microphone
+Streams real-time audio from the default microphone:
 ```bash
 python test_client.py --mic
 ```
 
-#### 3. Generación de Audio
-Genera señales de prueba para verificar robustez y VAD:
+#### 3. Audio generation
+Generates test signals to check robustness and VAD:
 ```bash
-# Silencio (Testear VAD)
+# Silence (test VAD)
 python test_client.py --generate silence --duration 5
 
-# Ruido Blanco (Testear Robustez)
+# White noise (test robustness)
 python test_client.py --generate noise --duration 5
 
-# Tono Puro (Testear Procesamiento de Señal)
+# Pure tone (test signal processing)
 python test_client.py --generate tone --freq 440
+
+# Frequency sweep
+python test_client.py --generate sweep --duration 5
 ```
 
-### Opciones Comunes
+### Common options
 
-- `--url`: URL del servidor (default: `ws://localhost:9001`)
-- `--duration`: Duración en segundos para generación (default: 5.0)
-- `--freq`: Frecuencia en Hz para tonos (default: 440.0)
+- `--url`: server URL (default: `ws://localhost:9001`; the Docker deployment listens on `ws://HOST:8003`)
+- `--token`: authentication token (only needed if the server has auth enabled)
+- `--duration`: duration in seconds for generated audio (default: 5.0)
+- `--freq`: tone frequency in Hz (default: 440.0)
 
-### Formato de Audio
+### Audio format
 
-El cliente acepta archivos WAV con las siguientes características:
-- **Canales**: Mono (1 canal) - si es estéreo, usará solo el primer canal
-- **Sample Rate**: 16kHz (recomendado) - otros rates funcionan pero pueden afectar la precisión
-- **Formato**: int16 o float32
+The client accepts WAV files with the following characteristics:
+- **Channels**: mono (1 channel) — if stereo, only the first channel is used
+- **Sample rate**: 16 kHz (recommended) — other rates are sent as-is and will hurt accuracy, since the server always assumes 16 kHz
+- **Format**: int16 or float32
 
-### Convertir Audio con FFmpeg
+### Converting audio with FFmpeg
 
-Si tienes un archivo de audio en otro formato, puedes convertirlo con FFmpeg:
+If your audio is in another format, convert it with FFmpeg:
 
 ```bash
-# Convertir cualquier audio a WAV 16kHz mono
+# Convert any audio to 16 kHz mono WAV
 ffmpeg -i input.mp3 -ar 16000 -ac 1 -sample_fmt s16 output.wav
 
-# Desde un video
+# From a video
 ffmpeg -i video.mp4 -ar 16000 -ac 1 -sample_fmt s16 audio.wav
 ```
 
-### Protocolo
+### Protocol
 
-El cliente implementa el protocolo JSON del servidor:
+The client implements the server's JSON protocol (full reference in [`API_GUIDE.md`](API_GUIDE.md)):
 
-1. **Configuración** (primer mensaje obligatorio):
+1. **Configuration** (required first message):
 ```json
 {
   "type": "config",
   "language": "es",
-  "token": "TU_TOKEN",
+  "token": "YOUR_TOKEN",
   "vad_thold": 0.0
 }
 ```
-`token` solo es obligatorio si el servidor tiene auth activado. `language` y `vad_thold` son opcionales.
+`token` is only required if the server has auth enabled. `language` and `vad_thold` are optional.
 
-2. **Audio** (frames WebSocket binarios, NO JSON):
+2. **Audio** (binary WebSocket frames, NOT JSON):
 
-Los datos de audio se envían como **frames WebSocket binarios**: float32 little-endian, 16 kHz, mono. Chunks recomendados de 100–500 ms (1 600–8 000 muestras = 6 400–32 000 bytes).
+Audio data is sent as **binary WebSocket frames**: float32 little-endian, 16 kHz, mono. Recommended chunks of 100–500 ms (1,600–8,000 samples = 6,400–32,000 bytes).
 
-3. **Finalización**:
+3. **End of stream**:
 ```json
 {
   "type": "end"
 }
 ```
 
-### Respuestas del Servidor
+### Server responses
 
-- **Ready**: Confirmación de configuración con `session_id` y parámetros activos
-- **Transcription**: Texto transcrito acumulativo (`is_final: false` parcial, `is_final: true` tras `end`)
-- **Warning**: Aviso no fatal, ej. `"code": "buffer_full"` cuando el buffer supera 20 s
-- **Error**: Error de sesión con `code` (ver `clients/API_GUIDE.md` para lista completa)
+- **`ready`**: configuration confirmed, with `session_id` and the active parameters
+- **`transcription`**: cumulative transcribed text (`is_final: false` for partials, `is_final: true` after `end`)
+- **`status`**: `state: "busy"` / `"ok"` when inference capacity is saturated / recovers
+- **`flow_control`**: `action: "pause"` / `"resume"` around buffer saturation
+- **`warning`**: non-fatal notice, e.g. `"code": "buffer_full"` when the buffer reaches 20 s
+- **`error`**: session error with a `code` (see `clients/API_GUIDE.md` for the full list)
 
-## Cliente Web (Próximamente)
+The included Python client prints `transcription`, `warning` and `error` messages; it ignores `status` and `flow_control`.
 
-Cliente HTML/JavaScript para capturar audio del micrófono en tiempo real.
+## Web client (coming soon)
 
-## Ejemplo de Salida
+HTML/JavaScript client that captures real-time microphone audio.
+
+## Example output
+
+`⚪` marks a partial transcription and `🔴` the final one.
 
 ```
-🔌 Conectando a ws://localhost:9001...
-✓ Conectado
-⚙️  Enviando configuración: {'type': 'config', 'language': 'es', ...}
-✓ Servidor listo: {'type': 'ready', 'session_id': 'session-1234567890-5678', ...}
-📁 Cargando audio: test.wav
-   Formato: 1 canal(es), 16000Hz, 16bits
-📤 Enviando audio en chunks de 100ms (1600 samples)...
-🔴 Transcripción: Hola mundo
-🔴 Transcripción: Cómo estás
-✓ Enviados 50 chunks
-🏁 Mensaje de finalización enviado
-👋 Desconectado
+🔌 Connecting to ws://localhost:9001...
+✓ Connected
+⚙️  Sending configuration: {'type': 'config', 'language': 'es', ...}
+✓ Server ready: {'type': 'ready', 'session_id': 'session-1234567890-5678', ...}
+📁 Loading audio: test.wav
+   Format: 1 channel(s), 16000Hz, 16bits
+📤 Sending audio in 500ms chunks...
+⚪ Hello world
+⚪ Hello world, how are you
+✓ Sent 10 chunks
+🏁 End-of-stream message sent
+⏳ Waiting for the final transcription...
+🔴 Hello world, how are you
+👋 Disconnected
 ```
