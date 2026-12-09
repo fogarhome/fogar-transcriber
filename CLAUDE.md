@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Real-time audio transcription microservice in C++17 using OpenAI Whisper (`whisper.cpp`). Clients stream raw PCM audio over WebSocket (WS or WSS), receiving partial and final transcription results as JSON.
+fogar-transcriber: real-time audio transcription microservice in C++17 using OpenAI Whisper (`whisper.cpp`). Clients stream raw PCM float32 audio over WebSocket (WS or WSS), receiving partial and final transcription results as JSON. It also serves an OpenAI-compatible file endpoint, `POST /v1/audio/transcriptions`, on the same port.
 
 ## Build Commands
 
@@ -21,17 +21,20 @@ cmake --build build -j$(nproc)
 cmake -B build -DBUILD_SHARED_LIBS=OFF -DGGML_CUDA=1
 cmake --build build -j$(nproc)
 
-# Run all tests
+# Build and run all tests (tests only, no server)
 ./run_tests.sh
 
-# Run tests manually
-./build/tests/test_streaming_whisper
+# Run the test binary manually
+./build/tests/unit_tests
 
-# Run a single test
-./build/tests/test_streaming_whisper --gtest_filter=StreamingWhisperTest.TranscribeSilence
+# Run a single suite / test
+./build/tests/unit_tests --gtest_filter=StreamingWhisperEngineTest.*
 ```
 
-Tests require a model file at `third_party/whisper.cpp/models/ggml-base.bin`. VAD-gated tests (`test_vad_gate.cpp`, and `StreamingWhisperEngineTest.GatedLongSilencePreservesBothUtterances`) additionally require the Silero VAD model at `third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin` — they `GTEST_SKIP()` when it's absent.
+Tests that load a real model look for it in `third_party/whisper.cpp/models/` and `GTEST_SKIP()` when it is missing (CI downloads no models, so it skips them):
+- `ggml-small.bin` — `test_model_cache.cpp`, `test_streaming_whisper_engine.cpp`, `test_handle_transcribe.cpp`
+- `ggml-base.bin` — two real-model tests in `test_streaming_session.cpp`
+- `ggml-silero-v5.1.2.bin` (Silero VAD) — `test_vad_gate.cpp`, `test_handle_transcribe.cpp` and the VAD tests in `test_streaming_whisper_engine.cpp`
 
 ## Running the Server
 
@@ -39,10 +42,10 @@ Tests require a model file at `third_party/whisper.cpp/models/ggml-base.bin`. VA
 # Download the Silero VAD model (required — silence gating is always on)
 ./third_party/whisper.cpp/models/download-vad-model.sh silero-v5.1.2
 
-# Run Server:
-./build/jota-transcriber --model /path/to/ggml-base.bin
+# Run the server (binary defaults: port 9001, model ggml-small.bin)
+./build/fogar-transcriber --model /path/to/ggml-base.bin
 # Or with params:
-./build/jota-transcriber \
+./build/fogar-transcriber \
     --model /path/to/ggml-base.bin \
     --bind 0.0.0.0 --port 8003 \
     --whisper-beam-size 5 --whisper-threads 4 \
@@ -50,14 +53,16 @@ Tests require a model file at `third_party/whisper.cpp/models/ggml-base.bin`. VA
     --cert server.crt --key server.key \
     --max-connections 8 --max-connections-per-ip 2 \
     --vad-model third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin
-```
-
-### VAD silence gating (Silero, always on)
-
-Runs whisper.cpp's public Silero VAD API (`whisper_vad_*`) in front of Whisper decoding, trimming silences ≥ `--vad-min-silence-ms` before inference. Implemented in `src/whisper/VadGate.h`/`.cpp` (factory: `VadGate::create()`), wired through both `StreamingWhisperEngine::setVadConfig()` (WebSocket path) and `HandleTranscribe::handle()` (HTTP path, `POST /v1/audio/transcriptions`) — same `--vad-*` config applies to both. No env-var override — configure via CLI flags only (see `--vad-*` in `--help`) or `docker-compose.yml`'s `command:`. This is distinct from the older `vad_thold` client config / `--whisper-no-speech-thold`, which only tune Whisper's internal no-speech heuristic and are not real silence detection.
 
 # Generate self-signed certs
 ./scripts/generate_certs.sh
+```
+
+Auth is a single static `AUTH_TOKEN` / `--auth-token`; empty disables auth. Any `AUTH_API_*` environment variable makes the server refuse to start (the external auth API was removed).
+
+### VAD silence gating (Silero, always on)
+
+Runs whisper.cpp's public Silero VAD API (`whisper_vad_*`) in front of Whisper decoding, trimming silences ≥ `--vad-min-silence-ms` before inference. Implemented in `src/whisper/VadGate.h`/`.cpp` (factory: `VadGate::create()`), wired through both `StreamingWhisperEngine::setVadConfig()` (WebSocket path) and `HandleTranscribe::handle()` (HTTP path) — same `--vad-*` config applies to both. No env-var override — configure via CLI flags only (see `--vad-*` in `--help`) or `docker-compose.yml`'s `command:`. This is distinct from the per-session `vad_thold` client config and `--whisper-no-speech-thold`, which only tune Whisper's internal no-speech heuristic and are not real silence detection.
 
 ## Docker
 
@@ -69,40 +74,45 @@ docker-compose up --build
 docker-compose build
 ```
 
-Model files must be placed in `./models/` before starting (mounted to `/app/models/` in container). Default model: `ggml-base.bin`. Also place the Silero VAD model (`ggml-silero-v5.1.2.bin`) in `./models/` — `docker-compose.yml` passes `--vad-model /app/models/ggml-silero-v5.1.2.bin` explicitly since VAD flags have no env-var override.
+Model files must be placed in `./models/` before starting (mounted to `/app/models/` in the container; `.env.example` sets `MODEL_PATH=/app/models/ggml-medium.bin`). Also place the Silero VAD model (`ggml-silero-v5.1.2.bin`) in `./models/` — `docker-compose.yml` passes `--vad-model /app/models/ggml-silero-v5.1.2.bin` explicitly since VAD flags have no env-var override. The Docker image and container are still named `jota-transcriber`; the executable inside is `fogar-transcriber`.
 
 ## Architecture
 
 ### Two-tier design
 
 **Tier 1 — Transcription Engine** (`src/whisper/`)
-- `StreamingWhisperEngine`: thread-safe wrapper around whisper.cpp C API
-- Maintains circular PCM buffer (max 30 seconds @ 16kHz, float32)
-- Exposes `addAudio(const int16_t*, size_t)`, `addAudioBytes(const char*, size_t)`, `transcribe()`, `reset()`
+- `StreamingWhisperEngine`: thread-safe wrapper around the whisper.cpp C API
+- Keeps a PCM float32 buffer at 16 kHz (hard cap 30 s; incoming chunks are dropped once it holds 20 s — the high-water mark)
+- Main entry points: `processAudioChunk(const std::vector<float>&)` (returns true when the chunk was dropped) and `transcribeSlidingWindow(bool force_commit)` (returns `committed_text` + `partial_text`)
+- `ModelCache` (shared model context with TTL unload), `InferenceLimiter` (concurrent decode cap), `VadGate` (Silero)
 
-**Tier 2 — WebSocket Server** (`src/server/`)
-- `server.cpp`: entry point, parses CLI, runs ASIO accept loop, spawns one thread per connection
+**Tier 2 — WebSocket / HTTP Server** (`src/server/`)
+- `server.cpp`: entry point, parses CLI/env, runs the ASIO accept loop, spawns one thread per connection
 - `StreamingSession<Stream>`: template class handling WebSocket framing and session lifecycle
-  - Authenticates via JSON config message, then buffers incoming binary audio
-  - Throttles: only calls `transcribe()` when ≥1 second of new audio has accumulated (prevents O(N²) reprocessing)
-  - Sends `{"type":"transcription","text":"...","is_final":true/false}` responses
+  - Validates the token in the JSON `config` message (when auth is enabled), then buffers incoming binary audio
+  - A per-session `flushLoop` thread runs inference once ≥ `FLUSH_MIN_NEW_AUDIO_MS` (default 500 ms) of new audio has accumulated and the buffer holds ≥ 2 s (or after 400 ms of silence with unprocessed audio); it skips the cycle when the GPU is saturated
+  - Sends `{"type":"transcription","text":"...","is_final":true/false}` responses, plus `status`, `warning` and `flow_control` messages
+- `HttpRouter` + `handlers/`: `/health`, `/ready`, `/metrics`, `POST /v1/audio/transcriptions`
 - `AuthManager`: constant-time token comparison to resist timing attacks
 - `ConnectionLimiter` + `ConnectionGuard` (RAII): enforces global and per-IP connection caps
 - `ServerConfig`: plain struct aggregating all runtime configuration
 
 ### WebSocket Protocol
 
+Full reference: `clients/API_GUIDE.md`.
+
 1. Client connects (WS or WSS)
-2. Client sends JSON config: `{"type":"config","language":"en","token":"TOKEN"}`
-3. Client streams binary frames: raw PCM float32, 16kHz, mono
+2. Client sends JSON config: `{"type":"config","language":"en","token":"TOKEN"}` (`token` only when auth is enabled; server answers `ready`)
+3. Client streams binary frames: raw PCM float32 little-endian, 16 kHz, mono (int16 is not accepted)
 4. Server replies with partial transcriptions as audio accumulates
-5. Client sends `{"type":"end"}` to signal end-of-stream → final transcription returned
+5. Client sends `{"type":"end"}` to signal end-of-stream → final transcription returned, then the server closes
 
-### Linking — importante
+### Linking — important
 
-whisper.cpp construye **librerías compartidas por defecto** (`BUILD_SHARED_LIBS=ON`). Esto hace que el binario quede enlazado contra `.so` con rutas absolutas del directorio de build, lo que rompe el despliegue en Docker y al mover el binario. Siempre compilar con **`-DBUILD_SHARED_LIBS=OFF`** para enlazar estáticamente ggml/whisper dentro del binario. Las dependencias de sistema que quedan en runtime son: `libssl3`, `libgomp1`, `libboost-system`, `libboost-thread`, `libstdc++6`.
+whisper.cpp builds **shared libraries by default** (`BUILD_SHARED_LIBS=ON`). The binary would then link against `.so` files with absolute paths into the build directory, which breaks deployment in Docker and when the binary is moved. Always build with **`-DBUILD_SHARED_LIBS=OFF`** so ggml/whisper are statically linked into the binary. The system libraries still needed at runtime are: `libssl3`, `libgomp1`, `libboost-system`, `libboost-thread`, `libstdc++6` and the FFmpeg libraries (`libavformat`, `libavcodec`, `libavutil`, `libswresample`).
 
 ### Key constraints
 - `StreamingSession` is a **template** (`<Stream>`) to support both plain TCP (`tcp::socket`) and TLS (`ssl::stream<tcp::socket>`); implementation lives entirely in the `.h` file
 - whisper.cpp is a **git submodule** at `third_party/whisper.cpp/`
 - nlohmann/json and Google Test are fetched via CMake `FetchContent`
+- Everything written in this repo (code, comments, logs, docs, commits) is in English

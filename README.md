@@ -1,29 +1,30 @@
 ![Status: Maintained](https://img.shields.io/badge/status-Maintained-2ea44f)
 
-> **Role in Jota ecosystem:** STT streaming microservice for the Jota gateway. Receives PCM Float32 audio over WebSocket and emits partial + final transcriptions. Receives `language` and `vad_thold` from the gateway's per-client `ClientConfig`.
+> **Role in the Fogar ecosystem:** streaming speech-to-text (STT) microservice for the Fogar gateway. Receives PCM Float32 audio over WebSocket and emits partial + final transcriptions. Receives `language` and `vad_thold` from the gateway's per-client configuration.
 >
-> Part of [Jota-project](https://github.com/Jota-project). See [`ARCHITECTURE.md`](https://github.com/Jota-project/.github/blob/main/ARCHITECTURE.md) for the full system map.
+> Part of [Fogar Home](https://github.com/fogarhome).
 
 ---
 
-# Real-Time C++ Transcription Microservice
+# fogar-transcriber
 
-[![CI State](https://github.com/jota-project/jota-transcriber/actions/workflows/ci.yml/badge.svg)](https://github.com/jota-project/jota-transcriber/actions)
+[![CI State](https://github.com/fogarhome/fogar-transcriber/actions/workflows/test.yml/badge.svg)](https://github.com/fogarhome/fogar-transcriber/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![C++ Standard](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 [![CUDA Support](https://img.shields.io/badge/CUDA-Ready-green.svg)](https://developer.nvidia.com/cuda-zone)
 
-High-performance real-time audio transcription microservice built with C++17 and [whisper.cpp](https://github.com/ggerganov/whisper.cpp). Clients stream raw PCM audio over WebSocket and receive partial and final transcription results as JSON.
+High-performance real-time audio transcription microservice built with C++17 and [whisper.cpp](https://github.com/ggerganov/whisper.cpp). Clients stream raw PCM audio over WebSocket and receive partial and final transcription results as JSON. An OpenAI-compatible HTTP endpoint (`POST /v1/audio/transcriptions`) transcribes whole files.
 
 ## Features
 
 - Real-time streaming with partial transcriptions while audio is being sent
 - WebSocket (WS) and WebSocket over TLS (WSS)
-- Authentication: static token or external API with in-memory cache
+- OpenAI-compatible file transcription over HTTP (`POST /v1/audio/transcriptions`)
+- Authentication: optional static token (`AUTH_TOKEN`)
 - Per-IP and global connection limits, with an opt-in DNS-based exemption for a trusted gateway proxy
 - Non-blocking inference — GPU saturation skips a cycle instead of blocking
 - Audio buffer high-water mark (20s) with `flow_control` pause/resume and `dropped_chunks` warnings
-- Hallucination guard against Whisper decoder loops
+- Silero VAD silence gating (always on) and a hallucination guard against Whisper decoder loops
 - Prometheus metrics at `/metrics`, health check at `/health`, readiness at `/ready`
 - Docker with NVIDIA GPU support
 
@@ -34,13 +35,14 @@ High-performance real-time audio transcription microservice built with C++17 and
 - CMake 3.16+, GCC 9+ or Clang 10+ (C++17)
 - Boost (asio, beast, system, thread)
 - OpenSSL
+- FFmpeg libraries (`libavformat`, `libavcodec`, `libavutil`, `libswresample`) for audio decoding
 
 ### Build
 
 ```bash
 # Clone with submodules (whisper.cpp is at third_party/whisper.cpp/)
-git clone --recursive https://github.com/your-username/transcription-service.git
-cd transcription-service
+git clone --recursive https://github.com/fogarhome/fogar-transcriber.git
+cd fogar-transcriber
 
 # Build server + tests (static linking)
 cmake -B build -DBUILD_TESTS=ON -DBUILD_SERVER=ON -DBUILD_SHARED_LIBS=OFF
@@ -62,10 +64,10 @@ cd third_party/whisper.cpp/models
 
 ```bash
 # Minimal — no auth, no TLS
-./build/jota-transcriber --model third_party/whisper.cpp/models/ggml-small.bin
+./build/fogar-transcriber --model third_party/whisper.cpp/models/ggml-small.bin
 
 # With static auth token and TLS
-./build/jota-transcriber \
+./build/fogar-transcriber \
   --model /path/to/ggml-small.bin \
   --bind 0.0.0.0 --port 9001 \
   --auth-token YOUR_TOKEN \
@@ -76,16 +78,18 @@ cd third_party/whisper.cpp/models
   --whisper-threads 4
 
 # With a trusted gateway proxy (exempt from the per-IP cap — see below)
-./build/jota-transcriber \
+./build/fogar-transcriber \
   --model /path/to/ggml-small.bin \
   --max-connections 8 --max-connections-per-ip 2 \
-  --trusted-proxy-hosts jota-gateway --trusted-proxy-refresh-sec 30
+  --trusted-proxy-hosts fogar-gateway --trusted-proxy-refresh-sec 30
 
 # Generate self-signed certs for development
 ./scripts/generate_certs.sh
 ```
 
 > **Note on auth:** the only auth mode is a per-service static `AUTH_TOKEN` (`--auth-token`). The old external auth API (`AUTH_API_*` variables, `--auth-api-*` flags) was removed; the server refuses to start if any `AUTH_API_*` variable is still set. Leaving `AUTH_TOKEN` empty disables authentication entirely — every token is accepted. Only rely on this when network placement already restricts who can reach the port (e.g. `network_mode: host` with no public bind, or a firewalled internal network).
+
+> **Note on ports:** the binary listens on `9001` by default (`--port`). `.env.example` sets `PORT=8003`, which is what the Docker deployment uses. fogar-gateway's `TRANSCRIBER_WS_URL` defaults to `localhost:9000`, so set it to the port the transcriber actually listens on (e.g. `ws://localhost:8003`).
 
 ### Run tests
 
@@ -94,7 +98,15 @@ cd third_party/whisper.cpp/models
 # or directly: ./build/tests/unit_tests
 ```
 
-Tests that require a model file skip automatically if `third_party/whisper.cpp/models/ggml-small.bin` is absent.
+Some tests need model files in `third_party/whisper.cpp/models/`:
+
+| Model file | Used by |
+|---|---|
+| `ggml-small.bin` | `test_model_cache.cpp`, `test_streaming_whisper_engine.cpp`, `test_handle_transcribe.cpp` |
+| `ggml-base.bin` | two real-model tests in `test_streaming_session.cpp` |
+| `ggml-silero-v5.1.2.bin` | `test_vad_gate.cpp`, `test_handle_transcribe.cpp`, VAD tests in `test_streaming_whisper_engine.cpp` |
+
+Tests skip automatically when their model is absent. CI does not download models, so it runs only the model-free tests; run the full suite locally with all three models present.
 
 ## Docker
 
@@ -106,21 +118,25 @@ docker-compose up --build
 
 Model files must be placed in `./models/` before starting (mounted at `/app/models/` inside the container). This must include the Silero VAD model (`ggml-silero-v5.1.2.bin`) alongside the main Whisper model — silence gating is always on and has no environment-variable override, so `docker-compose.yml` passes `--vad-model /app/models/ggml-silero-v5.1.2.bin` explicitly.
 
+The image and container are still named `jota-transcriber`; only the executable inside is `fogar-transcriber`.
+
 ## CLI Reference
 
 | Flag | Default | Description |
 |---|---|---|
-| `--model PATH` | `ggml-small.bin` | Path to Whisper GGML model file |
+| `--model PATH` | `third_party/whisper.cpp/models/ggml-small.bin` | Path to Whisper GGML model file |
 | `--bind ADDR` | `0.0.0.0` | Bind address |
 | `--port N` | `9001` | TCP port |
 | `--cert FILE` | — | TLS certificate (enables WSS) |
 | `--key FILE` | — | TLS private key |
-| `--auth-token TOKEN` | — | Static token — constant-time comparison, no external API needed |
+| `--auth-token TOKEN` | — | Static token — constant-time comparison. Empty = auth disabled |
+| `--env-file PATH` | — | Load `KEY=VALUE` pairs from a file into the environment (existing variables win) |
 | `--max-connections N` | `8` | Global connection cap |
 | `--max-connections-per-ip N` | `2` | Per-IP connection cap |
 | `--trusted-proxy-hosts HOSTS` | — | CSV hostnames exempt from the per-IP cap (empty = disabled). See [Trusted Proxy Exemption](#trusted-proxy-exemption-per-ip-limit) |
 | `--trusted-proxy-refresh-sec N` | `30` | DNS re-resolution interval for `--trusted-proxy-hosts` |
 | `--session-timeout-sec N` | `30` | Idle session timeout |
+| `--handshake-timeout-sec N` | `10` | Seconds to complete the TLS / HTTP-upgrade handshake before the socket is closed |
 | `--shutdown-timeout-sec N` | `10` | Graceful shutdown wait |
 | `--whisper-beam-size N` | `1` | Beam size (1 = greedy, fastest) |
 | `--whisper-threads N` | `4` | CPU threads per inference |
@@ -147,7 +163,7 @@ All flags are also available as environment variables (see `.env.example`), **ex
 
 ## Trusted Proxy Exemption (Per-IP Limit)
 
-`--max-connections-per-ip` caps how many simultaneous sessions a single IP can hold, to stop one client from monopolizing the service. In production the only real client is often a single shared gateway process (e.g. `jota-gateway`) proxying many real users from one IP — which turns the per-IP cap into a de-facto global cap, independent of how many real users are active.
+`--max-connections-per-ip` caps how many simultaneous sessions a single IP can hold, to stop one client from monopolizing the service. In production the only real client is often a single shared gateway process (e.g. `fogar-gateway`) proxying many real users from one IP — which turns the per-IP cap into a de-facto global cap, independent of how many real users are active.
 
 `--trusted-proxy-hosts` exempts a configured gateway (identified by hostname, resolved via DNS) from the per-IP cap. This **only** widens the per-IP allowance — the global `--max-connections` cap and authentication (`--auth-token`) are never affected.
 
@@ -166,7 +182,7 @@ All flags are also available as environment variables (see `.env.example`), **ex
 
 **Deploy scenarios:**
 - **docker-compose / same host** — this repo's `docker-compose.yml` uses `network_mode: host`, so the gateway and transcriber share the host's network namespace; `--trusted-proxy-hosts localhost` (or the host's own hostname) is usually correct.
-- **Kubernetes** — point at the gateway's Service DNS name, e.g. `--trusted-proxy-hosts jota-gateway.default.svc.cluster.local`. CoreDNS resolves it to the current pod IP(s) on each refresh, so pod restarts/rescheduling don't require a config change.
+- **Kubernetes** — point at the gateway's Service DNS name, e.g. `--trusted-proxy-hosts fogar-gateway.default.svc.cluster.local`. CoreDNS resolves it to the current pod IP(s) on each refresh, so pod restarts/rescheduling don't require a config change.
 - **Dual-stack caveat** — on a dual-stack bind (`--bind ::`), Boost.Asio reports IPv4 peers as `::ffff:a.b.c.d`, but DNS resolution returns bare IPv4 addresses, so an IPv4 trusted host won't match in that setup. This fails closed (not a security issue), but is a silent no-op worth knowing about when troubleshooting.
 
 ## WebSocket Protocol
@@ -204,12 +220,12 @@ Client                           Server
 ```
 
 - `language`: ISO 639-1 code (`"es"`, `"en"`, `"fr"`, …) or `"auto"` for detection. Default: `"es"`.
-- `token`: required only if the server has auth enabled.
-- `vad_thold`: VAD threshold `[0.0–1.0]`. `0.0` disables VAD. Default: `0.0`.
+- `token`: required only if the server has auth enabled (`AUTH_REQUIRED` / `AUTH_FAILED` otherwise).
+- `vad_thold`: per-session override of Whisper's no-speech threshold `[0.0–1.0]`. `0.0` (default) keeps the server's `--whisper-no-speech-thold`. Unrelated to the always-on Silero gating configured with `--vad-*`.
 
 ### Audio format
 
-Binary WebSocket frames — raw PCM float32, 16 kHz, mono, little-endian. Recommended chunk size: 100–500 ms.
+Binary WebSocket frames — raw PCM float32, 16 kHz, mono, little-endian. Recommended chunk size: 100–500 ms. Frames larger than 1 MB, or sustained input above roughly 200 KB/s, close the connection with a policy error.
 
 ```python
 # Convert int16 PCM to float32
@@ -221,11 +237,12 @@ ws.send(float_samples.tobytes())
 
 | `type` | When |
 |---|---|
-| `ready` | Session configured successfully |
-| `transcription` | Partial (`is_final: false`) or final (`is_final: true`) result |
+| `ready` | Session configured successfully (includes `protocol_version`, `session_id`, `config`) |
+| `transcription` | Partial (`is_final: false`) or final (`is_final: true`) result. A final message may carry `complete: false` and a `reason` when the last decode could not get an inference slot |
+| `status` | `state: "busy"` (with `reason: "gpu_saturated"`) when this session's inference cycles are being skipped; `state: "ok"` once it recovers |
 | `warning` | Non-fatal issue. `code: "buffer_full"` when the 20s buffer is saturated — sent every 10 dropped chunks while it stays saturated (field `dropped_chunks`, resets to 0 each time the buffer drains and a new saturation episode starts) |
 | `flow_control` | `action: "pause"` when the buffer hits the 20s high-water mark and the server starts dropping incoming audio; `action: "resume"` once it drains back below the 10s low-water mark. Informational — the server keeps dropping audio at the high-water mark regardless of whether the client honors this signal |
-| `error` | Fatal session error — connection closes after `AUTH_FAILED`, `AUTH_REQUIRED` |
+| `error` | Session error with a `code` (`AUTH_REQUIRED`, `AUTH_FAILED`, `NOT_CONFIGURED`, `INVALID_MESSAGE`, `UNKNOWN_TYPE`, `PARSE_ERROR`, `AUDIO_ERROR`, `CONFIG_ERROR`). The connection closes after `AUTH_FAILED` and `AUTH_REQUIRED` |
 
 ### End of stream
 
@@ -244,6 +261,37 @@ The same port serves both WebSocket and HTTP:
 | `GET /health` | Returns `{"status": "ok"}` — always 200 if the process is alive |
 | `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503) based on inference capacity |
 | `GET /metrics` | Prometheus text format — active inferences, connections, model load state |
+| `POST /v1/audio/transcriptions` | OpenAI-compatible file transcription (`multipart/form-data`) |
+
+### `POST /v1/audio/transcriptions`
+
+Same auth as the WebSocket: when auth is enabled, send `Authorization: Bearer <token>` (401 otherwise).
+
+```bash
+curl http://localhost:9001/v1/audio/transcriptions \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -F file=@audio.mp3 \
+  -F model=whisper-1 \
+  -F response_format=verbose_json
+```
+
+Form fields:
+
+| Field | Required | Description |
+|---|---|---|
+| `file` | yes | Audio in any container/codec FFmpeg/libav can decode |
+| `model` | yes | Required for OpenAI compatibility; the value is ignored — the server always uses the model loaded with `--model` |
+| `language` | no | ISO 639-1 code; default `auto` |
+| `prompt` | no | Decoder initial prompt; falls back to `--whisper-initial-prompt` |
+| `temperature` | no | `0.0`–`1.0`; out of range → 400; a non-numeric value is ignored. Default `--whisper-temperature`; the fallback increment is `--whisper-temperature-inc-http` |
+| `task` | no | `transcribe` (default) or `translate` (any other value behaves as `transcribe`) |
+| `response_format` | no | `json` (default) → `{"text": ...}`; `text` → `text/plain`; `verbose_json` → `id`, `created_at`, `task`, `language`, `duration`, `text` and `segments` (each with `start`, `end`, `text`, `no_speech_prob`); any other value → 400 |
+
+Notes:
+- The request body may be up to `--max-upload-bytes` and the decoded audio up to `--max-audio-duration-sec`; beyond either, the response is 413.
+- 503 when every inference slot is busy.
+- Silero VAD runs first: when it finds no speech, inference is skipped and the text is empty. Segment timestamps are mapped back to the uploaded audio's timeline. In `verbose_json`, `duration` is the end of the last segment (0 when there are none), not the file length.
+- Errors use the OpenAI shape: `{"error": {"message": ..., "type": ...}}`.
 
 ## Architecture
 
@@ -254,12 +302,14 @@ The same port serves both WebSocket and HTTP:
 - Sliding window with semantic segment commit — partials flow continuously, committed text is never re-sent
 - `ModelCache`: singleton with reference counting and TTL unload
 - `InferenceLimiter`: semaphore with blocking `acquire()` and non-blocking `try_acquire()`
+- `VadGate`: Silero VAD silence gating shared by the WebSocket and HTTP paths
 
-**Tier 2 — WebSocket server** (`src/server/`)
+**Tier 2 — WebSocket / HTTP server** (`src/server/`)
 - `StreamingSession<Stream>`: template over plain TCP / TLS stream, handles framing and session lifecycle
 - `flushLoop`: dedicated thread per session — decoupled from receive loop, uses `try_acquire()` to skip when GPU is busy
 - `ConnectionLimiter` + `ConnectionGuard`: RAII global and per-IP caps
 - `SessionTracker`: enables graceful shutdown of all active sessions on SIGINT/SIGTERM
+- `HttpRouter` + `handlers/`: `/health`, `/ready`, `/metrics` and `/v1/audio/transcriptions`
 
 ### Key build constraint
 
@@ -268,21 +318,12 @@ Always build with `-DBUILD_SHARED_LIBS=OFF`. whisper.cpp defaults to shared libs
 ## Testing
 
 ```bash
-./run_tests.sh                                      # all 144 tests
+./run_tests.sh                                              # all tests
 ./build/tests/unit_tests --gtest_filter=AudioPipeline*      # one suite
 ./build/tests/unit_tests --gtest_filter=-*ModelCache*       # skip model-dependent
 ```
 
-| Test file | Tests | Needs model |
-|---|---|---|
-| `test_hallucination_guard.cpp` | 10 | No |
-| `test_audio_pipeline.cpp` | 8 | No |
-| `test_inference_limiter.cpp` | 14 | No |
-| `test_connection_limiter.cpp` | 10 | No |
-| `test_trusted_proxy_resolver.cpp` | 12 | No |
-| `test_session_tracker.cpp` | 4 | No |
-| `test_model_cache.cpp` | 10 | Yes |
-| `test_streaming_whisper_engine.cpp` | 25 | Yes |
+See [Run tests](#run-tests) for the model files the suite needs. Test sources live in `tests/unit/`.
 
 ## Client Examples
 
@@ -290,9 +331,8 @@ See [`clients/`](clients/) for a Python test client (file / mic / synthetic audi
 
 ## Status & roadmap
 
-- **Status:** Maintained. Recent work (2026-05) focused on stability fixes — `ModelCache` RAII, `AudioDecoder` robustness, `InferenceLimiter` TOCTOU.
-- **Known issue:** race condition between `flushLoop` and `handleEnd` may emit duplicate `is_final` transcriptions. Fix is straightforward; see issue #27.
-- **Auth:** per-service static `AUTH_TOKEN` only; the external auth API (`jota-db`) was removed.
+- **Status:** Maintained. Latest release before this refresh: v1.4.2.
+- **Auth:** per-service static `AUTH_TOKEN` only; the external auth API was removed.
 
 ---
 

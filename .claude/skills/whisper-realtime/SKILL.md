@@ -16,7 +16,12 @@ description: >
 
 # whisper-realtime Skill
 
-Expert knowledge for the exact architecture of this project.
+Expert knowledge for the exact architecture of this project (`fogar-transcriber`, binary `build/fogar-transcriber`).
+
+Facts to keep in mind (all verified against the code):
+- Auth is a single optional static token (`AUTH_TOKEN` / `--auth-token`, checked in the WebSocket `config` message and the `Authorization: Bearer` header of the HTTP endpoint). There is no external auth API.
+- The streaming audio format is raw float32 little-endian, 16 kHz, mono. The engine buffer holds at most 30 s and drops incoming chunks at a 20 s high-water mark.
+- Silero VAD silence gating is always on and configured with `--vad-*` CLI flags only.
 
 Read `references/sliding-window-deep-dive.md` for detailed algorithm analysis.
 Read `references/cmake-submodule.md` for build troubleshooting.

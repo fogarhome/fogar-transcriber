@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Cliente de prueba para el servidor de transcripción en streaming.
+Test client for the streaming transcription server.
 
-Soporta múltiples modos de entrada:
-1. Archivo WAV (--file)
-2. Micrófono (--mic)
-3. Generador de señales (--generate)
+Supports several input modes:
+1. WAV file (--file)
+2. Microphone (--mic)
+3. Signal generator (--generate)
 """
 
 import asyncio
@@ -22,7 +22,7 @@ import sounddevice as sd
 from pathlib import Path
 
 class AudioGenerator:
-    """Generador de señales de audio para pruebas"""
+    """Audio signal generator for tests"""
     
     @staticmethod
     def silence(duration_sec, sample_rate=16000):
@@ -40,7 +40,7 @@ class AudioGenerator:
     @staticmethod
     def sweep(duration_sec, start_freq=200, end_freq=2000, sample_rate=16000, amplitude=0.5):
         t = np.linspace(0, duration_sec, int(duration_sec * sample_rate), False)
-        # Frecuencia instantánea lineal
+        # Linear instantaneous frequency
         freqs = np.linspace(start_freq, end_freq, len(t))
         phases = 2 * np.pi * np.cumsum(freqs) / sample_rate
         return (amplitude * np.sin(phases)).astype(np.float32)
@@ -53,8 +53,8 @@ class TranscriptionClient:
         self.received_final = False
     
     async def connect(self):
-        """Conectar al servidor WebSocket"""
-        print(f"🔌 Conectando a {self.server_url}...")
+        """Connect to the WebSocket server"""
+        print(f"🔌 Connecting to {self.server_url}...")
         
         ssl_context = None
         if self.server_url.startswith("wss://"):
@@ -67,10 +67,10 @@ class TranscriptionClient:
             self.server_url,
             ssl=ssl_context
         )
-        print("✓ Conectado")
+        print("✓ Connected")
     
     async def configure(self, language="es", token=None, vad_thold=0.0):
-        """Enviar configuración inicial"""
+        """Send the initial configuration"""
         config_msg = {
             "type": "config",
             "language": language,
@@ -82,42 +82,42 @@ class TranscriptionClient:
         if vad_thold > 0.0:
             config_msg["vad_thold"] = vad_thold
 
-        print(f"⚙️  Enviando configuración: {config_msg}")
+        print(f"⚙️  Sending configuration: {config_msg}")
         await self.ws.send(json.dumps(config_msg))
         
-        # Esperar respuesta "ready"
+        # Wait for the "ready" response
         response = await self.ws.recv()
         msg = json.loads(response)
         
         if msg["type"] == "ready":
-            print(f"✓ Servidor listo: {msg}")
+            print(f"✓ Server ready: {msg}")
         else:
-            print(f"⚠️  Respuesta inesperada: {msg}")
+            print(f"⚠️  Unexpected response: {msg}")
     
     async def send_audio_chunk(self, float_samples, sample_rate=16000):
-        """Enviar un chunk de audio (float32 array)"""
-        # Convertir a bytes (float32 little-endian)
+        """Send one audio chunk (float32 array)"""
+        # Convert to bytes (float32 little-endian)
         audio_bytes = float_samples.tobytes()
         
         await self.ws.send(audio_bytes)
 
     async def send_audio_file(self, wav_path, chunk_duration_ms=500):
-        """Enviar archivo WAV en chunks"""
-        print(f"📁 Cargando audio: {wav_path}")
+        """Send a WAV file in chunks"""
+        print(f"📁 Loading audio: {wav_path}")
         
         with wave.open(str(wav_path), 'rb') as wf:
             channels = wf.getnchannels()
             sample_rate = wf.getframerate()
             sample_width = wf.getsampwidth()
             
-            print(f"   Formato: {channels} canal(es), {sample_rate}Hz, {sample_width*8}bits")
+            print(f"   Format: {channels} channel(s), {sample_rate}Hz, {sample_width*8}bits")
             
             if sample_rate != 16000:
-                print(f"⚠️  Advertencia: Se esperaba 16kHz, pero el audio es {sample_rate}Hz")
+                print(f"⚠️  Warning: expected 16kHz, but the audio is {sample_rate}Hz")
             
             chunk_samples = int(sample_rate * chunk_duration_ms / 1000)
             
-            print(f"📤 Enviando audio en chunks de {chunk_duration_ms}ms...")
+            print(f"📤 Sending audio in {chunk_duration_ms}ms chunks...")
             self.running = True
             
             chunk_num = 0
@@ -126,18 +126,18 @@ class TranscriptionClient:
                 if not frames:
                     break
                 
-                # Convertir raw bytes a numpy float32
+                # Convert raw bytes to numpy float32
                 if sample_width == 2: # int16
                     samples = np.frombuffer(frames, dtype=np.int16)
                     float_samples = samples.astype(np.float32) / 32768.0
                 elif sample_width == 4: # float32
                     float_samples = np.frombuffer(frames, dtype=np.float32)
                 else:
-                    print(f"❌ Formato no soportado: {sample_width*8}bits")
+                    print(f"❌ Unsupported format: {sample_width*8}bits")
                     return
 
                 if channels > 1:
-                    float_samples = float_samples[::channels] # Tomar solo primer canal
+                    float_samples = float_samples[::channels] # Keep only the first channel
                 
                 await self.send_audio_chunk(float_samples, sample_rate)
                 chunk_num += 1
@@ -145,11 +145,11 @@ class TranscriptionClient:
                 await asyncio.sleep(chunk_duration_ms / 1000.0)
                 await self.process_pending_messages()
 
-            print(f"✓ Enviados {chunk_num} chunks")
+            print(f"✓ Sent {chunk_num} chunks")
 
     async def send_generated_audio(self, type, duration, freq=440, chunk_duration_ms=100):
-        """Enviar audio generado"""
-        print(f"🎹 Generando: {type} ({duration}s)")
+        """Send generated audio"""
+        print(f"🎹 Generating: {type} ({duration}s)")
         
         sample_rate = 16000
         
@@ -162,7 +162,7 @@ class TranscriptionClient:
         elif type == "sweep":
             audio = AudioGenerator.sweep(duration, sample_rate=sample_rate)
         else:
-            print(f"❌ Tipo desconocido: {type}")
+            print(f"❌ Unknown type: {type}")
             return
 
         chunk_samples = int(sample_rate * chunk_duration_ms / 1000)
@@ -175,15 +175,15 @@ class TranscriptionClient:
             chunk = audio[i:i + chunk_samples]
             await self.send_audio_chunk(chunk, sample_rate)
             
-            # Simular tiempo real
+            # Simulate real time
             await asyncio.sleep(chunk_duration_ms / 1000.0)
             await self.process_pending_messages()
 
-        print("✓ Generación finalizada")
+        print("✓ Generation finished")
 
     async def send_microphone_audio(self, chunk_duration_ms=100):
-        """Capturar y enviar audio del micrófono"""
-        print("🎤 Escuchando del micrófono... (Presiona Ctrl+C para detener)")
+        """Capture and send microphone audio"""
+        print("🎤 Listening to the microphone... (press Ctrl+C to stop)")
         
         sample_rate = 16000
         chunk_samples = int(sample_rate * chunk_duration_ms / 1000)
@@ -201,18 +201,18 @@ class TranscriptionClient:
                               blocksize=chunk_samples, callback=callback, dtype='float32'):
                 while self.running:
                     indata = await queue.get()
-                    # indata es (frames, channels), queremos flat array
+                    # indata is (frames, channels); we want a flat array
                     flat_data = indata.flatten()
                     await self.send_audio_chunk(flat_data, sample_rate)
                     await self.process_pending_messages()
                     
         except KeyboardInterrupt:
-            print("\n🛑 Deteniendo grabación...")
+            print("\n🛑 Stopping recording...")
         except Exception as e:
-            print(f"❌ Error de micrófono: {e}")
+            print(f"❌ Microphone error: {e}")
 
     async def process_pending_messages(self):
-        """Procesar mensajes entrantes sin bloquear"""
+        """Process incoming messages without blocking"""
         try:
             while True:
                 response = await asyncio.wait_for(self.ws.recv(), timeout=0.001)
@@ -221,13 +221,13 @@ class TranscriptionClient:
             pass
     
     async def send_end(self):
-        """Enviar mensaje de finalización"""
+        """Send the end-of-stream message"""
         end_msg = {"type": "end"}
         await self.ws.send(json.dumps(end_msg))
-        print("🏁 Fin de transmisión enviado")
+        print("🏁 End-of-stream message sent")
     
     async def handle_message(self, message):
-        """Manejar mensaje del servidor"""
+        """Handle a server message"""
         try:
             msg = json.loads(message)
             msg_type = msg.get("type")
@@ -241,33 +241,33 @@ class TranscriptionClient:
                     self.received_final = True
             
             elif msg_type == "warning":
-                print(f"⚠️  Servidor: [{msg.get('code')}] {msg.get('message')}")
+                print(f"⚠️  Server: [{msg.get('code')}] {msg.get('message')}")
 
             elif msg_type == "error":
-                print(f"❌ Error servidor: {msg.get('message')}")
+                print(f"❌ Server error: {msg.get('message')}")
             
         except Exception as e:
             print(f"Error parsing msg: {e}")
     
     async def close(self):
-        """Cerrar conexión"""
+        """Close the connection"""
         self.running = False
         if self.ws:
             await self.ws.close()
-            print("👋 Desconectado")
+            print("👋 Disconnected")
 
 
 async def main():
-    parser = argparse.ArgumentParser(description="Cliente de Test para Transcripción")
+    parser = argparse.ArgumentParser(description="Test client for the transcription server")
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--file", type=str, help="Archivo WAV a enviar")
-    group.add_argument("--mic", action="store_true", help="Usar micrófono")
-    group.add_argument("--generate", choices=["silence", "noise", "tone", "sweep"], help="Generar audio sintético")
+    group.add_argument("--file", type=str, help="WAV file to send")
+    group.add_argument("--mic", action="store_true", help="Use the microphone")
+    group.add_argument("--generate", choices=["silence", "noise", "tone", "sweep"], help="Generate synthetic audio")
     
-    parser.add_argument("--duration", type=float, default=5.0, help="Duración para generación (segundos)")
-    parser.add_argument("--freq", type=float, default=440.0, help="Frecuencia para tono (Hz)")
-    parser.add_argument("--url", type=str, default="ws://localhost:9001", help="URL del servidor")
-    parser.add_argument("--token", type=str, help="Token de autenticación")
+    parser.add_argument("--duration", type=float, default=5.0, help="Duration for generated audio (seconds)")
+    parser.add_argument("--freq", type=float, default=440.0, help="Tone frequency (Hz)")
+    parser.add_argument("--url", type=str, default="ws://localhost:9001", help="Server URL")
+    parser.add_argument("--token", type=str, help="Authentication token")
     
     args = parser.parse_args()
     
@@ -279,7 +279,7 @@ async def main():
         
         if args.file:
             if not Path(args.file).exists():
-                print(f"❌ Archivo no encontrado: {args.file}")
+                print(f"❌ File not found: {args.file}")
                 return
             await client.send_audio_file(args.file)
             
@@ -290,26 +290,26 @@ async def main():
             await client.send_generated_audio(args.generate, args.duration, args.freq)
             
     except KeyboardInterrupt:
-        print("\n👋 Grabación interrumpida por usuario. Obteniendo último bloque de texto...")
+        print("\n👋 Recording interrupted by user. Fetching the last block of text...")
         client.running = False
 
     try:
-        # Enviar fin y esperar respuesta final si todo salió bien o si se interrumpió la grabación
+        # Send end and wait for the final response, whether it finished normally or was interrupted
         if client.ws and not client.ws.closed:
             await client.send_end()
             
-            print("⏳ Esperando transcripción final...")
-            # Poner un timeout lógico en caso de que el servidor no responda is_final=true
+            print("⏳ Waiting for the final transcription...")
+            # Reasonable timeout in case the server never replies with is_final=true
             t_end = asyncio.get_event_loop().time() + 10.0
             while not client.received_final and asyncio.get_event_loop().time() < t_end:
                 await client.process_pending_messages()
                 await asyncio.sleep(0.05)
                 
             if not client.received_final:
-                print("⚠️  Tiempo de espera agotado sin recibir is_final=true")
+                print("⚠️  Timed out without receiving is_final=true")
             
     except Exception as e:
-        print(f"❌ Error fatal: {e}")
+        print(f"❌ Fatal error: {e}")
     finally:
         await client.close()
 

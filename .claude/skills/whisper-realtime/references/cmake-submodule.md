@@ -120,7 +120,7 @@ ENV LIBRARY_PATH="/usr/local/cuda/lib64/stubs:${LIBRARY_PATH}"
 # Fix: rebuild with static libs:
 cmake -B build -DBUILD_SHARED_LIBS=OFF -DGGML_CUDA=1
 # Verify binary is self-contained:
-ldd build/transcription_server | grep "not found"  # should be empty
+ldd build/fogar-transcriber | grep "not found"  # should be empty
 ```
 
 ### `error: no matching function for call to 'whisper_full_default_params'`
@@ -145,8 +145,8 @@ include_directories(third_party/nlohmann)  # header-only, just copy json.hpp
 # Build stage must have:
 RUN apt-get install -y \
     build-essential cmake git \
-    libboost-all-dev libssl-dev \
-    libmosquitto-dev libmosquittopp-dev
+    libboost-all-dev libssl-dev pkg-config \
+    libavformat-dev libavcodec-dev libavutil-dev libswresample-dev
 
 # COPY before cmake:
 COPY . .  # includes third_party/whisper.cpp submodule
@@ -167,11 +167,11 @@ RUN cmake -B build \
 
 ```bash
 # Method 1: Check server startup log
-./build/transcription_server --model models/ggml-base.bin 2>&1 | head -20
+./build/fogar-transcriber --model models/ggml-base.bin 2>&1 | head -20
 # Look for: "BLAS = 1" or "CUDA = 1" or "ggml_cuda_init: found X CUDA devices"
 
 # Method 2: Check binary linkage
-ldd build/transcription_server | grep -E "cuda|cublas"
+ldd build/fogar-transcriber | grep -E "cuda|cublas"
 # Should show: libcuda.so.1 => /usr/lib/x86_64-linux-gnu/libcuda.so.1
 
 # Method 3: nvidia-smi during inference
