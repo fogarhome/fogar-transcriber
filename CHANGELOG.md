@@ -1,3 +1,21 @@
+# [2.0.0](https://github.com/fogarhome/fogar-transcriber/compare/v1.4.2...v2.0.0) (2026-12-09)
+
+* refactor!: remove the legacy jota-db external auth API ([#94](https://github.com/fogarhome/fogar-transcriber/issues/94)) [skip ci] ([c48c1fe](https://github.com/fogarhome/fogar-transcriber/commit/c48c1feda162720fae98a82cda91b872f6e8636e))
+* refactor!: rename the binary and project to fogar-transcriber ([#97](https://github.com/fogarhome/fogar-transcriber/issues/97)) [skip ci] ([d85e26d](https://github.com/fogarhome/fogar-transcriber/commit/d85e26dc11c2a8b900bc6b85ff495cad3fc8aedd))
+
+### Bug Fixes
+
+* keep tokens and transcripts out of the logs ([#95](https://github.com/fogarhome/fogar-transcriber/issues/95)) [skip ci] ([8b39858](https://github.com/fogarhome/fogar-transcriber/commit/8b39858713dd42a02049a4d9367cfddab84ca94f))
+
+### BREAKING CHANGES
+
+* the executable is now fogar-transcriber (the Docker image
+  and container keep the jota-transcriber name for now).
+* the external auth API is gone. --auth-api-url,
+  --auth-api-secret, --auth-api-timeout and --auth-cache-ttl are rejected as
+  unknown arguments, and any AUTH_API_* variable in the environment or .env
+  stops the server at startup. Use AUTH_TOKEN instead.
+
 ## [1.4.2](https://github.com/Jota-project/jota-transcriber/compare/v1.4.1...v1.4.2) (2026-07-17)
 
 
