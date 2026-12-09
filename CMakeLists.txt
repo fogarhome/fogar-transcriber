@@ -48,8 +48,6 @@ if(BUILD_SERVER)
         src/server/ConnectionLimiter.cpp
         src/server/TrustedProxyResolver.cpp
         src/server/ConnectionGuard.cpp
-        src/auth/ApiAuthClient.cpp
-        src/auth/AuthCache.cpp
         src/audio/AudioDecoder.cpp
         src/server/MultipartParser.cpp
         src/server/HttpRouter.cpp

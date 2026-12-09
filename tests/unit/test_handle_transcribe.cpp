@@ -2,7 +2,6 @@
 #include "server/handlers/HandleTranscribe.h"
 #include "server/ServerConfig.h"
 #include "server/AuthManager.h"
-#include "auth/ApiAuthConfig.h"
 #include "whisper/ModelCache.h"
 #include "whisper/InferenceLimiter.h"
 #include <filesystem>
@@ -101,8 +100,7 @@ protected:
         // VAD gating set config.vad_model_path explicitly (see below).
         config.vad_model_path  = "";
         ModelCache::instance().configure(-1); // keep forever during tests
-        ApiAuthConfig auth_cfg;               // no auth token → auth disabled
-        no_auth = std::make_shared<AuthManager>(auth_cfg);
+        no_auth = std::make_shared<AuthManager>(""); // no auth token → auth disabled
     }
 
     void TearDown() override {
@@ -443,9 +441,7 @@ TEST_F(HandleTranscribeTest, Returns413WhenBodyExceedsMaxUploadBytes) {
 }
 
 TEST_F(HandleTranscribeTest, Returns401WhenAuthEnabledAndTokenMissing) {
-    ApiAuthConfig auth_cfg;
-    auth_cfg.static_token = "secret-token";
-    auto with_auth = std::make_shared<AuthManager>(auth_cfg);
+    auto with_auth = std::make_shared<AuthManager>("secret-token");
 
     auto audio = makeSilentWav(0.5f);
     auto body  = makeMultipartBody("bnd", audio);

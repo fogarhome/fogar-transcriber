@@ -18,6 +18,7 @@ add_executable(unit_tests
     unit/test_socket_util.cpp
     unit/test_handshake_watchdog.cpp
     unit/test_session_handler.cpp
+    unit/test_auth_manager.cpp
     # Fuentes del servidor que no tienen dependencias de Boost/OpenSSL
     ${CMAKE_SOURCE_DIR}/src/audio/AudioDecoder.cpp
     ${CMAKE_SOURCE_DIR}/src/server/ConnectionLimiter.cpp
@@ -27,8 +28,6 @@ add_executable(unit_tests
     ${CMAKE_SOURCE_DIR}/src/server/MultipartParser.cpp
     ${CMAKE_SOURCE_DIR}/src/server/HttpRouter.cpp
     ${CMAKE_SOURCE_DIR}/src/server/SessionHandler.cpp
-    ${CMAKE_SOURCE_DIR}/src/auth/AuthCache.cpp
-    ${CMAKE_SOURCE_DIR}/src/auth/ApiAuthClient.cpp
     ${CMAKE_SOURCE_DIR}/src/server/handlers/HandleTranscribe.cpp
 )
 

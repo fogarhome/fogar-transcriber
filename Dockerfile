@@ -53,9 +53,9 @@ ENV LIBRARY_PATH="/usr/local/cuda/lib64/stubs:${LIBRARY_PATH}"
 # Boost y OpenSSL ya están instalados arriba — los find_package pasan sin error.
 COPY third_party/ third_party/
 COPY CMakeLists.txt .
-# CMake verifica existencia de fuentes en configure; crear stubs vacíos para
-# que la configuración pase sin necesitar src/ todavía (se sobreescriben luego).
-RUN mkdir -p src/whisper src/server src/server/handlers src/auth src/audio && \
+# CMake checks that sources exist at configure time; create empty stubs so
+# configuration passes without src/ yet (they are overwritten later).
+RUN mkdir -p src/whisper src/server src/server/handlers src/audio && \
     touch src/whisper/StreamingWhisperEngine.cpp \
           src/whisper/VadGate.cpp \
           src/server.cpp \
@@ -65,8 +65,6 @@ RUN mkdir -p src/whisper src/server src/server/handlers src/auth src/audio && \
           src/server/ConnectionLimiter.cpp \
           src/server/TrustedProxyResolver.cpp \
           src/server/ConnectionGuard.cpp \
-          src/auth/ApiAuthClient.cpp \
-          src/auth/AuthCache.cpp \
           src/audio/AudioDecoder.cpp \
           src/server/MultipartParser.cpp \
           src/server/HttpRouter.cpp \

@@ -12,12 +12,12 @@
 #include <unordered_map>
 #include <sstream>
 #include <cstdlib>
+#include <unistd.h> // environ
 #include "server/SessionHandler.h"
 #include "server/ServerConfig.h"
 #include "server/ConnectionLimiter.h"
 #include "server/TrustedProxyResolver.h"
 #include "server/AuthManager.h"
-#include "auth/ApiAuthConfig.h"
 #include "whisper/ModelCache.h"
 #include "whisper/InferenceLimiter.h"
 #include "server/SessionTracker.h"
@@ -94,17 +94,13 @@ ServerConfig configFromEnv() {
     if (auto v = env("AUTH_TOKEN"); !v.empty())
         cfg.auth_token = v;
 
-    if (auto v = env("AUTH_API_URL"); !v.empty())
-        cfg.auth_api_url = v;
-
-    if (auto v = env("AUTH_API_SECRET"); !v.empty())
-        cfg.auth_api_secret = v;
-
-    if (auto v = env("AUTH_CACHE_TTL"); !v.empty())
-        cfg.auth_cache_ttl = std::stoi(v);
-
-    if (auto v = env("AUTH_API_TIMEOUT"); !v.empty())
-        cfg.auth_api_timeout = std::stoi(v);
+    // The external auth API (jota-db) was removed. Refuse to start rather than
+    // silently run without auth when an old config still sets it.
+    if (auto removed = AuthManager::findRemovedAuthVar(environ); !removed.empty()) {
+        Log::error(removed + " is no longer supported (the external auth API was removed). "
+                   "Unset all AUTH_API_* variables; use AUTH_TOKEN for static-token auth, or leave it unset to disable auth.");
+        std::exit(1);
+    }
 
     if (auto v = env("TLS_CERT"); !v.empty())
         cfg.cert_path = v;
@@ -182,8 +178,6 @@ void printUsage(const char* binary) {
     std::cout << "Usage: " << binary
               << " [--model path] [--bind address] [--port N]"
               << " [--auth-token TOKEN]"
-              << " [--auth-api-url URL] [--auth-api-secret SECRET]"
-              << " [--auth-cache-ttl N] [--auth-api-timeout N]"
               << " [--cert cert.pem] [--key key.pem]"
               << " [--max-connections N] [--max-connections-per-ip N]"
               << " [--trusted-proxy-hosts HOSTS] [--trusted-proxy-refresh-sec N]"
@@ -207,7 +201,7 @@ void printUsage(const char* binary) {
               << "  --vad-samples-overlap F    overlap seconds between segments (default: 0.1)\n";
     std::cout << "All options can also be set via environment variables (or a .env file):" << std::endl;
     std::cout << "  MODEL_PATH, BIND_ADDRESS, PORT," << std::endl;
-    std::cout << "  AUTH_TOKEN, AUTH_API_URL, AUTH_API_SECRET, AUTH_CACHE_TTL, AUTH_API_TIMEOUT," << std::endl;
+    std::cout << "  AUTH_TOKEN," << std::endl;
     std::cout << "  TLS_CERT, TLS_KEY, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP," << std::endl;
     std::cout << "  TRUSTED_PROXY_HOSTS, TRUSTED_PROXY_REFRESH_SEC," << std::endl;
     std::cout << "  WHISPER_BEAM_SIZE, WHISPER_THREADS, MAX_CONCURRENT_INFERENCE," << std::endl;
@@ -248,14 +242,6 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.port = static_cast<unsigned short>(std::stoul(argv[++i]));
         } else if (arg == "--auth-token" && i + 1 < argc) {
             config.auth_token = argv[++i];
-        } else if (arg == "--auth-api-url" && i + 1 < argc) {
-            config.auth_api_url = argv[++i];
-        } else if (arg == "--auth-api-secret" && i + 1 < argc) {
-            config.auth_api_secret = argv[++i];
-        } else if (arg == "--auth-cache-ttl" && i + 1 < argc) {
-            config.auth_cache_ttl = std::stoi(argv[++i]);
-        } else if (arg == "--auth-api-timeout" && i + 1 < argc) {
-            config.auth_api_timeout = std::stoi(argv[++i]);
         } else if (arg == "--cert" && i + 1 < argc) {
             config.cert_path = argv[++i];
         } else if (arg == "--key" && i + 1 < argc) {
@@ -373,18 +359,11 @@ int main(int argc, char* argv[]) {
         std::cout << "────────────────" << std::endl;
 
         bool use_ssl    = !config.cert_path.empty() && !config.key_path.empty();
-        bool auth_enabled = !config.auth_api_url.empty();
 
         Log::info("Model:   " + config.model_path);
         Log::info("Bind:    " + config.bind_address + ":" + std::to_string(config.port));
         Log::info("SSL:     " + std::string(use_ssl ? "enabled" : "disabled"));
-        if (auth_enabled) {
-            Log::info("Auth:    API " + config.auth_api_url +
-                      "  cache=" + std::to_string(config.auth_cache_ttl) + "s" +
-                      "  timeout=" + std::to_string(config.auth_api_timeout) + "s");
-        } else {
-            Log::info("Auth:    disabled");
-        }
+        Log::info("Auth:    " + std::string(config.auth_token.empty() ? "disabled" : "static token"));
         Log::info("Limits:  " + std::to_string(config.max_connections) + " total, " +
                   std::to_string(config.max_connections_per_ip) + " per IP");
         Log::info("Whisper: beam_size=" + std::to_string(config.whisper_beam_size) +
@@ -452,13 +431,7 @@ int main(int argc, char* argv[]) {
                 });
         }
 
-        ApiAuthConfig auth_config;
-        auth_config.static_token      = config.auth_token;
-        auth_config.api_base_url      = config.auth_api_url;
-        auth_config.api_secret_key    = config.auth_api_secret;
-        auth_config.cache_ttl_seconds = config.auth_cache_ttl;
-        auth_config.timeout_seconds   = config.auth_api_timeout;
-        auto auth_manager = std::make_shared<AuthManager>(auth_config);
+        auto auth_manager = std::make_shared<AuthManager>(config.auth_token);
 
         Log::info("Listening on " + std::string(use_ssl ? "wss" : "ws") +
                   "://" + config.bind_address + ":" + std::to_string(config.port));
