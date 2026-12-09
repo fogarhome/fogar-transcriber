@@ -29,12 +29,6 @@ public:
     static void warn (const std::string& msg, const std::string& ctx = "") { write(Level::WARN,  msg, ctx); }
     static void error(const std::string& msg, const std::string& ctx = "") { write(Level::ERROR, msg, ctx); }
 
-    // Mask a token/key for safe logging: show first 6 chars + "..."
-    static std::string maskKey(const std::string& key) {
-        if (key.size() <= 6) return "***";
-        return key.substr(0, 6) + "...";
-    }
-
 private:
     enum class Level { DEBUG, INFO, WARN, ERROR };
 

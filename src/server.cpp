@@ -307,7 +307,8 @@ ServerConfig parseArgs(int argc, char* argv[]) {
         } else if (arg == "--max-audio-duration-sec" && i + 1 < argc) {
             config.max_audio_duration_sec = std::stoi(argv[++i]);
         } else {
-            Log::error("Unknown argument: " + arg);
+            // Drop anything after '=': "--auth-token=VALUE" must not print the secret.
+            Log::error("Unknown argument: " + arg.substr(0, arg.find('=')));
             printUsage(argv[0]);
             std::exit(1);
         }
