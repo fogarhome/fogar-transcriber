@@ -84,10 +84,9 @@ RUN cmake -B build \
 RUN cmake --build build --target whisper -j2
 
 # ── Fase B: código del servidor ────────────────────────────────────────────
-# Solo se invalida cuando cambia src/ o generate_certs.sh.
-# cmake detecta que whisper/ggml ya están compilados y los omite.
+# Only invalidated when src/ changes.
+# cmake detects that whisper/ggml are already built and skips them.
 COPY src/ src/
-COPY generate_certs.sh .
 RUN cmake -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SERVER=ON \
@@ -119,9 +118,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Copia de binarios y utilidades
+# Binary and helper scripts
 COPY --from=builder /app/build/jota-transcriber /app/jota-transcriber
-COPY --from=builder /app/generate_certs.sh /app/generate_certs.sh
+COPY scripts/generate_certs.sh /app/generate_certs.sh
 
 RUN mkdir -p /app/models && chown -R appuser:appuser /app
 USER appuser
