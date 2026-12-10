@@ -21,11 +21,7 @@
 #include "whisper/ModelCache.h"
 #include "whisper/InferenceLimiter.h"
 #include "server/SessionTracker.h"
-#include "server/HttpRouter.h"
-#include "server/handlers/HandleHealth.h"
-#include "server/handlers/HandleReady.h"
-#include "server/handlers/HandleMetrics.h"
-#include "server/handlers/HandleTranscribe.h"
+#include "server/Routes.h"
 #include "log/Log.h"
 
 using tcp = boost::asio::ip::tcp;
@@ -172,6 +168,12 @@ ServerConfig configFromEnv() {
     if (auto v = env("MAX_AUDIO_DURATION_SEC"); !v.empty())
         cfg.max_audio_duration_sec = std::stoi(v);
 
+    if (auto v = env("ENABLE_HTTP_API"); !v.empty())
+        cfg.enable_http_api = (v == "true" || v == "1");
+
+    if (auto v = env("ENABLE_METRICS"); !v.empty())
+        cfg.enable_metrics = (v == "true" || v == "1");
+
     return cfg;
 }
 
@@ -194,7 +196,8 @@ void printUsage(const char* binary) {
               << " [--vad-samples-overlap F]"
               << " [--env-file path]"
               << " [--max-upload-bytes N]"
-              << " [--max-audio-duration-sec N]" << std::endl;
+              << " [--max-audio-duration-sec N]"
+              << " [--enable-http-api] [--disable-metrics]" << std::endl;
     std::cout << "  --vad-model PATH           VAD (Silero) model file (default: third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin)\n"
               << "  --vad-threshold F          VAD speech probability threshold (default: 0.5)\n"
               << "  --vad-min-speech-ms N      min speech segment duration (default: 250)\n"
@@ -213,6 +216,7 @@ void printUsage(const char* binary) {
     std::cout << "  WHISPER_NO_SPEECH_THOLD, WHISPER_LOGPROB_THOLD" << std::endl;
     std::cout << "  FLUSH_MIN_NEW_AUDIO_MS" << std::endl;
     std::cout << "  MAX_UPLOAD_BYTES, MAX_AUDIO_DURATION_SEC" << std::endl;
+    std::cout << "  ENABLE_HTTP_API (default false), ENABLE_METRICS (default true)" << std::endl;
     std::cout << "CLI arguments override environment variables." << std::endl;
 }
 
@@ -311,6 +315,10 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.max_upload_bytes = static_cast<size_t>(std::stoull(argv[++i]));
         } else if (arg == "--max-audio-duration-sec" && i + 1 < argc) {
             config.max_audio_duration_sec = std::stoi(argv[++i]);
+        } else if (arg == "--enable-http-api") {
+            config.enable_http_api = true;
+        } else if (arg == "--disable-metrics") {
+            config.enable_metrics = false;
         } else {
             // Drop anything after '=': "--auth-token=VALUE" must not print the secret.
             Log::error("Unknown argument: " + arg.substr(0, arg.find('=')));
@@ -321,36 +329,6 @@ ServerConfig parseArgs(int argc, char* argv[]) {
 
     return config;
 }
-
-
-HttpRouter buildRouter(const ServerConfig& config,
-                       const std::shared_ptr<AuthManager>& auth,
-                       const std::shared_ptr<ConnectionLimiter>& limiter) {
-    HttpRouter router;
-
-    router.add(http::verb::get, "/health",
-        [](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
-            HandleHealth::handle(req, send, cfg, a);
-        });
-
-    router.add(http::verb::get, "/ready",
-        [](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
-            HandleReady::handle(req, send, cfg, a);
-        });
-
-    router.add(http::verb::get, "/metrics",
-        [limiter](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
-            HandleMetrics::handle(req, send, cfg, a, limiter);
-        });
-
-    router.add(http::verb::post, "/v1/audio/transcriptions",
-        [](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
-            HandleTranscribe::handle(req, send, cfg, a);
-        });
-
-    return router;
-}
-
 
 
 } // namespace
@@ -380,6 +358,7 @@ int main(int argc, char* argv[]) {
         Log::info("Bind:    " + config.bind_address + ":" + std::to_string(config.port));
         Log::info("SSL:     " + std::string(use_ssl ? "enabled" : "disabled"));
         Log::info("Auth:    " + std::string(config.auth_token.empty() ? "disabled" : "static token"));
+        Log::info("Endpoints: " + enabledEndpoints(config));
         Log::info("Limits:  " + std::to_string(config.max_connections) + " total, " +
                   std::to_string(config.max_connections_per_ip) + " per IP");
         Log::info("Whisper: beam_size=" + std::to_string(config.whisper_beam_size) +
@@ -468,7 +447,7 @@ int main(int argc, char* argv[]) {
             stop_trusted_refresh = true;
         });
 
-        HttpRouter router = buildRouter(config, auth_manager, limiter);
+        HttpRouter router = buildRouter(config, limiter);
 
         while (acceptor.is_open()) {
             tcp::socket socket(ioc);

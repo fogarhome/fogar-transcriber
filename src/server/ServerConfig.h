@@ -49,4 +49,9 @@ struct ServerConfig {
     // separate from whisper_temperature_inc (WS path) so streaming sessions
     // keep their low-latency default of 0.0 unchanged.
     float whisper_temperature_inc_http = 0.2f; // whisper.cpp's own upstream default
+
+    // Optional HTTP endpoints (see Routes.h). The OpenAI-style endpoint feeds
+    // client files to FFmpeg, so it is off unless asked for.
+    bool enable_http_api = false; // POST /v1/audio/transcriptions
+    bool enable_metrics  = true;  // GET /metrics (aggregate counters only)
 };
