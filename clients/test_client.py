@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Test client for the streaming transcription server.
+Test client for the streaming transcription server (WebSocket protocol 2).
 
+Sends `start`, streams audio, sends `commit` and waits for the `final`.
 Supports several input modes:
 1. WAV file (--file)
 2. Microphone (--mic)
@@ -69,21 +70,27 @@ class TranscriptionClient:
         )
         print("✓ Connected")
     
-    async def configure(self, language="es", token=None, vad_thold=0.0):
-        """Send the initial configuration"""
-        config_msg = {
-            "type": "config",
+    async def start(self, language="es", token=None, partials=None, endpointing_ms=None):
+        """Send `start` and wait for `ready`. Returns True when the session is ready."""
+        start_msg = {
+            "type": "start",
+            "protocol": 2,
             "language": language,
         }
 
         if token:
-            config_msg["token"] = token
+            start_msg["token"] = token
 
-        if vad_thold > 0.0:
-            config_msg["vad_thold"] = vad_thold
+        if partials is not None:
+            start_msg["partials"] = partials
 
-        print(f"⚙️  Sending configuration: {config_msg}")
-        await self.ws.send(json.dumps(config_msg))
+        if endpointing_ms is not None:
+            start_msg["endpointing"] = {"silence_ms": endpointing_ms}
+
+        # Never print the token
+        shown = {k: v for k, v in start_msg.items() if k != "token"}
+        print(f"⚙️  Sending start: {shown}")
+        await self.ws.send(json.dumps(start_msg))
         
         # Wait for the "ready" response
         response = await self.ws.recv()
@@ -91,8 +98,9 @@ class TranscriptionClient:
         
         if msg["type"] == "ready":
             print(f"✓ Server ready: {msg}")
-        else:
-            print(f"⚠️  Unexpected response: {msg}")
+            return True
+        print(f"❌ Unexpected response: {msg}")
+        return False
     
     async def send_audio_chunk(self, float_samples, sample_rate=16000):
         """Send one audio chunk (float32 array)"""
@@ -220,11 +228,10 @@ class TranscriptionClient:
         except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
             pass
     
-    async def send_end(self):
-        """Send the end-of-stream message"""
-        end_msg = {"type": "end"}
-        await self.ws.send(json.dumps(end_msg))
-        print("🏁 End-of-stream message sent")
+    async def send_commit(self):
+        """End the current utterance; the server answers with a `final`"""
+        await self.ws.send(json.dumps({"type": "commit"}))
+        print("🏁 Commit sent")
     
     async def handle_message(self, message):
         """Handle a server message"""
@@ -232,19 +239,24 @@ class TranscriptionClient:
             msg = json.loads(message)
             msg_type = msg.get("type")
             
-            if msg_type == "transcription":
-                is_final = msg.get("is_final", False)
-                text = msg.get("text", "")
-                marker = "🔴" if is_final else "⚪"
-                print(f"{marker} {text}")
-                if is_final:
-                    self.received_final = True
+            if msg_type == "segment":
+                print(f"🟢 [{msg.get('start_ms')}-{msg.get('end_ms')} ms] {msg.get('text', '')}")
+
+            elif msg_type == "partial":
+                print(f"⚪ {msg.get('text', '')}")
+
+            elif msg_type == "final":
+                extra = ""
+                if msg.get("reason"):
+                    extra = f" (reason: {msg['reason']}, complete: {msg.get('complete')})"
+                print(f"🔴 {msg.get('text', '')}{extra}")
+                self.received_final = True
             
             elif msg_type == "warning":
                 print(f"⚠️  Server: [{msg.get('code')}] {msg.get('message')}")
 
             elif msg_type == "error":
-                print(f"❌ Server error: {msg.get('message')}")
+                print(f"❌ Server error: [{msg.get('code')}] {msg.get('message')}")
             
         except Exception as e:
             print(f"Error parsing msg: {e}")
@@ -268,6 +280,9 @@ async def main():
     parser.add_argument("--freq", type=float, default=440.0, help="Tone frequency (Hz)")
     parser.add_argument("--url", type=str, default="ws://localhost:9001", help="Server URL")
     parser.add_argument("--token", type=str, help="Authentication token")
+    parser.add_argument("--partials", choices=["on", "off"], default="on", help="Ask for partial transcripts (default: on)")
+    parser.add_argument("--endpointing-ms", type=int, metavar="N",
+                        help="Let the server end the utterance after N ms of silence (200-10000; default: off)")
     
     args = parser.parse_args()
     
@@ -275,7 +290,10 @@ async def main():
     
     try:
         await client.connect()
-        await client.configure(token=args.token)
+        if not await client.start(token=args.token, partials=(args.partials == "on"),
+                                  endpointing_ms=args.endpointing_ms):
+            await client.close()
+            return
         
         if args.file:
             if not Path(args.file).exists():
@@ -294,19 +312,23 @@ async def main():
         client.running = False
 
     try:
-        # Send end and wait for the final response, whether it finished normally or was interrupted
-        if client.ws and not client.ws.closed:
-            await client.send_end()
+        # Commit and wait for the final, whether it finished normally or was interrupted.
+        # With --endpointing-ms the server may already have ended the utterance; the commit
+        # then gets an empty final, which is what we wait for.
+        if client.ws:
+            # Ignore the final of an endpointing/silence cut: wait for the commit's own
+            client.received_final = False
+            await client.send_commit()
             
             print("⏳ Waiting for the final transcription...")
-            # Reasonable timeout in case the server never replies with is_final=true
+            # Reasonable timeout in case the server never sends the final
             t_end = asyncio.get_event_loop().time() + 10.0
             while not client.received_final and asyncio.get_event_loop().time() < t_end:
                 await client.process_pending_messages()
                 await asyncio.sleep(0.05)
                 
             if not client.received_final:
-                print("⚠️  Timed out without receiving is_final=true")
+                print("⚠️  Timed out without receiving the final")
             
     except Exception as e:
         print(f"❌ Fatal error: {e}")

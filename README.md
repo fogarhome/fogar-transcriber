@@ -1,6 +1,6 @@
 ![Status: Maintained](https://img.shields.io/badge/status-Maintained-2ea44f)
 
-> **Role in the Fogar ecosystem:** streaming speech-to-text (STT) microservice for the Fogar gateway. Receives PCM Float32 audio over WebSocket and emits partial + final transcriptions. Receives `language` and `vad_thold` from the gateway's per-client configuration.
+> **Role in the Fogar ecosystem:** streaming speech-to-text (STT) microservice for the Fogar gateway. Receives PCM Float32 audio over WebSocket (protocol 2) and emits segments, partials and finals. Receives `language` (and optionally `partials`, `prompt` and `endpointing`) from the gateway's per-client configuration.
 >
 > Part of [Fogar Home](https://github.com/fogarhome).
 
@@ -13,18 +13,19 @@
 [![C++ Standard](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 [![CUDA Support](https://img.shields.io/badge/CUDA-Ready-green.svg)](https://developer.nvidia.com/cuda-zone)
 
-High-performance real-time audio transcription microservice built with C++17 and [whisper.cpp](https://github.com/ggerganov/whisper.cpp). Clients stream raw PCM audio over WebSocket and receive partial and final transcription results as JSON. An optional OpenAI-compatible HTTP endpoint (`POST /v1/audio/transcriptions`, off by default) transcribes whole files.
+High-performance real-time audio transcription microservice built with C++17 and [whisper.cpp](https://github.com/ggerganov/whisper.cpp). Clients stream raw PCM audio over WebSocket and receive confirmed segments, provisional partials and a final per utterance as JSON. An optional OpenAI-compatible HTTP endpoint (`POST /v1/audio/transcriptions`, off by default) transcribes whole files.
 
 ## Features
 
-- Real-time streaming with partial transcriptions while audio is being sent
+- Real-time streaming: Silero VAD cuts audio at pauses, each chunk is decoded once and sent as a `segment` that never changes; optional provisional `partial`s for the open chunk
+- Utterances ended by the client (`commit`), by opt-in server-side endpointing, or by a 60 s silence safety net
 - WebSocket (WS) and WebSocket over TLS (WSS)
 - OpenAI-compatible file transcription over HTTP (`POST /v1/audio/transcriptions`, opt-in)
 - Authentication: optional static token (`AUTH_TOKEN`)
 - Per-IP and global connection limits, with an opt-in DNS-based exemption for a trusted gateway proxy
-- Non-blocking inference — GPU saturation skips a cycle instead of blocking
-- Audio buffer high-water mark (20s) with `flow_control` pause/resume and `dropped_chunks` warnings
-- Silero VAD silence gating (always on) and a hallucination guard against Whisper decoder loops
+- Non-blocking reads — the socket never waits for inference; chunks wait for a GPU slot and partials never take the last one
+- Decode-queue high-water mark (20s) with `flow_control` pause/resume and `dropped_chunks` warnings
+- Silero VAD (always on) and a hallucination guard against Whisper decoder loops
 - Prometheus metrics at `/metrics`, health check at `/health`, readiness at `/ready`
 - Docker with NVIDIA GPU support
 
@@ -96,7 +97,7 @@ The server is meant to sit behind fogar-gateway (or another authenticating proxy
 - **Loopback bind.** It listens on `127.0.0.1` unless `--bind` / `BIND_ADDRESS` says otherwise.
 - **No unauthenticated exposure.** On any non-loopback bind (including `0.0.0.0` and `::`) it refuses to start without `AUTH_TOKEN`. Set `ALLOW_NO_AUTH=true` (or `--allow-no-auth`) only when something else, such as a firewall, already restricts who can reach the port. A token shorter than 32 characters is always refused.
 - **Minimal HTTP surface.** `/health`, `/ready` and the WebSocket are always on; `/metrics` is on (aggregate counters only) and can be turned off with `ENABLE_METRICS=false` / `--disable-metrics`; `POST /v1/audio/transcriptions` is off unless `ENABLE_HTTP_API=true` / `--enable-http-api`. That endpoint decodes client files with FFmpeg and reads the whole body before checking the token: enable it only with `AUTH_TOKEN` set or behind an authenticating proxy.
-- **WebSocket limits.** Messages over 1 MB close the connection; a client must send a valid `config` within `AUTH_TIMEOUT_SEC` (10 s); sessions end after `MAX_SESSION_SEC` (30 min) with a `SESSION_TOO_LONG` error.
+- **WebSocket limits.** Messages over 1 MB close the connection; a client must send a valid `start` within `AUTH_TIMEOUT_SEC` (10 s); one utterance may hold at most `MAX_SESSION_SEC` (30 min) of audio, then the server sends `UTTERANCE_TOO_LONG` and closes.
 - **TLS** (`--cert` / `--key`) is up to the deployment: on loopback it adds nothing; on a network, terminate it here or in the proxy.
 
 > **Note on ports:** the binary listens on `9001` by default (`--port`). `.env.example` sets `PORT=8003`, which is what the Docker deployment uses. fogar-gateway's `TRANSCRIBER_WS_URL` defaults to `localhost:9000`, so set it to the port the transcriber actually listens on (e.g. `ws://localhost:8003`).
@@ -112,9 +113,9 @@ Some tests need model files in `third_party/whisper.cpp/models/`:
 
 | Model file | Used by |
 |---|---|
-| `ggml-small.bin` | `test_model_cache.cpp`, `test_streaming_whisper_engine.cpp`, `test_handle_transcribe.cpp` |
-| `ggml-base.bin` | two real-model tests in `test_streaming_session.cpp` |
-| `ggml-silero-v5.1.2.bin` | `test_vad_gate.cpp`, `test_handle_transcribe.cpp`, VAD tests in `test_streaming_whisper_engine.cpp` |
+| `ggml-small.bin` | `test_model_cache.cpp`, `test_handle_transcribe.cpp` |
+| `ggml-base.bin` | real-model tests in `test_streaming_session.cpp` and `test_transcription_pipeline.cpp` |
+| `ggml-silero-v5.1.2.bin` | `test_vad_gate.cpp`, `test_handle_transcribe.cpp`, real-VAD tests in `test_speech_segmenter.cpp`, `test_streaming_session.cpp` and `test_transcription_pipeline.cpp` |
 
 Tests skip automatically when their model is absent. CI does not download models, so it runs only the model-free tests; run the full suite locally with all three models present.
 
@@ -163,8 +164,8 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--trusted-proxy-refresh-sec N` | `30` | DNS re-resolution interval for `--trusted-proxy-hosts` |
 | `--session-timeout-sec N` | `30` | Idle session timeout |
 | `--handshake-timeout-sec N` | `10` | Seconds to complete the TLS / HTTP-upgrade handshake before the socket is closed |
-| `--auth-timeout-sec N` | `10` | Seconds after the WebSocket upgrade to send a valid `config` (0 = off) |
-| `--max-session-sec N` | `1800` | Maximum WebSocket session duration (0 = unlimited) |
+| `--auth-timeout-sec N` | `10` | Seconds after the WebSocket upgrade to send a valid `start` (0 = off) |
+| `--max-session-sec N` | `1800` | Maximum audio in one utterance, before `commit` (0 = unlimited) |
 | `--shutdown-timeout-sec N` | `10` | Graceful shutdown wait |
 | `--whisper-beam-size N` | `1` | Beam size (1 = greedy, fastest) |
 | `--whisper-threads N` | `4` | CPU threads per inference |
@@ -176,18 +177,17 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--whisper-temperature-inc-http F` | `0.2` | Same, but for `POST /v1/audio/transcriptions` only — whisper.cpp's own upstream default |
 | `--whisper-no-speech-thold F` | `0.3` | Probability threshold to reject non-speech segments |
 | `--whisper-logprob-thold F` | `-0.7` | Log-prob threshold to reject low-confidence segments (`-1.0` disables) |
-| `--flush-min-new-audio-ms N` | `500` | ms of new audio required before `flushLoop` re-runs inference |
 | `--max-upload-bytes N` | `26214400` (25 MB) | Max body size for `POST /v1/audio/transcriptions` |
 | `--max-audio-duration-sec N` | `600` (10 min) | Max DECODED PCM duration for `POST /v1/audio/transcriptions`, independent of upload byte size |
-| `--vad-model PATH` | `third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin` | Silero VAD model file — silence gating is always on |
-| `--vad-threshold F` | `0.5` | VAD speech probability threshold |
-| `--vad-min-speech-ms N` | `250` | Minimum speech segment duration |
-| `--vad-min-silence-ms N` | `2000` | Silence ≥ this duration is trimmed before Whisper decoding |
-| `--vad-max-speech-s F` | unlimited | Max speech segment duration before a forced split |
-| `--vad-speech-pad-ms N` | `400` | Audio kept on each side of a detected speech segment |
-| `--vad-samples-overlap F` | `0.1` | Overlap (seconds) between adjacent speech segments |
+| `--vad-model PATH` | `third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin` | Silero VAD model file — always required (WebSocket and HTTP) |
+| `--vad-threshold F` | `0.5` | VAD speech probability threshold (WebSocket and HTTP) |
+| `--vad-min-speech-ms N` | `250` | Minimum speech segment duration (**HTTP only**) |
+| `--vad-min-silence-ms N` | `2000` | Silence ≥ this duration is trimmed before Whisper decoding (**HTTP only**) |
+| `--vad-max-speech-s F` | unlimited | Max speech segment duration before a forced split (**HTTP only**) |
+| `--vad-speech-pad-ms N` | `400` | Audio kept on each side of a detected speech segment (**HTTP only**) |
+| `--vad-samples-overlap F` | `0.1` | Overlap (seconds) between adjacent speech segments (**HTTP only**) |
 
-All flags are also available as environment variables (see `.env.example`), **except the `--vad-*` flags**, which are CLI-only — pass them via `command:` in `docker-compose.yml` if not using the defaults.
+All flags are also available as environment variables (see `.env.example`), **except the `--vad-*` flags**, which are CLI-only — pass them via `command:` in `docker-compose.yml` if not using the defaults. On the WebSocket path the segmentation rules are fixed in code (`SpeechSegmenter::Config`); only `--vad-model` and `--vad-threshold` apply to it.
 
 ## Trusted Proxy Exemption (Per-IP Limit)
 
@@ -215,7 +215,7 @@ All flags are also available as environment variables (see `.env.example`), **ex
 
 ## WebSocket Protocol
 
-Full protocol documentation in [`clients/API_GUIDE.md`](clients/API_GUIDE.md).
+Protocol 2. Full documentation in [`clients/API_GUIDE.md`](clients/API_GUIDE.md). Protocol 1 (`config` / `end` / `transcription`) is no longer supported: a v1 `config` message is rejected with `PROTOCOL_UNSUPPORTED` and the connection closes.
 
 ### Session flow
 
@@ -223,37 +223,46 @@ Full protocol documentation in [`clients/API_GUIDE.md`](clients/API_GUIDE.md).
 Client                           Server
   │                                 │
   │──── WebSocket connect ─────────►│
-  │──── JSON: config ──────────────►│
+  │──── JSON: start ───────────────►│
   │◄─── JSON: ready ────────────────│
   │                                 │
   │──── Binary: PCM float32 ───────►│
+  │◄─── JSON: partial ──────────────│  (guess for the open chunk)
   │──── Binary: PCM float32 ───────►│
-  │◄─── JSON: transcription (partial)│
-  │──── Binary: PCM float32 ───────►│
-  │◄─── JSON: transcription (partial)│
+  │◄─── JSON: segment ──────────────│  (confirmed, never changes)
   │                                 │
-  │──── JSON: end ─────────────────►│
-  │◄─── JSON: transcription (final) │
-  │◄─── WebSocket close ────────────│
+  │──── JSON: commit ──────────────►│  (end of the utterance)
+  │◄─── JSON: segment, final ───────│
+  │                                 │  (the connection stays open for the next utterance)
+  │──── WebSocket close ───────────►│  (audio after the last commit is discarded)
 ```
 
-### Config message (client → server)
+### Start message (client → server)
 
 ```json
 {
-  "type": "config",
+  "type": "start",
+  "protocol": 2,
+  "token": "YOUR_TOKEN",
   "language": "es",
-  "token": "YOUR_TOKEN"
+  "partials": true,
+  "prompt": "Names: Sito, Fogar",
+  "endpointing": {"silence_ms": 1200}
 }
 ```
 
-- `language`: ISO 639-1 code (`"es"`, `"en"`, `"fr"`, …) or `"auto"` for detection. Default: `"es"`.
+- `protocol`: required, must be `2` (`PROTOCOL_UNSUPPORTED` otherwise).
 - `token`: required only if the server has auth enabled (`AUTH_REQUIRED` / `AUTH_FAILED` otherwise).
-- `vad_thold`: per-session override of Whisper's no-speech threshold `[0.0–1.0]`. `0.0` (default) keeps the server's `--whisper-no-speech-thold`. Unrelated to the always-on Silero gating configured with `--vad-*`.
+- `language`: ISO 639-1 code (`"es"`, `"en"`, `"fr"`, …) or `"auto"` for detection. Default: `"es"`.
+- `partials`: default `true`. With `false` no `partial` messages are sent.
+- `prompt`: at most 1000 bytes, appended to the server's `--whisper-initial-prompt`.
+- `endpointing`: `{"silence_ms": 200–10000}`. Off by default; when set, the server ends the utterance after that much silence.
+
+The server answers `ready` with `protocol`, `session_id` and the active `config`.
 
 ### Audio format
 
-Binary WebSocket frames — raw PCM float32, 16 kHz, mono, little-endian. Recommended chunk size: 100–500 ms. Messages (binary or text) larger than 1 MB, or sustained input above roughly 200 KB/s, close the connection.
+Binary WebSocket frames — raw PCM float32, 16 kHz, mono, little-endian. Recommended chunk size: 100–500 ms. Messages (binary or text) larger than 1 MB, or sustained input above roughly 200 KB/s, close the connection. A connection with no message for `SESSION_TIMEOUT_SEC` (30 s) is closed.
 
 ```python
 # Convert int16 PCM to float32
@@ -265,20 +274,22 @@ ws.send(float_samples.tobytes())
 
 | `type` | When |
 |---|---|
-| `ready` | Session configured successfully (includes `protocol_version`, `session_id`, `config`) |
-| `transcription` | Partial (`is_final: false`) or final (`is_final: true`) result. A final message may carry `complete: false` and a `reason` when the last decode could not get an inference slot |
-| `status` | `state: "busy"` (with `reason: "gpu_saturated"`) when this session's inference cycles are being skipped; `state: "ok"` once it recovers |
-| `warning` | Non-fatal issue. `code: "buffer_full"` when the 20s buffer is saturated — sent every 10 dropped chunks while it stays saturated (field `dropped_chunks`, resets to 0 each time the buffer drains and a new saturation episode starts) |
-| `flow_control` | `action: "pause"` when the buffer hits the 20s high-water mark and the server starts dropping incoming audio; `action: "resume"` once it drains back below the 10s low-water mark. Informational — the server keeps dropping audio at the high-water mark regardless of whether the client honors this signal |
-| `error` | Session error with a `code` (`AUTH_REQUIRED`, `AUTH_FAILED`, `NOT_CONFIGURED`, `INVALID_MESSAGE`, `UNKNOWN_TYPE`, `PARSE_ERROR`, `AUDIO_ERROR`, `CONFIG_ERROR`, `SESSION_TOO_LONG`). The connection closes after `AUTH_FAILED`, `AUTH_REQUIRED` and `SESSION_TOO_LONG` |
+| `ready` | Session started (includes `protocol`, `session_id`, `config`) |
+| `segment` | A confirmed chunk (`utterance`, `index`, `text`, `start_ms`, `end_ms`, relative to the start of the utterance). Never changes |
+| `partial` | Provisional guess for the open chunk only (`utterance`, `text`), at most about once per second. The next `partial` or `segment` replaces it |
+| `final` | End of an utterance (`utterance`, `text` = concatenation of its segments, `complete`, optional `reason`). `reason` is absent for a client `commit`; otherwise `endpointing` or `silence_timeout` (`complete: true`), `gpu_timeout`, `decode_error` or `buffer_full` (`complete: false`, audio was lost). A commit with no new audio gives an empty final |
+| `status` | `state: "busy"` (with `reason: "gpu_saturated"`) when this session's chunks are waiting for an inference slot; `state: "ok"` once one frees up |
+| `warning` | Non-fatal issue. `code: "buffer_full"` when the decode queue is saturated — sent every 10 dropped chunks while it stays saturated (field `dropped_chunks`, resets to 0 each time the queue drains and a new saturation episode starts) |
+| `flow_control` | `action: "pause"` when more than 20s of audio waits to be decoded and the server starts dropping incoming audio; `action: "resume"` with the first audio frame accepted once it drains below 10s. Informational — the server keeps dropping audio while over the limit regardless of whether the client honors this signal |
+| `error` | Session error with a `code` (`PROTOCOL_UNSUPPORTED`, `AUTH_REQUIRED`, `AUTH_FAILED`, `NOT_STARTED`, `ALREADY_STARTED`, `INVALID_CONFIG`, `INVALID_MESSAGE`, `UNKNOWN_TYPE`, `PARSE_ERROR`, `AUDIO_ERROR`, `CONFIG_ERROR`, `UTTERANCE_TOO_LONG`). The connection closes after `PROTOCOL_UNSUPPORTED`, `AUTH_REQUIRED`, `AUTH_FAILED`, `CONFIG_ERROR` and `UTTERANCE_TOO_LONG` |
 
-### End of stream
+### Ending an utterance
 
 ```json
-{"type": "end"}
+{"type": "commit"}
 ```
 
-The server flushes the buffer, returns a final `transcription`, and closes the connection.
+The server decodes the last chunk and sends its `segment` and the `final`; the connection stays open for the next utterance. There is no end-of-session message: the client closes the WebSocket, and audio sent after the last `commit` is discarded.
 
 ## HTTP Endpoints
 
@@ -326,15 +337,16 @@ Notes:
 ### Two-tier design
 
 **Tier 1 — Transcription engine** (`src/whisper/`)
-- `StreamingWhisperEngine`: thread-safe wrapper around `whisper_full_with_state()`
-- Sliding window with semantic segment commit — partials flow continuously, committed text is never re-sent
+- `SpeechSegmenter`: Silero VAD (`FrameVad` / `SileroFrameVad`) cuts the stream into chunks at pauses and decides when an utterance ends (endpointing, silence safety net)
+- `TranscriptionPipeline`: one worker thread per session decodes each closed chunk once and calls back with `segment`, `partial`, `final` and `busy`; independent of the transport
+- `ChunkDecoder` (`WhisperChunkDecoder`): one `whisper_full_with_state()` call per chunk
 - `ModelCache`: singleton with reference counting and TTL unload
 - `InferenceLimiter`: semaphore with blocking `acquire()` and non-blocking `try_acquire()`
-- `VadGate`: Silero VAD silence gating shared by the WebSocket and HTTP paths
+- `VadGate`: Silero VAD silence gating for the HTTP path (`POST /v1/audio/transcriptions`)
 
 **Tier 2 — WebSocket / HTTP server** (`src/server/`)
 - `StreamingSession<Stream>`: template over plain TCP / TLS stream, handles framing and session lifecycle
-- `flushLoop`: dedicated thread per session — decoupled from receive loop, uses `try_acquire()` to skip when GPU is busy
+  - The read loop only feeds the pipeline and never waits for inference; a watchdog thread enforces the idle/auth deadlines and a 10 s deadline on every write, and never writes itself
 - `ConnectionLimiter` + `ConnectionGuard`: RAII global and per-IP caps
 - `SessionTracker`: enables graceful shutdown of all active sessions on SIGINT/SIGTERM
 - `HttpRouter` + `handlers/`: `/health`, `/ready`, `/metrics` and `/v1/audio/transcriptions`
