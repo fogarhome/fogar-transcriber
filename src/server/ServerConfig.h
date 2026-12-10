@@ -4,7 +4,7 @@
 
 struct ServerConfig {
     std::string model_path = "third_party/whisper.cpp/models/ggml-small.bin";
-    std::string bind_address = "0.0.0.0";
+    std::string bind_address = "127.0.0.1"; // loopback by default: exposing the server is an explicit choice
     unsigned short port = 9001;
     std::string cert_path;
     std::string key_path;
@@ -17,6 +17,7 @@ struct ServerConfig {
 
     // Auth
     std::string auth_token;             // static token; empty = auth disabled
+    bool allow_no_auth = false;         // permit an empty auth_token on a non-loopback bind
 
     int whisper_beam_size = 1;          // beam search size (1 = greedy, fastest for streaming)
     int whisper_threads = 4;            // threads per transcription

@@ -94,6 +94,9 @@ ServerConfig configFromEnv() {
     if (auto v = env("AUTH_TOKEN"); !v.empty())
         cfg.auth_token = v;
 
+    if (auto v = env("ALLOW_NO_AUTH"); !v.empty())
+        cfg.allow_no_auth = (v == "true" || v == "1");
+
     // The external auth API (jota-db) was removed. Refuse to start rather than
     // silently run without auth when an old config still sets it.
     if (auto removed = AuthManager::findRemovedAuthVar(environ); !removed.empty()) {
@@ -177,7 +180,7 @@ ServerConfig configFromEnv() {
 void printUsage(const char* binary) {
     std::cout << "Usage: " << binary
               << " [--model path] [--bind address] [--port N]"
-              << " [--auth-token TOKEN]"
+              << " [--auth-token TOKEN] [--allow-no-auth]"
               << " [--cert cert.pem] [--key key.pem]"
               << " [--max-connections N] [--max-connections-per-ip N]"
               << " [--trusted-proxy-hosts HOSTS] [--trusted-proxy-refresh-sec N]"
@@ -201,7 +204,7 @@ void printUsage(const char* binary) {
               << "  --vad-samples-overlap F    overlap seconds between segments (default: 0.1)\n";
     std::cout << "All options can also be set via environment variables (or a .env file):" << std::endl;
     std::cout << "  MODEL_PATH, BIND_ADDRESS, PORT," << std::endl;
-    std::cout << "  AUTH_TOKEN," << std::endl;
+    std::cout << "  AUTH_TOKEN, ALLOW_NO_AUTH," << std::endl;
     std::cout << "  TLS_CERT, TLS_KEY, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP," << std::endl;
     std::cout << "  TRUSTED_PROXY_HOSTS, TRUSTED_PROXY_REFRESH_SEC," << std::endl;
     std::cout << "  WHISPER_BEAM_SIZE, WHISPER_THREADS, MAX_CONCURRENT_INFERENCE," << std::endl;
@@ -242,6 +245,8 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.port = static_cast<unsigned short>(std::stoul(argv[++i]));
         } else if (arg == "--auth-token" && i + 1 < argc) {
             config.auth_token = argv[++i];
+        } else if (arg == "--allow-no-auth") {
+            config.allow_no_auth = true;
         } else if (arg == "--cert" && i + 1 < argc) {
             config.cert_path = argv[++i];
         } else if (arg == "--key" && i + 1 < argc) {
@@ -355,6 +360,16 @@ int main(int argc, char* argv[]) {
         loadDotEnv(extractEnvFile(argc, argv));
 
         ServerConfig config = parseArgs(argc, argv);
+
+        if (auto err = AuthManager::startupError(config.bind_address, config.auth_token,
+                                                 config.allow_no_auth); !err.empty()) {
+            Log::error(err);
+            return 1;
+        }
+        if (config.auth_token.empty() && !AuthManager::isLoopback(config.bind_address)) {
+            Log::warn("ALLOW_NO_AUTH: listening on " + config.bind_address +
+                      " without authentication; anyone who reaches this port can use it");
+        }
 
         std::cout << "fogar-transcriber" << std::endl;
         std::cout << "─────────────────" << std::endl;

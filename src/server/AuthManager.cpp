@@ -1,6 +1,7 @@
 #include "AuthManager.h"
 #include "log/Log.h"
 
+#include <boost/asio/ip/address.hpp>
 #include <utility>
 
 AuthManager::AuthManager(std::string static_token)
@@ -27,6 +28,33 @@ std::string AuthManager::findRemovedAuthVar(char* const* envp) {
         if (entry.compare(0, prefix.size(), prefix) == 0 && eq != std::string::npos && eq + 1 < entry.size()) {
             return entry.substr(0, eq);
         }
+    }
+    return "";
+}
+
+// static
+bool AuthManager::isLoopback(const std::string& address) {
+    boost::system::error_code ec;
+    const auto addr = boost::asio::ip::make_address(address, ec);
+    if (ec) return false;
+    if (addr.is_v6() && addr.to_v6().is_v4_mapped()) {
+        return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, addr.to_v6()).is_loopback();
+    }
+    return addr.is_loopback();
+}
+
+// static
+std::string AuthManager::startupError(const std::string& bind_address,
+                                      const std::string& token,
+                                      bool allow_no_auth) {
+    if (!token.empty() && token.size() < kMinTokenLength) {
+        return "AUTH_TOKEN is too short (minimum " + std::to_string(kMinTokenLength) +
+               " characters). Generate one with: openssl rand -hex 32";
+    }
+    if (token.empty() && !allow_no_auth && !isLoopback(bind_address)) {
+        return "Refusing to listen on " + bind_address + " without authentication. "
+               "Set AUTH_TOKEN (e.g. openssl rand -hex 32), bind to 127.0.0.1, "
+               "or set ALLOW_NO_AUTH=true to accept that anyone who reaches this port can use it.";
     }
     return "";
 }
