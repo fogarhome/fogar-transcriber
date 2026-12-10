@@ -1,6 +1,7 @@
 #include "HandleMetrics.h"
 #include "server/ServerConfig.h"
 #include "whisper/InferenceLimiter.h"
+#include "whisper/InferenceStats.h"
 #include "whisper/ModelCache.h"
 #include <boost/beast/version.hpp>
 
@@ -20,7 +21,16 @@ void HandleMetrics::handle(const http::request<http::string_body>& req,
         ModelCache::instance().getMetrics() +
         "# HELP transcription_active_connections Number of active WebSocket connections\n"
         "# TYPE transcription_active_connections gauge\n" +
-        limiter->getMetrics();
+        limiter->getMetrics() +
+        "# HELP transcription_inference_passes_total Whisper decode passes (WebSocket and HTTP)\n"
+        "# TYPE transcription_inference_passes_total counter\n"
+        "# HELP transcription_inference_seconds_total Wall time spent inside Whisper decode passes\n"
+        "# TYPE transcription_inference_seconds_total counter\n"
+        "# HELP transcription_decoded_audio_seconds_total Audio passed to Whisper, after VAD gating\n"
+        "# TYPE transcription_decoded_audio_seconds_total counter\n"
+        "# HELP transcription_received_audio_seconds_total Audio received from clients\n"
+        "# TYPE transcription_received_audio_seconds_total counter\n" +
+        InferenceStats::instance().getMetrics();
 
     http::response<http::string_body> res;
     res.version(req.version());

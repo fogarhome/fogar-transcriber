@@ -4,6 +4,7 @@ add_executable(unit_tests
     unit/test_hallucination_guard.cpp
     unit/test_audio_pipeline.cpp
     unit/test_inference_limiter.cpp
+    unit/test_inference_stats.cpp
     unit/test_connection_limiter.cpp
     unit/test_trusted_proxy_resolver.cpp
     unit/test_session_tracker.cpp
