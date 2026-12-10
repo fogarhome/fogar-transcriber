@@ -4,7 +4,7 @@
 
 struct ServerConfig {
     std::string model_path = "third_party/whisper.cpp/models/ggml-small.bin";
-    std::string bind_address = "0.0.0.0";
+    std::string bind_address = "127.0.0.1"; // loopback by default: exposing the server is an explicit choice
     unsigned short port = 9001;
     std::string cert_path;
     std::string key_path;
@@ -14,9 +14,12 @@ struct ServerConfig {
     int trusted_proxy_refresh_sec = 30; // DNS re-resolution interval for trusted hosts
     int session_timeout_sec = 30;       // seconds before disconnecting idle sessions
     int handshake_timeout_sec = 10;     // seconds to complete TLS/HTTP-upgrade handshake before forcing the socket closed
+    int auth_timeout_sec = 10;          // seconds after the WS upgrade to send a valid "config" (0 = off)
+    int max_session_sec = 1800;         // hard cap on a WS session's duration (0 = unlimited)
 
     // Auth
     std::string auth_token;             // static token; empty = auth disabled
+    bool allow_no_auth = false;         // permit an empty auth_token on a non-loopback bind
 
     int whisper_beam_size = 1;          // beam search size (1 = greedy, fastest for streaming)
     int whisper_threads = 4;            // threads per transcription
@@ -48,4 +51,9 @@ struct ServerConfig {
     // separate from whisper_temperature_inc (WS path) so streaming sessions
     // keep their low-latency default of 0.0 unchanged.
     float whisper_temperature_inc_http = 0.2f; // whisper.cpp's own upstream default
+
+    // Optional HTTP endpoints (see Routes.h). The OpenAI-style endpoint feeds
+    // client files to FFmpeg, so it is off unless asked for.
+    bool enable_http_api = false; // POST /v1/audio/transcriptions
+    bool enable_metrics  = true;  // GET /metrics (aggregate counters only)
 };

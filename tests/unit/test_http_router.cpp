@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 #include "server/HttpRouter.h"
 #include "server/ServerConfig.h"
+#include "server/Routes.h"
+#include "server/ConnectionLimiter.h"
+#include <optional>
 
 namespace http = boost::beast::http;
 
@@ -38,6 +41,39 @@ TEST(HttpRouterTest, DoesNotMatchWrongMethod) {
         [](const auto&, SendFn, const ServerConfig&, const std::shared_ptr<AuthManager>&){});
     http::request<http::string_body> req{http::verb::get, "/transcribe", 11};
     EXPECT_FALSE(router.dispatch(req, [](auto){}, ServerConfig{}, nullptr));
+}
+
+namespace {
+// Status the server would answer: an unmatched route falls through to the 404 in SessionHandler.
+http::status statusFor(const ServerConfig& cfg, http::verb verb, const char* path) {
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2);
+    HttpRouter router = buildRouter(cfg, limiter);
+    http::request<http::string_body> req{verb, path, 11};
+    std::optional<http::status> got;
+    if (!router.dispatch(req, [&](http::response<http::string_body> r) { got = r.result(); }, cfg, nullptr))
+        return http::status::not_found;
+    return got.value_or(http::status::unknown);
+}
+} // namespace
+
+TEST(RoutesTest, DefaultsKeepHealthReadyMetricsAndHideHttpApi) {
+    const ServerConfig cfg;
+    EXPECT_EQ(statusFor(cfg, http::verb::get, "/health"), http::status::ok);
+    EXPECT_NE(statusFor(cfg, http::verb::get, "/ready"), http::status::not_found);
+    EXPECT_EQ(statusFor(cfg, http::verb::get, "/metrics"), http::status::ok);
+    EXPECT_EQ(statusFor(cfg, http::verb::post, "/v1/audio/transcriptions"), http::status::not_found);
+    EXPECT_EQ(enabledEndpoints(cfg), "WebSocket, GET /health, GET /ready, GET /metrics");
+}
+
+TEST(RoutesTest, SwitchesEnableHttpApiAndDisableMetrics) {
+    ServerConfig cfg;
+    cfg.enable_http_api = true;
+    cfg.enable_metrics = false;
+    // Reaches HandleTranscribe, which rejects the empty body (not a 404).
+    EXPECT_EQ(statusFor(cfg, http::verb::post, "/v1/audio/transcriptions"), http::status::bad_request);
+    EXPECT_EQ(statusFor(cfg, http::verb::get, "/metrics"), http::status::not_found);
+    EXPECT_EQ(statusFor(cfg, http::verb::get, "/health"), http::status::ok);
+    EXPECT_EQ(enabledEndpoints(cfg), "WebSocket, GET /health, GET /ready, POST /v1/audio/transcriptions");
 }
 
 TEST(HttpRouterTest, MatchesFirstRegisteredRoute) {

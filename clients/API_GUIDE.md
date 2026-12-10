@@ -1,6 +1,6 @@
 # Integration guide — fogar-transcriber API
 
-The server exposes a WebSocket endpoint that receives streaming audio and returns real-time transcriptions. The same port also serves HTTP (`/health`, `/ready`, `/metrics` and the OpenAI-compatible `POST /v1/audio/transcriptions`; see the [README](../README.md#http-endpoints)).
+The server exposes a WebSocket endpoint that receives streaming audio and returns real-time transcriptions. The same port also serves HTTP (`/health`, `/ready`, `/metrics`, and the OpenAI-compatible `POST /v1/audio/transcriptions` when enabled; see the [README](../README.md#http-endpoints)). The server listens on `127.0.0.1` by default and is meant to sit behind fogar-gateway.
 
 ---
 
@@ -86,7 +86,7 @@ After receiving `ready`, send the audio data as **binary WebSocket frames** (not
 
 **Recommended chunk size:** 100–500 ms of audio (1,600–8,000 samples = 6,400–32,000 bytes).
 
-Frame limits: a frame larger than **1 MB** or sustained input above roughly **200 KB/s** closes the connection with a policy-error close code. A frame smaller than 4 bytes, or whose size is not a multiple of 4, is ignored.
+Limits: any message (binary or text) larger than **1 MB**, or sustained input above roughly **200 KB/s**, closes the connection. A valid `config` must arrive within **10 s** of connecting (`AUTH_TIMEOUT_SEC`), and a session lasts at most **30 min** (`MAX_SESSION_SEC`, error `SESSION_TOO_LONG`). A frame smaller than 4 bytes, or whose size is not a multiple of 4, is ignored.
 
 The server keeps an audio buffer of at most **30 seconds**. A **high-water mark** at **20 seconds** protects it: once the buffer holds that much, new incoming chunks are dropped and the server sends a `flow_control` message with `action: "pause"` and `warning` messages with `code: "buffer_full"` (see below). Chunks are dropped whenever the buffer is at the high-water mark; a `flow_control` message with `action: "resume"` is sent once inference drains the buffer below 10 seconds.
 
@@ -226,13 +226,14 @@ Sent when this session's inference cycles start or stop being skipped because ev
 | `AUTH_REQUIRED` | A token is required but was missing or not a string |
 | `AUTH_FAILED` | The token is wrong |
 | `NOT_CONFIGURED` | Audio or `end` (or any other message) was sent before `config` |
-| `INVALID_MESSAGE` | JSON without a `type` field |
+| `INVALID_MESSAGE` | JSON without a string `type` field |
 | `UNKNOWN_TYPE` | `type` field with an unknown value |
 | `PARSE_ERROR` | The text received is not valid JSON |
 | `AUDIO_ERROR` | Error while processing an audio frame |
 | `CONFIG_ERROR` | Error while initializing the engine (e.g. model not found) |
+| `SESSION_TOO_LONG` | The session reached `MAX_SESSION_SEC` (default 1800 s) |
 
-After an authentication error (`AUTH_REQUIRED`, `AUTH_FAILED`) the server closes the connection immediately.
+After an authentication error (`AUTH_REQUIRED`, `AUTH_FAILED`) or `SESSION_TOO_LONG` the server closes the connection immediately.
 
 ---
 
