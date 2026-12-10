@@ -13,13 +13,13 @@
 [![C++ Standard](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 [![CUDA Support](https://img.shields.io/badge/CUDA-Ready-green.svg)](https://developer.nvidia.com/cuda-zone)
 
-High-performance real-time audio transcription microservice built with C++17 and [whisper.cpp](https://github.com/ggerganov/whisper.cpp). Clients stream raw PCM audio over WebSocket and receive partial and final transcription results as JSON. An OpenAI-compatible HTTP endpoint (`POST /v1/audio/transcriptions`) transcribes whole files.
+High-performance real-time audio transcription microservice built with C++17 and [whisper.cpp](https://github.com/ggerganov/whisper.cpp). Clients stream raw PCM audio over WebSocket and receive partial and final transcription results as JSON. An optional OpenAI-compatible HTTP endpoint (`POST /v1/audio/transcriptions`, off by default) transcribes whole files.
 
 ## Features
 
 - Real-time streaming with partial transcriptions while audio is being sent
 - WebSocket (WS) and WebSocket over TLS (WSS)
-- OpenAI-compatible file transcription over HTTP (`POST /v1/audio/transcriptions`)
+- OpenAI-compatible file transcription over HTTP (`POST /v1/audio/transcriptions`, opt-in)
 - Authentication: optional static token (`AUTH_TOKEN`)
 - Per-IP and global connection limits, with an opt-in DNS-based exemption for a trusted gateway proxy
 - Non-blocking inference — GPU saturation skips a cycle instead of blocking
@@ -63,14 +63,14 @@ cd third_party/whisper.cpp/models
 ### Run
 
 ```bash
-# Minimal — no auth, no TLS
+# Minimal — loopback only (127.0.0.1), no auth, no TLS
 ./build/fogar-transcriber --model third_party/whisper.cpp/models/ggml-small.bin
 
-# With static auth token and TLS
+# Exposed on the network: a token (32+ characters) is required, and TLS is recommended
 ./build/fogar-transcriber \
   --model /path/to/ggml-small.bin \
   --bind 0.0.0.0 --port 9001 \
-  --auth-token YOUR_TOKEN \
+  --auth-token "$(openssl rand -hex 32)" \
   --cert server.crt --key server.key \
   --max-connections 10 \
   --max-connections-per-ip 2 \
@@ -87,7 +87,17 @@ cd third_party/whisper.cpp/models
 ./scripts/generate_certs.sh
 ```
 
-> **Note on auth:** the only auth mode is a per-service static `AUTH_TOKEN` (`--auth-token`). The old external auth API (`AUTH_API_*` variables, `--auth-api-*` flags) was removed; the server refuses to start if any `AUTH_API_*` variable is still set. Leaving `AUTH_TOKEN` empty disables authentication entirely — every token is accepted. Only rely on this when network placement already restricts who can reach the port (e.g. `network_mode: host` with no public bind, or a firewalled internal network).
+> **Note on auth:** the only auth mode is a per-service static `AUTH_TOKEN` (`--auth-token`), at least 32 characters (`openssl rand -hex 32`). The old external auth API (`AUTH_API_*` variables, `--auth-api-*` flags) was removed; the server refuses to start if any `AUTH_API_*` variable is still set. Leaving `AUTH_TOKEN` empty disables authentication entirely — every token is accepted.
+
+### Secure defaults
+
+The server is meant to sit behind fogar-gateway (or another authenticating proxy) and is safe by default:
+
+- **Loopback bind.** It listens on `127.0.0.1` unless `--bind` / `BIND_ADDRESS` says otherwise.
+- **No unauthenticated exposure.** On any non-loopback bind (including `0.0.0.0` and `::`) it refuses to start without `AUTH_TOKEN`. Set `ALLOW_NO_AUTH=true` (or `--allow-no-auth`) only when something else, such as a firewall, already restricts who can reach the port. A token shorter than 32 characters is always refused.
+- **Minimal HTTP surface.** `/health`, `/ready` and the WebSocket are always on; `/metrics` is on (aggregate counters only) and can be turned off with `ENABLE_METRICS=false` / `--disable-metrics`; `POST /v1/audio/transcriptions` is off unless `ENABLE_HTTP_API=true` / `--enable-http-api`. That endpoint decodes client files with FFmpeg and reads the whole body before checking the token: enable it only with `AUTH_TOKEN` set or behind an authenticating proxy.
+- **WebSocket limits.** Messages over 1 MB close the connection; a client must send a valid `config` within `AUTH_TIMEOUT_SEC` (10 s); sessions end after `MAX_SESSION_SEC` (30 min) with a `SESSION_TOO_LONG` error.
+- **TLS** (`--cert` / `--key`) is up to the deployment: on loopback it adds nothing; on a network, terminate it here or in the proxy.
 
 > **Note on ports:** the binary listens on `9001` by default (`--port`). `.env.example` sets `PORT=8003`, which is what the Docker deployment uses. fogar-gateway's `TRANSCRIBER_WS_URL` defaults to `localhost:9000`, so set it to the port the transcriber actually listens on (e.g. `ws://localhost:8003`).
 
@@ -125,11 +135,14 @@ The image and container are still named `jota-transcriber`; only the executable 
 | Flag | Default | Description |
 |---|---|---|
 | `--model PATH` | `third_party/whisper.cpp/models/ggml-small.bin` | Path to Whisper GGML model file |
-| `--bind ADDR` | `0.0.0.0` | Bind address |
+| `--bind ADDR` | `127.0.0.1` | Bind address. Non-loopback needs `--auth-token` or `--allow-no-auth` |
 | `--port N` | `9001` | TCP port |
 | `--cert FILE` | — | TLS certificate (enables WSS) |
 | `--key FILE` | — | TLS private key |
-| `--auth-token TOKEN` | — | Static token — constant-time comparison. Empty = auth disabled |
+| `--auth-token TOKEN` | — | Static token (32+ characters) — constant-time comparison. Empty = auth disabled |
+| `--allow-no-auth` | off | Allow an empty token on a non-loopback bind |
+| `--enable-http-api` | off | Serve `POST /v1/audio/transcriptions` |
+| `--disable-metrics` | off (`/metrics` on) | Stop serving `/metrics` |
 | `--env-file PATH` | — | Load `KEY=VALUE` pairs from a file into the environment (existing variables win) |
 | `--max-connections N` | `8` | Global connection cap |
 | `--max-connections-per-ip N` | `2` | Per-IP connection cap |
@@ -137,6 +150,8 @@ The image and container are still named `jota-transcriber`; only the executable 
 | `--trusted-proxy-refresh-sec N` | `30` | DNS re-resolution interval for `--trusted-proxy-hosts` |
 | `--session-timeout-sec N` | `30` | Idle session timeout |
 | `--handshake-timeout-sec N` | `10` | Seconds to complete the TLS / HTTP-upgrade handshake before the socket is closed |
+| `--auth-timeout-sec N` | `10` | Seconds after the WebSocket upgrade to send a valid `config` (0 = off) |
+| `--max-session-sec N` | `1800` | Maximum WebSocket session duration (0 = unlimited) |
 | `--shutdown-timeout-sec N` | `10` | Graceful shutdown wait |
 | `--whisper-beam-size N` | `1` | Beam size (1 = greedy, fastest) |
 | `--whisper-threads N` | `4` | CPU threads per inference |
@@ -225,7 +240,7 @@ Client                           Server
 
 ### Audio format
 
-Binary WebSocket frames — raw PCM float32, 16 kHz, mono, little-endian. Recommended chunk size: 100–500 ms. Frames larger than 1 MB, or sustained input above roughly 200 KB/s, close the connection with a policy error.
+Binary WebSocket frames — raw PCM float32, 16 kHz, mono, little-endian. Recommended chunk size: 100–500 ms. Messages (binary or text) larger than 1 MB, or sustained input above roughly 200 KB/s, close the connection.
 
 ```python
 # Convert int16 PCM to float32
@@ -242,7 +257,7 @@ ws.send(float_samples.tobytes())
 | `status` | `state: "busy"` (with `reason: "gpu_saturated"`) when this session's inference cycles are being skipped; `state: "ok"` once it recovers |
 | `warning` | Non-fatal issue. `code: "buffer_full"` when the 20s buffer is saturated — sent every 10 dropped chunks while it stays saturated (field `dropped_chunks`, resets to 0 each time the buffer drains and a new saturation episode starts) |
 | `flow_control` | `action: "pause"` when the buffer hits the 20s high-water mark and the server starts dropping incoming audio; `action: "resume"` once it drains back below the 10s low-water mark. Informational — the server keeps dropping audio at the high-water mark regardless of whether the client honors this signal |
-| `error` | Session error with a `code` (`AUTH_REQUIRED`, `AUTH_FAILED`, `NOT_CONFIGURED`, `INVALID_MESSAGE`, `UNKNOWN_TYPE`, `PARSE_ERROR`, `AUDIO_ERROR`, `CONFIG_ERROR`). The connection closes after `AUTH_FAILED` and `AUTH_REQUIRED` |
+| `error` | Session error with a `code` (`AUTH_REQUIRED`, `AUTH_FAILED`, `NOT_CONFIGURED`, `INVALID_MESSAGE`, `UNKNOWN_TYPE`, `PARSE_ERROR`, `AUDIO_ERROR`, `CONFIG_ERROR`, `SESSION_TOO_LONG`). The connection closes after `AUTH_FAILED`, `AUTH_REQUIRED` and `SESSION_TOO_LONG` |
 
 ### End of stream
 
@@ -254,18 +269,18 @@ The server flushes the buffer, returns a final `transcription`, and closes the c
 
 ## HTTP Endpoints
 
-The same port serves both WebSocket and HTTP:
+The same port serves both WebSocket and HTTP (see [Secure defaults](#secure-defaults) for which endpoints are on):
 
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Returns `{"status": "ok"}` — always 200 if the process is alive |
 | `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503) based on inference capacity |
-| `GET /metrics` | Prometheus text format — active inferences, connections, model load state |
-| `POST /v1/audio/transcriptions` | OpenAI-compatible file transcription (`multipart/form-data`) |
+| `GET /metrics` | Prometheus text format — active inferences, connections, model load state. On by default; `ENABLE_METRICS=false` turns it off |
+| `POST /v1/audio/transcriptions` | OpenAI-compatible file transcription (`multipart/form-data`). Off by default; `ENABLE_HTTP_API=true` turns it on |
 
 ### `POST /v1/audio/transcriptions`
 
-Same auth as the WebSocket: when auth is enabled, send `Authorization: Bearer <token>` (401 otherwise).
+Off by default: start the server with `ENABLE_HTTP_API=true` (or `--enable-http-api`). Same auth as the WebSocket: when auth is enabled, send `Authorization: Bearer <token>` (401 otherwise).
 
 ```bash
 curl http://localhost:9001/v1/audio/transcriptions \
