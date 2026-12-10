@@ -16,7 +16,6 @@
 #include "server/SessionHandler.h"
 #include "server/ServerConfig.h"
 #include "server/ConnectionLimiter.h"
-#include "server/TrustedProxyResolver.h"
 #include "server/AuthManager.h"
 #include "whisper/ModelCache.h"
 #include "whisper/InferenceLimiter.h"
@@ -113,11 +112,19 @@ ServerConfig configFromEnv() {
     if (auto v = env("MAX_CONNECTIONS_PER_IP"); !v.empty())
         cfg.max_connections_per_ip = static_cast<size_t>(std::stoul(v));
 
-    if (auto v = env("TRUSTED_PROXY_HOSTS"); !v.empty())
-        cfg.trusted_proxy_hosts = v;
+    if (auto v = env("MAX_SESSIONS_PER_TOKEN"); !v.empty())
+        cfg.max_sessions_per_token = static_cast<size_t>(std::stoul(v));
 
-    if (auto v = env("TRUSTED_PROXY_REFRESH_SEC"); !v.empty())
-        cfg.trusted_proxy_refresh_sec = std::stoi(v);
+    if (auto v = env("MAX_QUEUED_AUDIO_SEC"); !v.empty())
+        cfg.max_queued_audio_sec = std::stod(v);
+
+    // Limits now follow the credential, not the IP: trusted proxies are not needed.
+    for (const char* removed : {"TRUSTED_PROXY_HOSTS", "TRUSTED_PROXY_REFRESH_SEC"}) {
+        if (!env(removed).empty()) {
+            Log::warn(std::string(removed) + " is no longer used and is ignored: after authentication, "
+                      "limits apply per token (MAX_SESSIONS_PER_TOKEN), not per IP.");
+        }
+    }
 
     // Whisper quality params
     if (auto v = env("WHISPER_BEAM_SIZE"); !v.empty())
@@ -189,7 +196,7 @@ void printUsage(const char* binary) {
               << " [--auth-token TOKEN] [--allow-no-auth]"
               << " [--cert cert.pem] [--key key.pem]"
               << " [--max-connections N] [--max-connections-per-ip N]"
-              << " [--trusted-proxy-hosts HOSTS] [--trusted-proxy-refresh-sec N]"
+              << " [--max-sessions-per-token N] [--max-queued-audio-sec N]"
               << " [--whisper-beam-size N] [--whisper-threads N]"
               << " [--max-concurrent-inference N] [--model-cache-ttl N]"
               << " [--whisper-initial-prompt TEXT] [--session-timeout-sec N] [--handshake-timeout-sec N] [--auth-timeout-sec N] [--max-session-sec N] [--shutdown-timeout-sec N]"
@@ -212,7 +219,7 @@ void printUsage(const char* binary) {
     std::cout << "  MODEL_PATH, BIND_ADDRESS, PORT," << std::endl;
     std::cout << "  AUTH_TOKEN, ALLOW_NO_AUTH," << std::endl;
     std::cout << "  TLS_CERT, TLS_KEY, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP," << std::endl;
-    std::cout << "  TRUSTED_PROXY_HOSTS, TRUSTED_PROXY_REFRESH_SEC," << std::endl;
+    std::cout << "  MAX_SESSIONS_PER_TOKEN, MAX_QUEUED_AUDIO_SEC," << std::endl;
     std::cout << "  WHISPER_BEAM_SIZE, WHISPER_THREADS, MAX_CONCURRENT_INFERENCE," << std::endl;
     std::cout << "  MODEL_CACHE_TTL, WHISPER_INITIAL_PROMPT, SESSION_TIMEOUT_SEC, HANDSHAKE_TIMEOUT_SEC, AUTH_TIMEOUT_SEC, MAX_SESSION_SEC, SHUTDOWN_TIMEOUT_SEC," << std::endl;
     std::cout << "  WHISPER_TEMPERATURE, WHISPER_TEMPERATURE_INC, WHISPER_TEMPERATURE_INC_HTTP," << std::endl;
@@ -261,10 +268,10 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.max_connections = static_cast<size_t>(std::stoul(argv[++i]));
         } else if (arg == "--max-connections-per-ip" && i + 1 < argc) {
             config.max_connections_per_ip = static_cast<size_t>(std::stoul(argv[++i]));
-        } else if (arg == "--trusted-proxy-hosts" && i + 1 < argc) {
-            config.trusted_proxy_hosts = argv[++i];
-        } else if (arg == "--trusted-proxy-refresh-sec" && i + 1 < argc) {
-            config.trusted_proxy_refresh_sec = std::stoi(argv[++i]);
+        } else if (arg == "--max-sessions-per-token" && i + 1 < argc) {
+            config.max_sessions_per_token = static_cast<size_t>(std::stoul(argv[++i]));
+        } else if (arg == "--max-queued-audio-sec" && i + 1 < argc) {
+            config.max_queued_audio_sec = std::stod(argv[++i]);
         } else if (arg == "--whisper-beam-size" && i + 1 < argc) {
             config.whisper_beam_size = std::stoi(argv[++i]);
         } else if (arg == "--whisper-threads" && i + 1 < argc) {
@@ -363,8 +370,10 @@ int main(int argc, char* argv[]) {
         Log::info("SSL:     " + std::string(use_ssl ? "enabled" : "disabled"));
         Log::info("Auth:    " + std::string(config.auth_token.empty() ? "disabled" : "static token"));
         Log::info("Endpoints: " + enabledEndpoints(config));
-        Log::info("Limits:  " + std::to_string(config.max_connections) + " total, " +
-                  std::to_string(config.max_connections_per_ip) + " per IP");
+        Log::info("Limits:  " + std::to_string(config.max_connections) + " connections, " +
+                  std::to_string(config.max_connections_per_ip) + " unauthenticated per IP, " +
+                  std::to_string(config.max_sessions_per_token) + " sessions per token, " +
+                  std::to_string(static_cast<int>(config.max_queued_audio_sec)) + " s of queued audio");
         Log::info("Whisper: beam_size=" + std::to_string(config.whisper_beam_size) +
                   "  threads=" + std::to_string(config.whisper_threads) +
                   "  max_concurrent=" + std::to_string(config.max_concurrent_inference) +
@@ -401,34 +410,9 @@ int main(int argc, char* argv[]) {
 
         auto limiter = std::make_shared<ConnectionLimiter>(
             config.max_connections,
-            config.max_connections_per_ip
+            config.max_connections_per_ip,
+            config.max_sessions_per_token
         );
-
-        auto trusted_resolver = std::make_shared<TrustedProxyResolver>(config.trusted_proxy_hosts);
-
-        // Refreshing trusted-proxy DNS runs on its own thread so a stalled
-        // lookup (DNS outage) can never delay the accept loop below.
-        // isTrusted() only ever reads the cache TrustedProxyResolver::refresh()
-        // last wrote; see TrustedProxyResolver.h for the concurrency contract.
-        std::atomic<bool> stop_trusted_refresh{false};
-        std::thread trusted_refresh_thread;
-        if (trusted_resolver->enabled()) {
-            Log::info("Trusted proxies (per-IP limit exempt): " + config.trusted_proxy_hosts);
-            trusted_refresh_thread = std::thread(
-                [trusted_resolver, &stop_trusted_refresh,
-                 refresh_sec = config.trusted_proxy_refresh_sec]() {
-                    trusted_resolver->refresh();  // resolve once immediately at startup
-                    while (!stop_trusted_refresh) {
-                        auto deadline = std::chrono::steady_clock::now() +
-                                        std::chrono::seconds(refresh_sec);
-                        while (!stop_trusted_refresh &&
-                               std::chrono::steady_clock::now() < deadline) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                        }
-                        if (!stop_trusted_refresh) trusted_resolver->refresh();
-                    }
-                });
-        }
 
         auto auth_manager = std::make_shared<AuthManager>(config.auth_token);
 
@@ -436,7 +420,9 @@ int main(int argc, char* argv[]) {
                   "://" + config.bind_address + ":" + std::to_string(config.port));
 
         // Thread vector: collect all session threads so we can join them at shutdown.
-        // Sessions are bounded by max_connections (default 8), so the vector is small.
+        // shortcut: finished threads are only joined at shutdown, so this grows by one per
+        // connection (each health probe too) and keeps their stacks; reap finished threads
+        // in the accept loop if memory grows in long runs.
         std::vector<std::thread> session_threads;
 
         // Run ioc in a dedicated thread so async_wait fires even while accept() blocks.
@@ -448,7 +434,6 @@ int main(int argc, char* argv[]) {
             Log::info("Signal " + std::to_string(signum) + " received — stopping accept loop");
             acceptor.close();
             SessionTracker::instance().shutdownAll();
-            stop_trusted_refresh = true;
         });
 
         HttpRouter router = buildRouter(config, limiter);
@@ -468,16 +453,13 @@ int main(int argc, char* argv[]) {
             }
 
             std::string client_ip = socket.remote_endpoint().address().to_string();
-            bool trusted = trusted_resolver->isTrusted(client_ip);
-
-            if (!limiter->tryAcquire(client_ip, trusted)) {
+            if (!limiter->tryAcquireConnection(client_ip)) {
                 Log::warn("Connection rejected (limit reached): " + client_ip);
                 socket.close();
                 continue;
             }
 
-            Log::info("New connection from " + client_ip +
-                      (trusted ? " (trusted proxy)" : ""));
+            Log::info("New connection from " + client_ip);
 
             try {
                 session_threads.emplace_back(SessionHandler::handleSession,
@@ -489,7 +471,8 @@ int main(int argc, char* argv[]) {
                         ssl_ctx,
                         router);
             } catch (const std::exception& e) {
-                limiter->release(client_ip);
+                limiter->releasePreauth(client_ip);
+                limiter->releaseConnection();
                 Log::error("Failed to spawn session thread: " + std::string(e.what()) +
                            " — connection rejected");
                 // do not re-throw; session_threads must be joined on shutdown
@@ -520,7 +503,6 @@ int main(int argc, char* argv[]) {
             if (t.joinable()) t.join();
         }
 
-        if (trusted_refresh_thread.joinable()) trusted_refresh_thread.join();
 
         ioc.stop();
         if (ioc_thread.joinable()) ioc_thread.join();

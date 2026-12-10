@@ -8,10 +8,10 @@ struct ServerConfig {
     unsigned short port = 9001;
     std::string cert_path;
     std::string key_path;
-    size_t max_connections = 8;
-    size_t max_connections_per_ip = 2;
-    std::string trusted_proxy_hosts;    // CSV hostnames exempt from per-IP limit (empty = off)
-    int trusted_proxy_refresh_sec = 30; // DNS re-resolution interval for trusted hosts
+    size_t max_connections = 256;           // technical cap on open sockets (file descriptors)
+    size_t max_connections_per_ip = 4;      // connections per IP that have not authenticated yet
+    size_t max_sessions_per_token = 64;     // WebSocket sessions per credential (the gateway is one)
+    double max_queued_audio_sec = 120.0;    // audio waiting for the GPU, all sessions; beyond it new audio is dropped
     int session_timeout_sec = 30;       // seconds before disconnecting idle sessions
     int handshake_timeout_sec = 10;     // seconds to complete TLS/HTTP-upgrade handshake before forcing the socket closed
     int auth_timeout_sec = 10;          // seconds after the WS upgrade to send a valid "start" (0 = off)

@@ -73,16 +73,10 @@ cd third_party/whisper.cpp/models
   --bind 0.0.0.0 --port 9001 \
   --auth-token "$(openssl rand -hex 32)" \
   --cert server.crt --key server.key \
-  --max-connections 10 \
-  --max-connections-per-ip 2 \
+  --max-sessions-per-token 64 \
   --whisper-beam-size 5 \
   --whisper-threads 4
 
-# With a trusted gateway proxy (exempt from the per-IP cap — see below)
-./build/fogar-transcriber \
-  --model /path/to/ggml-small.bin \
-  --max-connections 8 --max-connections-per-ip 2 \
-  --trusted-proxy-hosts fogar-gateway --trusted-proxy-refresh-sec 30
 
 # Generate self-signed certs for development
 ./scripts/generate_certs.sh
@@ -158,10 +152,10 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--enable-http-api` | off | Serve `POST /v1/audio/transcriptions` |
 | `--disable-metrics` | off (`/metrics` on) | Stop serving `/metrics` |
 | `--env-file PATH` | — | Load `KEY=VALUE` pairs from a file into the environment (existing variables win) |
-| `--max-connections N` | `8` | Global connection cap |
-| `--max-connections-per-ip N` | `2` | Per-IP connection cap |
-| `--trusted-proxy-hosts HOSTS` | — | CSV hostnames exempt from the per-IP cap (empty = disabled). See [Trusted Proxy Exemption](#trusted-proxy-exemption-per-ip-limit) |
-| `--trusted-proxy-refresh-sec N` | `30` | DNS re-resolution interval for `--trusted-proxy-hosts` |
+| `--max-connections N` | `256` | Open sockets (technical cap). See [Limits](#limits) |
+| `--max-connections-per-ip N` | `4` | Connections per IP that have not authenticated yet |
+| `--max-sessions-per-token N` | `64` | WebSocket sessions per token (all sessions when auth is off) |
+| `--max-queued-audio-sec N` | `120` | Audio waiting for the GPU, all sessions; beyond it audio is dropped |
 | `--session-timeout-sec N` | `30` | Idle session timeout |
 | `--handshake-timeout-sec N` | `10` | Seconds to complete the TLS / HTTP-upgrade handshake before the socket is closed |
 | `--auth-timeout-sec N` | `10` | Seconds after the WebSocket upgrade to send a valid `start` (0 = off) |
@@ -189,29 +183,21 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 
 All flags are also available as environment variables (see `.env.example`), **except the `--vad-*` flags**, which are CLI-only — pass them via `command:` in `docker-compose.yml` if not using the defaults. On the WebSocket path the segmentation rules are fixed in code (`SpeechSegmenter::Config`); only `--vad-model` and `--vad-threshold` apply to it.
 
-## Trusted Proxy Exemption (Per-IP Limit)
+## Limits
 
-`--max-connections-per-ip` caps how many simultaneous sessions a single IP can hold, to stop one client from monopolizing the service. In production the only real client is often a single shared gateway process (e.g. `fogar-gateway`) proxying many real users from one IP — which turns the per-IP cap into a de-facto global cap, independent of how many real users are active.
+Limits follow the credential, not the IP: the usual client is one gateway process serving many users from one address.
 
-`--trusted-proxy-hosts` exempts a configured gateway (identified by hostname, resolved via DNS) from the per-IP cap. This **only** widens the per-IP allowance — the global `--max-connections` cap and authentication (`--auth-token`) are never affected.
-
-**How it works:**
-- Configure one or more hostnames (not IPs), comma-separated. Empty (the default) = feature off, zero behavior change.
-- Every `--trusted-proxy-refresh-sec` seconds (default `30`), the server re-resolves each hostname via `getaddrinfo` (IPv4 + IPv6) and caches the result.
-- **Fail-closed:** a hostname that has never resolved trusts nothing. A later transient resolution failure keeps that host's last known-good IPs — one flaky host among several doesn't undo another host's trust.
-- Internals: `src/server/TrustedProxyResolver.h` / `.cpp`.
-
-**Configuration:**
-
-| CLI flag | Env var | Default | Description |
+| Layer | Setting (env / flag) | Default | What it protects |
 |---|---|---|---|
-| `--trusted-proxy-hosts HOSTS` | `TRUSTED_PROXY_HOSTS` | *(empty = disabled)* | Comma-separated hostnames exempt from the per-IP cap |
-| `--trusted-proxy-refresh-sec N` | `TRUSTED_PROXY_REFRESH_SEC` | `30` | DNS re-resolution interval in seconds |
+| Open sockets | `MAX_CONNECTIONS` / `--max-connections` | `256` | File descriptors: a technical cap on every open connection |
+| Before authentication | `MAX_CONNECTIONS_PER_IP` / `--max-connections-per-ip` | `4` | Connections per IP that have not sent a valid `start` yet (they also get `AUTH_TIMEOUT_SEC`, 10 s). Plain HTTP requests (`/health`, `/ready`, `/metrics`) give their slot back as soon as the request is read |
+| After authentication | `MAX_SESSIONS_PER_TOKEN` / `--max-sessions-per-token` | `64` | WebSocket sessions per token (all sessions when auth is off). Beyond it: `TOO_MANY_SESSIONS` and the connection closes. Per-user quotas are the gateway's job |
+| GPU | `MAX_QUEUED_AUDIO_SEC` / `--max-queued-audio-sec` | `120` | Audio waiting to be decoded, all sessions together. When full, a new `start` gets `QUEUE_FULL`, incoming audio is dropped and the utterance ends with `reason: "queue_full"` |
+| GPU | `MAX_CONCURRENT_INFERENCE` / `--max-concurrent-inference` | `4` | Whisper decodes running at the same time |
 
-**Deploy scenarios:**
-- **docker-compose / same host** — this repo's `docker-compose.yml` uses `network_mode: host`, so the gateway and transcriber share the host's network namespace; `--trusted-proxy-hosts localhost` (or the host's own hostname) is usually correct.
-- **Kubernetes** — point at the gateway's Service DNS name, e.g. `--trusted-proxy-hosts fogar-gateway.default.svc.cluster.local`. CoreDNS resolves it to the current pod IP(s) on each refresh, so pod restarts/rescheduling don't require a config change.
-- **Dual-stack caveat** — on a dual-stack bind (`--bind ::`), Boost.Asio reports IPv4 peers as `::ffff:a.b.c.d`, but DNS resolution returns bare IPv4 addresses, so an IPv4 trusted host won't match in that setup. This fails closed (not a security issue), but is a silent no-op worth knowing about when troubleshooting.
+`/metrics` reports `transcription_active_connections`, `transcription_active_sessions`, `transcription_queue_audio_seconds` and `transcription_rejected_total{reason}` (`connections`, `preauth_per_ip`, `sessions_per_credential`, `queue_full`).
+
+`TRUSTED_PROXY_HOSTS` / `TRUSTED_PROXY_REFRESH_SEC` were removed: the token identifies the gateway, so it needs no IP exemption. The server logs a warning and ignores them if they are set; the `--trusted-proxy-*` flags are rejected.
 
 ## WebSocket Protocol
 
@@ -277,11 +263,11 @@ ws.send(float_samples.tobytes())
 | `ready` | Session started (includes `protocol`, `session_id`, `config`) |
 | `segment` | A confirmed chunk (`utterance`, `index`, `text`, `start_ms`, `end_ms`, relative to the start of the utterance). Never changes |
 | `partial` | Provisional guess for the open chunk only (`utterance`, `text`), at most about once per second. The next `partial` or `segment` replaces it |
-| `final` | End of an utterance (`utterance`, `text` = concatenation of its segments, `complete`, optional `reason`). `reason` is absent for a client `commit`; otherwise `endpointing` or `silence_timeout` (`complete: true`), `gpu_timeout`, `decode_error` or `buffer_full` (`complete: false`, audio was lost). A commit with no new audio gives an empty final |
+| `final` | End of an utterance (`utterance`, `text` = concatenation of its segments, `complete`, optional `reason`). `reason` is absent for a client `commit`; otherwise `endpointing` or `silence_timeout` (`complete: true`), `gpu_timeout`, `decode_error`, `buffer_full` or `queue_full` (`complete: false`, audio was lost). A commit with no new audio gives an empty final |
 | `status` | `state: "busy"` (with `reason: "gpu_saturated"`) when this session's chunks are waiting for an inference slot; `state: "ok"` once one frees up |
 | `warning` | Non-fatal issue. `code: "buffer_full"` when the decode queue is saturated — sent every 10 dropped chunks while it stays saturated (field `dropped_chunks`, resets to 0 each time the queue drains and a new saturation episode starts) |
 | `flow_control` | `action: "pause"` when more than 20s of audio waits to be decoded and the server starts dropping incoming audio; `action: "resume"` with the first audio frame accepted once it drains below 10s. Informational — the server keeps dropping audio while over the limit regardless of whether the client honors this signal |
-| `error` | Session error with a `code` (`PROTOCOL_UNSUPPORTED`, `AUTH_REQUIRED`, `AUTH_FAILED`, `NOT_STARTED`, `ALREADY_STARTED`, `INVALID_CONFIG`, `INVALID_MESSAGE`, `UNKNOWN_TYPE`, `PARSE_ERROR`, `AUDIO_ERROR`, `CONFIG_ERROR`, `UTTERANCE_TOO_LONG`). The connection closes after `PROTOCOL_UNSUPPORTED`, `AUTH_REQUIRED`, `AUTH_FAILED`, `CONFIG_ERROR` and `UTTERANCE_TOO_LONG` |
+| `error` | Session error with a `code` (`PROTOCOL_UNSUPPORTED`, `AUTH_REQUIRED`, `AUTH_FAILED`, `NOT_STARTED`, `ALREADY_STARTED`, `INVALID_CONFIG`, `INVALID_MESSAGE`, `UNKNOWN_TYPE`, `PARSE_ERROR`, `AUDIO_ERROR`, `CONFIG_ERROR`, `UTTERANCE_TOO_LONG`, `TOO_MANY_SESSIONS`, `QUEUE_FULL`). The connection closes after `PROTOCOL_UNSUPPORTED`, `AUTH_REQUIRED`, `AUTH_FAILED`, `CONFIG_ERROR`, `UTTERANCE_TOO_LONG` and `TOO_MANY_SESSIONS` |
 
 ### Ending an utterance
 
@@ -347,7 +333,7 @@ Notes:
 **Tier 2 — WebSocket / HTTP server** (`src/server/`)
 - `StreamingSession<Stream>`: template over plain TCP / TLS stream, handles framing and session lifecycle
   - The read loop only feeds the pipeline and never waits for inference; a watchdog thread enforces the idle/auth deadlines and a 10 s deadline on every write, and never writes itself
-- `ConnectionLimiter` + `ConnectionGuard`: RAII global and per-IP caps
+- `ConnectionLimiter` + `ConnectionGuard`: RAII connection, pre-auth-per-IP and per-token session caps
 - `SessionTracker`: enables graceful shutdown of all active sessions on SIGINT/SIGTERM
 - `HttpRouter` + `handlers/`: `/health`, `/ready`, `/metrics` and `/v1/audio/transcriptions`
 

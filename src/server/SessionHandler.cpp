@@ -64,16 +64,16 @@ void handleSession(tcp::socket socket,
             SendFn send = [&](http::response<http::string_body> res) {
                 boost::beast::http::write(ssl_stream, res);
             };
-            if (router.dispatch(req, send, config, auth_manager)) return;
-
             if (!websocket::is_upgrade(req)) {
-                send404(ssl_stream, req);
+                guard.releasePreauth();   // a plain HTTP request is not a pending session
+                if (!router.dispatch(req, send, config, auth_manager)) send404(ssl_stream, req);
                 return;
             }
 
             websocket::stream<ssl::stream<tcp::socket>> ws(std::move(ssl_stream));
             auto session = std::make_shared<StreamingSession<websocket::stream<ssl::stream<tcp::socket>>>>(
                 std::move(ws), config, auth_manager);
+            session->setOnAuthenticated([&guard](const std::string& c) { return guard.authenticate(c); });
             session->run(req);
         } else {
             boost::beast::http::read(socket, buffer, parser);
@@ -83,16 +83,16 @@ void handleSession(tcp::socket socket,
             SendFn send = [&](http::response<http::string_body> res) {
                 boost::beast::http::write(socket, res);
             };
-            if (router.dispatch(req, send, config, auth_manager)) return;
-
             if (!websocket::is_upgrade(req)) {
-                send404(socket, req);
+                guard.releasePreauth();   // a plain HTTP request is not a pending session
+                if (!router.dispatch(req, send, config, auth_manager)) send404(socket, req);
                 return;
             }
 
             websocket::stream<tcp::socket> ws(std::move(socket));
             auto session = std::make_shared<StreamingSession<websocket::stream<tcp::socket>>>(
                 std::move(ws), config, auth_manager);
+            session->setOnAuthenticated([&guard](const std::string& c) { return guard.authenticate(c); });
             session->run(req);
         }
     } catch (std::exception& e) {

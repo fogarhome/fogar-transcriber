@@ -2,6 +2,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
 
 /**
@@ -28,8 +30,36 @@ public:
         inference_micros_ += static_cast<uint64_t>(micros > 0 ? micros : 0);
     }
 
-    // Prometheus text format: HELP, TYPE and value together for each counter.
+    // Audio closed into chunks and waiting for the GPU, across all sessions (16 kHz samples).
+    void addQueued(int64_t samples) { queued_samples_ += samples; }
+    double queuedAudioSeconds() const { return static_cast<double>(queued_samples_.load()) / 16000.0; }
+
+    // Something refused or dropped because a limit was reached; `reason` is a fixed label.
+    void addRejected(const std::string& reason) {
+        std::lock_guard<std::mutex> lock(rejected_mutex_);
+        ++rejected_[reason];
+    }
+
+    // Prometheus text format: HELP, TYPE and value(s) together for each metric.
     std::string getMetrics() const {
+        std::string rejected =
+            "# HELP transcription_rejected_total Connections, sessions or audio refused by a limit\n"
+            "# TYPE transcription_rejected_total counter\n";
+        {
+            std::lock_guard<std::mutex> lock(rejected_mutex_);
+            for (const auto& [reason, n] : rejected_) {
+                rejected += "transcription_rejected_total{reason=\"" + reason + "\"} " + std::to_string(n) + "\n";
+            }
+        }
+        rejected +=
+            "# HELP transcription_queue_audio_seconds Audio waiting to be decoded, all sessions\n"
+            "# TYPE transcription_queue_audio_seconds gauge\n"
+            "transcription_queue_audio_seconds " + std::to_string(queuedAudioSeconds()) + "\n";
+        return rejected + countersText();
+    }
+
+private:
+    std::string countersText() const {
         auto counter = [](const char* name, const char* help, const std::string& value) {
             return std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " counter\n" +
                    name + " " + value + "\n";
@@ -51,7 +81,6 @@ public:
                        seconds(received_samples_.load(), 16000.0));
     }
 
-private:
     InferenceStats() = default;
     InferenceStats(const InferenceStats&) = delete;
     InferenceStats& operator=(const InferenceStats&) = delete;
@@ -60,4 +89,7 @@ private:
     std::atomic<uint64_t> decoded_samples_{0};
     std::atomic<uint64_t> received_samples_{0};
     std::atomic<uint64_t> inference_micros_{0};
+    std::atomic<int64_t> queued_samples_{0};
+    mutable std::mutex rejected_mutex_;
+    std::map<std::string, uint64_t> rejected_;
 };
