@@ -73,18 +73,7 @@ void handleSession(tcp::socket socket,
 
             websocket::stream<ssl::stream<tcp::socket>> ws(std::move(ssl_stream));
             auto session = std::make_shared<StreamingSession<websocket::stream<ssl::stream<tcp::socket>>>>(
-                std::move(ws), config.model_path, auth_manager,
-                config.whisper_beam_size, config.whisper_threads,
-                config.whisper_initial_prompt, config.session_timeout_sec,
-                config.whisper_temperature, config.whisper_temperature_inc,
-                config.whisper_no_speech_thold, config.whisper_logprob_thold,
-                config.flush_min_new_audio_ms,
-                config.vad_model_path, config.vad_threshold,
-                config.vad_min_speech_ms, config.vad_min_silence_ms,
-                config.vad_max_speech_s, config.vad_speech_pad_ms,
-                config.vad_samples_overlap);
-            session->setAuthTimeout(config.auth_timeout_sec);
-            session->setMaxSessionDuration(config.max_session_sec);
+                std::move(ws), config, auth_manager);
             session->run(req);
         } else {
             boost::beast::http::read(socket, buffer, parser);
@@ -103,18 +92,7 @@ void handleSession(tcp::socket socket,
 
             websocket::stream<tcp::socket> ws(std::move(socket));
             auto session = std::make_shared<StreamingSession<websocket::stream<tcp::socket>>>(
-                std::move(ws), config.model_path, auth_manager,
-                config.whisper_beam_size, config.whisper_threads,
-                config.whisper_initial_prompt, config.session_timeout_sec,
-                config.whisper_temperature, config.whisper_temperature_inc,
-                config.whisper_no_speech_thold, config.whisper_logprob_thold,
-                config.flush_min_new_audio_ms,
-                config.vad_model_path, config.vad_threshold,
-                config.vad_min_speech_ms, config.vad_min_silence_ms,
-                config.vad_max_speech_s, config.vad_speech_pad_ms,
-                config.vad_samples_overlap);
-            session->setAuthTimeout(config.auth_timeout_sec);
-            session->setMaxSessionDuration(config.max_session_sec);
+                std::move(ws), config, auth_manager);
             session->run(req);
         }
     } catch (std::exception& e) {

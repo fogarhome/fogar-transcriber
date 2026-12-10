@@ -14,8 +14,8 @@ struct ServerConfig {
     int trusted_proxy_refresh_sec = 30; // DNS re-resolution interval for trusted hosts
     int session_timeout_sec = 30;       // seconds before disconnecting idle sessions
     int handshake_timeout_sec = 10;     // seconds to complete TLS/HTTP-upgrade handshake before forcing the socket closed
-    int auth_timeout_sec = 10;          // seconds after the WS upgrade to send a valid "config" (0 = off)
-    int max_session_sec = 1800;         // hard cap on a WS session's duration (0 = unlimited)
+    int auth_timeout_sec = 10;          // seconds after the WS upgrade to send a valid "start" (0 = off)
+    int max_session_sec = 1800;         // cap on one utterance's audio, start to end (0 = unlimited)
 
     // Auth
     std::string auth_token;             // static token; empty = auth disabled
@@ -32,7 +32,6 @@ struct ServerConfig {
     float whisper_temperature_inc = 0.0f;   // temperature increment on repetition (0.0 disables fallback)
     float whisper_no_speech_thold = 0.3f;   // probability threshold to reject non-speech segments
     float whisper_logprob_thold = -0.7f;    // log-prob threshold to reject low-confidence segments (-1.0=disabled)
-    int flush_min_new_audio_ms = 500;       // ms of new audio required before flushLoop re-runs inference (was hardcoded 250ms)
 
     // VAD silence gating (Silero, via whisper.cpp public API)
     std::string vad_model_path = "third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin";
