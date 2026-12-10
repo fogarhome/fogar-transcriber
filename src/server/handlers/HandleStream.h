@@ -1,8 +1,11 @@
 #pragma once
+#include <boost/asio/ssl.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <nlohmann/json.hpp>
+#include <poll.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -11,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,6 +44,8 @@ namespace http = boost::beast::http;
 using json = nlohmann::json;
 
 constexpr const char* kPath = "/v1/audio/stream";
+constexpr double kHighWaterSec = 20.0;                  // this request's queue: stop reading above it
+constexpr auto kLingerAfterReply = std::chrono::seconds(2);
 
 inline std::string urlDecode(const std::string& s) {
     std::string out;
@@ -62,7 +68,8 @@ inline std::string parseQuery(const std::string& target, SessionOptions& opts) {
     opts.partials = false;
     const auto q = target.find('?');
     if (q == std::string::npos) return opts.check();
-    std::string query = target.substr(q + 1);
+    const std::string query = target.substr(q + 1);
+    std::set<std::string> seen;
     size_t pos = 0;
     while (pos <= query.size()) {
         size_t amp = query.find('&', pos);
@@ -73,9 +80,11 @@ inline std::string parseQuery(const std::string& target, SessionOptions& opts) {
         const auto eq = pair.find('=');
         const std::string key = urlDecode(pair.substr(0, eq));
         const std::string value = eq == std::string::npos ? "" : urlDecode(pair.substr(eq + 1));
+        if (!seen.insert(key).second) return "Repeated query parameter";
         if (key == "language") {
             opts.language = value;
         } else if (key == "prompt") {
+            if (value.find('\0') != std::string::npos) return "'prompt' must not contain NUL";
             opts.prompt = value;
         } else if (key == "endpointing_silence_ms") {
             if (value.empty() || value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos) {
@@ -88,6 +97,27 @@ inline std::string parseQuery(const std::string& target, SessionOptions& opts) {
         }
     }
     return opts.check();
+}
+
+/// audio/pcm with, if given, rate=16000, encoding=float32 and channels=1.
+inline bool isAcceptedContentType(std::string ct) {
+    std::transform(ct.begin(), ct.end(), ct.begin(), [](unsigned char c) { return std::tolower(c); });
+    ct.erase(std::remove(ct.begin(), ct.end(), ' '), ct.end());
+    const auto semi = ct.find(';');
+    if (ct.substr(0, semi) != "audio/pcm") return false;
+    for (size_t pos = semi; pos != std::string::npos && pos < ct.size();) {
+        const size_t next = ct.find(';', pos + 1);
+        const std::string param = ct.substr(pos + 1, next == std::string::npos ? std::string::npos : next - pos - 1);
+        pos = next;
+        if (param.empty()) continue;
+        const auto eq = param.find('=');
+        const std::string k = param.substr(0, eq), v = eq == std::string::npos ? "" : param.substr(eq + 1);
+        if ((k == "rate" && v != "16000") || (k == "encoding" && v != "float32" && v != "f32le") ||
+            (k == "channels" && v != "1")) {
+            return false;
+        }
+    }
+    return true;
 }
 
 inline http::response<http::string_body> jsonResponse(http::status status, const json& body, unsigned version) {
@@ -114,10 +144,47 @@ inline Timings& timings() {
     return t;
 }
 
+// Bytes already decrypted inside a TLS stream: poll() on the socket cannot see them.
+template <class Stream>
+size_t pendingInStream(Stream&) { return 0; }
+template <class Next>
+size_t pendingInStream(boost::asio::ssl::stream<Next>& s) {
+    return static_cast<size_t>(SSL_pending(s.native_handle()));
+}
+
+/// Waits until the socket has data, `stop()` holds or `wait` passes. True if readable.
+template <class NativeHandle, class Stop>
+bool waitReadable(NativeHandle fd, std::chrono::milliseconds wait, Stop stop) {
+    const auto end = std::chrono::steady_clock::now() + wait;
+    while (!stop()) {
+        pollfd p{fd, POLLIN, 0};
+        if (::poll(&p, 1, 100) > 0) return true;
+        if (std::chrono::steady_clock::now() >= end) return false;
+    }
+    return false;
+}
+
+/// Writes the response, then closes gracefully: FIN, and a short drain of whatever the
+/// client still sends, so the kernel does not answer it with a reset that would make
+/// the client lose the response (it may still be uploading).
+template <class Stream, class NativeHandle>
+void replyAndClose(Stream& stream, NativeHandle fd, http::response<http::string_body> res) {
+    boost::system::error_code ec;
+    http::write(stream, res, ec);
+    if (ec) return;
+    ::shutdown(fd, SHUT_WR);
+    std::vector<char> scratch(16 * 1024);
+    const auto end = std::chrono::steady_clock::now() + kLingerAfterReply;
+    while (std::chrono::steady_clock::now() < end) {
+        if (!waitReadable(fd, std::chrono::milliseconds(100), [] { return false; })) continue;
+        stream.read_some(boost::asio::buffer(scratch), ec);
+        if (ec) return;   // the client closed too
+    }
+}
+
 /**
  * Handles the request whose header `header` has already been read from `stream`
- * (the body has not). `fd` is the socket, for the no-data deadline. Writes the
- * response. Never throws.
+ * (the body has not). `fd` is the socket. Writes the response. Never throws.
  */
 template <class Stream, class NativeHandle>
 void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_parser<http::empty_body>& header,
@@ -125,39 +192,44 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
             NativeHandle fd) {
     const auto& req = header.get();
     const unsigned ver = req.version();
-    auto send = [&](http::response<http::string_body> res) {
-        boost::system::error_code ec;
-        http::write(stream, res, ec);
-    };
+    auto reply = [&](http::response<http::string_body> res) { replyAndClose(stream, fd, std::move(res)); };
 
-    // ── Who, and may they start a session now? ─────────────────────────────
+    // ── Who, may they start a session now, and is the request well formed? ─
     std::string token;
     const std::string authz(req[http::field::authorization]);
     if (authz.rfind("Bearer ", 0) == 0) token = authz.substr(7);
     if (auth->isAuthEnabled() && !auth->validate(token)) {
-        send(error(http::status::unauthorized, "Invalid or missing authorization token", "AUTH_FAILED", ver));
+        reply(error(http::status::unauthorized, "Invalid or missing authorization token", "AUTH_FAILED", ver));
+        return;
+    }
+    if (!isAcceptedContentType(std::string(req[http::field::content_type]))) {
+        reply(error(http::status::unsupported_media_type,
+                    "Content-Type must be audio/pcm (float32 little-endian, 16 kHz, mono)", "UNSUPPORTED_MEDIA", ver));
+        return;
+    }
+    SessionOptions opts;
+    if (const std::string err = parseQuery(std::string(req.target()), opts); !err.empty()) {
+        reply(error(http::status::bad_request, err, "INVALID_CONFIG", ver));
+        return;
+    }
+    const int64_t max_samples = static_cast<int64_t>(cfg.max_audio_duration_sec) * 16000;
+    if (auto len = header.content_length(); len && *len > cfg.max_upload_bytes) {
+        reply(error(http::status::payload_too_large, "Request body too large", "TOO_LARGE", ver));
+        return;
+    } else if (len && static_cast<int64_t>(*len / sizeof(float)) > max_samples) {
+        reply(error(http::status::payload_too_large, "Audio longer than the maximum duration", "TOO_LONG", ver));
         return;
     }
     const std::string credential = auth->isAuthEnabled() ? std::to_string(std::hash<std::string>{}(token)) : "";
     if (!guard.authenticate(credential)) {
-        send(error(http::status::too_many_requests, "Too many sessions for this credential", "TOO_MANY_SESSIONS", ver));
+        reply(error(http::status::too_many_requests, "Too many sessions for this credential", "TOO_MANY_SESSIONS", ver));
         return;
     }
     if (InferenceStats::instance().queuedAudioSeconds() >= cfg.max_queued_audio_sec) {
         InferenceStats::instance().addRejected("queue_full");
         auto res = error(http::status::service_unavailable, "The server is busy, try again later", "QUEUE_FULL", ver);
         res.set(http::field::retry_after, "5");
-        send(std::move(res));
-        return;
-    }
-    if (std::string(req[http::field::content_type]).rfind("audio/pcm", 0) != 0) {
-        send(error(http::status::unsupported_media_type,
-                   "Content-Type must be audio/pcm (float32 little-endian, 16 kHz, mono)", "UNSUPPORTED_MEDIA", ver));
-        return;
-    }
-    SessionOptions opts;
-    if (const std::string err = parseQuery(std::string(req.target()), opts); !err.empty()) {
-        send(error(http::status::bad_request, err, "INVALID_CONFIG", ver));
+        reply(std::move(res));
         return;
     }
 
@@ -172,18 +244,15 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
         std::lock_guard<std::mutex> l(m);
         segments.push_back({{"start_ms", start_ms}, {"end_ms", end_ms}, {"text", text}});
     };
-    std::atomic<bool> reading{true};
     cb.onFinal = [&](const TranscriptionPipeline::Final& f) {
         {
             std::lock_guard<std::mutex> l(m);
             if (final) return;   // only the first utterance is answered
             final = f;
         }
-        // Ended by endpointing or the safety net while the client still sends: wake the
-        // body read so the answer goes out now, not when the body ends.
-        if (reading) stopSocketReads(fd);
         cv.notify_all();
     };
+    auto finished = [&] { std::lock_guard<std::mutex> l(m); return final.has_value(); };
 
     std::optional<ModelCache::Guard> model;
     std::unique_ptr<TranscriptionPipeline> pipeline;
@@ -192,109 +261,139 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
         pipeline = makePipeline(cfg, model->ctx(), opts, cb, timings().max_silence_ms, timings().chunk_slot_timeout);
     } catch (const std::exception& e) {
         Log::error(std::string("HandleStream: start failed: ") + e.what());
-        send(error(http::status::internal_server_error, "Configuration failed", "CONFIG_ERROR", ver));
+        reply(error(http::status::internal_server_error, "Configuration failed", "CONFIG_ERROR", ver));
         return;
     }
 
-    // No-data deadline: SO_RCVTIMEO does not work with Asio's synchronous reads (#68).
-    std::atomic<std::chrono::steady_clock::time_point> last_data{std::chrono::steady_clock::now()};
+    if (boost::beast::iequals(req[http::field::expect], "100-continue")) {
+        boost::system::error_code ec;
+        boost::asio::write(stream, boost::asio::buffer(std::string("HTTP/1.1 100 Continue\r\n\r\n")), ec);
+    }
+
+    // Deadlines: no data for session_timeout_sec, and a total cap so a client cannot hold
+    // a session (and the model) for hours by trickling bytes. SO_RCVTIMEO does not work
+    // with Asio's synchronous reads (#68), so a watchdog shuts the socket instead.
+    const auto started = std::chrono::steady_clock::now();
+    const auto total_cap = std::chrono::seconds(2 * static_cast<int64_t>(cfg.max_audio_duration_sec) + 30);
+    std::atomic<std::chrono::steady_clock::time_point> last_data{started};
+    std::atomic<bool> reading{true};
     std::atomic<bool> timed_out{false};
     std::thread watchdog([&] {
         while (reading) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (cfg.session_timeout_sec > 0 &&
-                std::chrono::steady_clock::now() - last_data.load() > std::chrono::seconds(cfg.session_timeout_sec)) {
+            const auto now = std::chrono::steady_clock::now();
+            const bool idle = cfg.session_timeout_sec > 0 &&
+                              now - last_data.load() > std::chrono::seconds(cfg.session_timeout_sec);
+            if (reading && (idle || now - started > total_cap)) {
                 timed_out = true;
                 forceSocketShutdown(fd);
                 return;
             }
         }
     });
+    // Joined on every path, exceptions included: a joinable std::thread would terminate.
+    struct StopWatchdog {
+        std::atomic<bool>& reading;
+        std::thread& t;
+        ~StopWatchdog() { reading = false; if (t.joinable()) t.join(); }
+    } stop_watchdog{reading, watchdog};
 
-    // Beast checks body_limit against a Content-Length only while parsing the header.
-    if (auto len = header.content_length(); len && *len > cfg.max_upload_bytes) {
-        reading = false;
-        watchdog.join();
-        send(error(http::status::payload_too_large, "Request body too large", "TOO_LARGE", ver));
-        return;
-    }
-    http::request_parser<http::buffer_body> body(std::move(header));
-    body.body_limit(cfg.max_upload_bytes);
-    std::vector<char> raw(64 * 1024);
-    std::vector<char> carry;   // bytes of a float split between reads
-    std::vector<float> pcm;
-    int64_t samples = 0;
-    const int64_t max_samples = static_cast<int64_t>(cfg.max_audio_duration_sec) * 16000;
     std::optional<http::response<http::string_body>> failure;
-    bool ended_early = false;
+    try {
+        http::request_parser<http::buffer_body> body(std::move(header));
+        body.body_limit(cfg.max_upload_bytes);
+        std::vector<char> raw(64 * 1024);
+        std::vector<char> carry;   // bytes of a float split between reads
+        std::vector<float> pcm;
+        int64_t samples = 0;
 
-    while (!body.is_done()) {
-        body.get().body().data = raw.data();
-        body.get().body().size = raw.size();
-        boost::system::error_code ec;
-        http::read(stream, buffer, body, ec);
-        if (ec == http::error::need_buffer) ec = {};
-        if (ec == http::error::body_limit) {
-            failure = error(http::status::payload_too_large, "Request body too large", "TOO_LARGE", ver);
-            break;
-        }
-        if (ec) break;   // the client left, or the no-data deadline shut the socket
-        last_data = std::chrono::steady_clock::now();
+        // Non-blocking reads: an endpoint may end the request while the client sends
+        // nothing (it waits for the answer), and a blocked read could not notice.
+        boost::system::error_code nb_ec;
+        boost::beast::get_lowest_layer(stream).non_blocking(true, nb_ec);
+        struct Blocking {
+            Stream& s;
+            ~Blocking() { boost::system::error_code e; boost::beast::get_lowest_layer(s).non_blocking(false, e); }
+        } restore_blocking{stream};
 
-        const size_t n = raw.size() - body.get().body().size;
-        carry.insert(carry.end(), raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(n));
-        const size_t whole = carry.size() / sizeof(float);
-        if (whole == 0) continue;
-        pcm.resize(whole);
-        std::memcpy(pcm.data(), carry.data(), whole * sizeof(float));
-        carry.erase(carry.begin(), carry.begin() + static_cast<std::ptrdiff_t>(whole * sizeof(float)));
-
-        samples += static_cast<int64_t>(whole);
-        InferenceStats::instance().addReceived(whole);
-        if (samples > max_samples) {
-            failure = error(http::status::payload_too_large, "Audio longer than the maximum duration", "TOO_LONG", ver);
-            break;
-        }
-        // Back-pressure is TCP: while this request's queue is long, stop reading for a bit.
-        while (pipeline->queuedAudioSeconds() >= 20.0 && !timed_out) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        while (!body.is_done() && !finished()) {
+            body.get().body().data = raw.data();
+            body.get().body().size = raw.size();
+            boost::system::error_code ec;
+            http::read_some(stream, buffer, body, ec);   // whatever arrived, not a full buffer
+            if (ec == boost::asio::error::would_block) {
+                if (pendingInStream(stream) == 0 &&
+                    !waitReadable(fd, std::chrono::hours(24), [&] { return finished() || timed_out.load(); })) {
+                    break;
+                }
+                continue;
+            }
+            if (ec == http::error::need_buffer) ec = {};
+            if (ec == http::error::body_limit) {
+                failure = error(http::status::payload_too_large, "Request body too large", "TOO_LARGE", ver);
+                break;
+            }
+            if (ec) break;   // the client left, or a deadline shut the socket
             last_data = std::chrono::steady_clock::now();
-        }
-        if (InferenceStats::instance().queuedAudioSeconds() >= cfg.max_queued_audio_sec) {
-            if (pipeline->markAudioLost("queue_full")) InferenceStats::instance().addRejected("queue_full_audio");
-            continue;
-        }
-        pipeline->feed(pcm.data(), pcm.size());
 
-        std::lock_guard<std::mutex> l(m);
-        if (final) break;   // endpointing or the silence safety net ended it already
-    }
-    reading = false;
-    watchdog.join();
-    {
-        std::lock_guard<std::mutex> l(m);
-        ended_early = final.has_value();
-    }
+            const size_t n = raw.size() - body.get().body().size;
+            carry.insert(carry.end(), raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(n));
+            const size_t whole = carry.size() / sizeof(float);
+            if (whole == 0) continue;
+            pcm.resize(whole);
+            std::memcpy(pcm.data(), carry.data(), whole * sizeof(float));
+            carry.erase(carry.begin(), carry.begin() + static_cast<std::ptrdiff_t>(whole * sizeof(float)));
 
-    if (timed_out) {
-        Log::warn("HandleStream: no data within the session timeout, closing");
-        return;   // the socket is already shut: nothing can be written
-    }
-    if (failure) {
-        send(std::move(*failure));
+            samples += static_cast<int64_t>(whole);
+            InferenceStats::instance().addReceived(whole);
+            if (samples > max_samples) {
+                failure = error(http::status::payload_too_large, "Audio longer than the maximum duration", "TOO_LONG", ver);
+                break;
+            }
+            // Back-pressure is TCP: while this request's queue is long, stop reading for a
+            // bit. The total cap still applies.
+            while (pipeline->queuedAudioSeconds() >= kHighWaterSec && !timed_out) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                last_data = std::chrono::steady_clock::now();
+            }
+            if (InferenceStats::instance().queuedAudioSeconds() >= cfg.max_queued_audio_sec) {
+                if (pipeline->markAudioLost("queue_full")) InferenceStats::instance().addRejected("queue_full_audio");
+                continue;
+            }
+            pipeline->feed(pcm.data(), pcm.size());
+        }
+
+        reading = false;
+        boost::beast::get_lowest_layer(stream).non_blocking(false, nb_ec);   // replies are blocking writes
+        if (timed_out) {
+            Log::warn("HandleStream: deadline reached (no data or total duration), closing");
+            return;   // the socket is already shut: nothing can be written
+        }
+        if (failure) {
+            pipeline.reset();
+            reply(std::move(*failure));
+            return;
+        }
+        const bool ended_early = finished();
+        if (!body.is_done() && !ended_early) {
+            Log::info("HandleStream: client left before the end of the body");
+            return;
+        }
+        if (!ended_early) pipeline->commit();
+    } catch (const std::exception& e) {
+        Log::error(std::string("HandleStream: ") + e.what());
+        reading = false;
+        pipeline.reset();
+        reply(error(http::status::internal_server_error, "Transcription failed", "SERVER_ERROR", ver));
         return;
     }
-    if (!body.is_done() && !ended_early) {
-        Log::info("HandleStream: client left before the end of the body");
-        return;
-    }
-    if (!ended_early) pipeline->commit();
 
     std::unique_lock<std::mutex> l(m);
     // The pipeline always ends an utterance (its GPU waits are bounded): this is a backstop.
     if (!cv.wait_for(l, std::chrono::minutes(5), [&] { return final.has_value(); })) {
         l.unlock();
-        send(error(http::status::internal_server_error, "Transcription did not finish", "TIMEOUT", ver));
+        pipeline.reset();
+        reply(error(http::status::internal_server_error, "Transcription did not finish", "TIMEOUT", ver));
         return;
     }
     json out = {{"text", final->text}, {"segments", segments}, {"complete", final->complete}};
@@ -303,7 +402,7 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
     l.unlock();
     pipeline.reset();   // before the model reference goes
     Log::info("HandleStream: final (len=" + std::to_string(len) + ")");
-    send(jsonResponse(http::status::ok, out, ver));
+    reply(jsonResponse(http::status::ok, out, ver));
 }
 
 }  // namespace HandleStream
