@@ -76,6 +76,16 @@ class Stats(unittest.TestCase):
         self.assertEqual(s["overdecode"], 3)
         self.assertEqual(s["inference_s_per_audio_s"], 0.2)
 
+    def test_cost_uses_audio_the_server_received(self):
+        """With --tail-silence-ms the server receives more than the WAV: divide by that."""
+        row = {"id": "a", "audio_s": 10, "received_s": 12, "latency_voice_ms": 1,
+               "latency_end_ms": 1, "errors": 0, "ref_words": 1, "errors_raw": 0,
+               "ref_words_raw": 1, "passes": 1, "decoded_s": 24, "inference_s": 6}
+        s = bench.summarize([row])
+        self.assertEqual(s["overdecode"], 2)
+        self.assertEqual(s["inference_s_per_audio_s"], 0.5)
+        self.assertEqual(s["audio_s"], 10)
+
 
 class Metrics(unittest.TestCase):
     def test_parse_metrics_ignores_comments_and_junk(self):

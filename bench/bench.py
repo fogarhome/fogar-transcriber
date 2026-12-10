@@ -190,8 +190,7 @@ async def run_fogar(url: str, pcm: array.array, speech_end: float, args) -> dict
     import websockets  # imported here so the pure functions above need no third-party module
 
     chunk_samples = SAMPLE_RATE * args.chunk_ms // 1000
-    audio = pcm + array.array("h", [0] * (SAMPLE_RATE * args.tail_silence_ms // 1000))
-    chunks = [to_float32_bytes(c) for c in _split(audio, chunk_samples)]
+    chunks = [to_float32_bytes(c) for c in _split(pcm, chunk_samples)]
     voice_chunk = min(len(chunks) - 1, int(speech_end * SAMPLE_RATE) // chunk_samples)
     res = {"partials": 0, "busy": 0, "buffer_full": 0, "flow_pause": 0, "errors": []}
 
@@ -208,24 +207,13 @@ async def run_fogar(url: str, pcm: array.array, speech_end: float, args) -> dict
         final: asyncio.Future = asyncio.get_running_loop().create_future()
 
         async def receive():
-            async for raw in ws:
-                if not isinstance(raw, str):
-                    continue
-                m = json.loads(raw)
-                t = m.get("type")
-                if t == "transcription" and m.get("is_final"):
-                    if not final.done():
-                        final.set_result((time.monotonic(), m))
-                elif t == "transcription":
-                    res["partials"] += 1
-                elif t == "status" and m.get("state") == "busy":
-                    res["busy"] += 1
-                elif t == "warning" and m.get("code") == "buffer_full":
-                    res["buffer_full"] += 1
-                elif t == "flow_control" and m.get("action") == "pause":
-                    res["flow_pause"] += 1
-                elif t == "error":
-                    res["errors"].append(m.get("code"))
+            try:
+                await _receive_fogar(ws, final, res)
+            except Exception as ex:  # bad JSON or a broken socket: fail now, not at the timeout
+                if not final.done():
+                    final.set_exception(ex)
+            if not final.done():
+                final.set_exception(ConnectionError("closed without a final transcript"))
 
         rx = asyncio.create_task(receive())
         try:
@@ -244,6 +232,27 @@ async def run_fogar(url: str, pcm: array.array, speech_end: float, args) -> dict
         latency_end_ms=(t_final - t_end) * 1000,
     )
     return res
+
+
+async def _receive_fogar(ws, final: asyncio.Future, res: dict) -> None:
+    async for raw in ws:
+        if not isinstance(raw, str):
+            continue
+        m = json.loads(raw)
+        t = m.get("type")
+        if t == "transcription" and m.get("is_final"):
+            if not final.done():
+                final.set_result((time.monotonic(), m))
+        elif t == "transcription":
+            res["partials"] += 1
+        elif t == "status" and m.get("state") == "busy":
+            res["busy"] += 1
+        elif t == "warning" and m.get("code") == "buffer_full":
+            res["buffer_full"] += 1
+        elif t == "flow_control" and m.get("action") == "pause":
+            res["flow_pause"] += 1
+        elif t == "error":
+            res["errors"].append(m.get("code"))
 
 
 async def run_elevenlabs(url: str, pcm: array.array, speech_end: float, args) -> dict:
@@ -278,15 +287,21 @@ async def run_elevenlabs(url: str, pcm: array.array, speech_end: float, args) ->
         final: asyncio.Future = asyncio.get_running_loop().create_future()
 
         async def receive():
-            async for raw in ws:
-                m = json.loads(raw)
-                t = m.get("message_type")
-                if t == "committed_transcript" and not final.done():
-                    final.set_result((time.monotonic(), m))
-                elif t == "partial_transcript":
-                    res["partials"] += 1
-                elif t and "error" in t:
-                    res["errors"].append(t)
+            try:
+                async for raw in ws:
+                    m = json.loads(raw)
+                    t = m.get("message_type")
+                    if t == "committed_transcript" and not final.done():
+                        final.set_result((time.monotonic(), m))
+                    elif t == "partial_transcript":
+                        res["partials"] += 1
+                    elif t and "error" in t:
+                        res["errors"].append(t)
+            except Exception as ex:
+                if not final.done():
+                    final.set_exception(ex)
+            if not final.done():
+                final.set_exception(ConnectionError("closed without a committed transcript"))
 
         rx = asyncio.create_task(receive())
         try:
@@ -332,11 +347,14 @@ def summarize(rows: list[dict]) -> dict:
     def total(key):
         return sum(r.get(key) or 0 for r in ok)
 
-    received = total("audio_s")
+    # Cost per second the server actually received (includes --tail-silence-ms); the WAV
+    # length only when /metrics was not read.
+    has_received = bool(ok) and all("received_s" in r for r in ok)
+    received = total("received_s") if has_received else total("audio_s")
     summary = {
         "dictations": len(rows),
         "failed": len(rows) - len(ok),
-        "audio_s": received,
+        "audio_s": total("audio_s"),
         "latency_voice_ms_p50": pct("latency_voice_ms", 50),
         "latency_voice_ms_p95": pct("latency_voice_ms", 95),
         "latency_end_ms_p50": pct("latency_end_ms", 50),
@@ -367,7 +385,8 @@ def print_table(rows: list[dict], summary: dict) -> None:
         if "error" in r:
             print(f"{r['id'][:27]:<28}{fmt(r['audio_s'], 1):>7}  ERROR {r['error']}")
             continue
-        over = r["decoded_s"] / r["audio_s"] if r.get("decoded_s") is not None and r["audio_s"] else None
+        base = r.get("received_s") or r["audio_s"]
+        over = r["decoded_s"] / base if r.get("decoded_s") is not None and base else None
         print(f"{r['id'][:27]:<28}{fmt(r['audio_s'], 1):>7}{fmt(r['latency_voice_ms']):>10}"
               f"{fmt(r['latency_end_ms']):>10}{fmt(r['wer'], pct=True):>8}"
               f"{fmt(r.get('passes')):>8}{fmt(over, 1):>7}")
@@ -414,8 +433,9 @@ def main(argv: list[str] | None = None) -> int:
         path = Path(e["audio"])
         path = path if path.is_absolute() else args.dataset / path
         pcm = read_wav(path)
-        end = e.get("speech_end_s") or speech_end_s(pcm)
+        end = e["speech_end_s"] if e.get("speech_end_s") is not None else speech_end_s(pcm)
         row = {"id": e["id"], "audio_s": len(pcm) / SAMPLE_RATE, "speech_end_s": end}
+        pcm = pcm + array.array("h", [0] * (SAMPLE_RATE * args.tail_silence_ms // 1000))
         before = fetch_metrics(metrics_url) if metrics_url else None
         try:
             row.update(asyncio.run(run(args.url, pcm, end, args)))

@@ -28,14 +28,27 @@ public:
         inference_micros_ += static_cast<uint64_t>(micros > 0 ? micros : 0);
     }
 
+    // Prometheus text format: HELP, TYPE and value together for each counter.
     std::string getMetrics() const {
+        auto counter = [](const char* name, const char* help, const std::string& value) {
+            return std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " counter\n" +
+                   name + " " + value + "\n";
+        };
         auto seconds = [](uint64_t v, double per_second) {
             return std::to_string(static_cast<double>(v) / per_second);
         };
-        return "transcription_inference_passes_total " + std::to_string(passes_.load()) + "\n" +
-               "transcription_inference_seconds_total " + seconds(inference_micros_.load(), 1e6) + "\n" +
-               "transcription_decoded_audio_seconds_total " + seconds(decoded_samples_.load(), 16000.0) + "\n" +
-               "transcription_received_audio_seconds_total " + seconds(received_samples_.load(), 16000.0) + "\n";
+        return counter("transcription_inference_passes_total",
+                       "Whisper decode passes (WebSocket and HTTP)",
+                       std::to_string(passes_.load())) +
+               counter("transcription_inference_seconds_total",
+                       "Wall time spent inside Whisper decode passes",
+                       seconds(inference_micros_.load(), 1e6)) +
+               counter("transcription_decoded_audio_seconds_total",
+                       "Audio passed to Whisper, after VAD gating",
+                       seconds(decoded_samples_.load(), 16000.0)) +
+               counter("transcription_received_audio_seconds_total",
+                       "Audio received from clients",
+                       seconds(received_samples_.load(), 16000.0));
     }
 
 private:

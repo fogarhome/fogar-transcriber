@@ -87,6 +87,8 @@ def read_float_wav(data: bytes) -> array.array:
         cid, size = data[i:i + 4], struct.unpack_from("<I", data, i + 4)[0]
         body = data[i + 8:i + 8 + size]
         if cid == b"fmt ":
+            if len(body) < 16:
+                raise ValueError("truncated fmt chunk")
             fmt = struct.unpack_from("<HHI", body)  # format tag, channels, sample rate
             if fmt[0] == 1:
                 return read_wav(io.BytesIO(data))

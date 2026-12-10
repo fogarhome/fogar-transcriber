@@ -8,7 +8,7 @@ Each dictation is streamed over the WebSocket at real-time pace (100 ms chunks, 
 
 | Field | Meaning |
 |---|---|
-| `latency_voice_ms` | Last chunk with voice sent → final transcript received (p50/p95 in the summary) |
+| `latency_voice_ms` | Last chunk with voice sent → final transcript received (p50/p95 in the summary). The chunk goes out up to `--chunk-ms` after the real end of speech, as a microphone would deliver it |
 | `latency_end_ms` | `end` sent → final transcript received |
 | `wer` / `wer_raw` | Word error rate, normalized (lowercase, no punctuation, accents kept) and as-is. The summary aggregates errors over reference words, not a mean of per-dictation WERs |
 | `passes` | Whisper decode passes for the dictation |
@@ -53,7 +53,8 @@ python3 bench/bench.py --url ws://127.0.0.1:8003 --dataset ~/fogar-bench/fleurs-
 ```
 
 - `--limit N` runs only the first N dictations.
-- `--tail-silence-ms` adds silence before `end`, for clients that keep the microphone open.
+- `--tail-silence-ms` adds silence before `end`, for clients that keep the microphone open (both providers).
+- A dictation that fails (timeout, closed without a final) is reported as an error and the run continues; the exit code is 1 if any failed.
 - If the server has `AUTH_TOKEN`, pass it in `TRANSCRIBER_TOKEN`, never on the command line.
 - `--provider elevenlabs --url wss://api.elevenlabs.io/v1/speech-to-text/realtime` runs the same dictations against ElevenLabs realtime STT (the gateway's current provider, with a single manual commit) as a reference. The key goes in `ELEVENLABS_API_KEY`. This sends the audio to a third party: use it only with the public set unless the owner of the recordings agrees.
 
