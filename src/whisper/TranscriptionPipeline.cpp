@@ -7,6 +7,7 @@
 #include "log/Log.h"
 #include "utils/HallucinationGuard.h"
 #include "whisper/InferenceLimiter.h"
+#include "whisper/InferenceStats.h"
 
 namespace {
 
@@ -48,6 +49,7 @@ void TranscriptionPipeline::stop() {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
         queue_.clear();          // the client is gone: queued audio is not worth the GPU
+        InferenceStats::instance().addQueued(-static_cast<int64_t>(queued_samples_));
         queued_samples_ = 0;
     }
     cv_.notify_all();
@@ -84,9 +86,9 @@ int TranscriptionPipeline::currentUtterance() const {
     return feeding_utterance_;
 }
 
-void TranscriptionPipeline::markAudioLost() {
+void TranscriptionPipeline::markAudioLost(const std::string& reason) {
     std::lock_guard<std::mutex> lock(mutex_);
-    lost_utterances_.insert(feeding_utterance_);
+    lost_utterances_.emplace(feeding_utterance_, reason);   // the first reason stays
 }
 
 void TranscriptionPipeline::enqueue(std::vector<SpeechSegmenter::Event> events, bool commit) {
@@ -95,6 +97,7 @@ void TranscriptionPipeline::enqueue(std::vector<SpeechSegmenter::Event> events, 
         job.utterance = feeding_utterance_;
         if (e.kind == SpeechSegmenter::EventKind::Chunk) {
             queued_samples_ += e.chunk.samples.size();
+            InferenceStats::instance().addQueued(static_cast<int64_t>(e.chunk.samples.size()));
             job.chunk = std::move(e.chunk);
         } else {
             job.is_end = true;
@@ -119,7 +122,10 @@ void TranscriptionPipeline::workerLoop() {
         if (!queue_.empty()) {
             Job job = std::move(queue_.front());
             queue_.pop_front();
-            if (!job.is_end) queued_samples_ -= job.chunk.samples.size();
+            if (!job.is_end) {
+                queued_samples_ -= job.chunk.samples.size();
+                InferenceStats::instance().addQueued(-static_cast<int64_t>(job.chunk.samples.size()));
+            }
             lock.unlock();
             if (job.is_end) finish(job);
             else decodeChunk(job);
@@ -194,18 +200,21 @@ void TranscriptionPipeline::decodeChunk(const Job& job) {
 }
 
 void TranscriptionPipeline::finish(const Job& job) {
-    bool lost;
+    std::string lost;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        lost = lost_utterances_.erase(job.utterance) > 0;
+        if (auto it = lost_utterances_.find(job.utterance); it != lost_utterances_.end()) {
+            lost = it->second;
+            lost_utterances_.erase(it);
+        }
     }
     Final f;
     f.utterance = job.utterance;
     f.text = std::move(utterance_text_);
-    f.complete = !gpu_timeout_ && !decode_error_ && !lost;
+    f.complete = !gpu_timeout_ && !decode_error_ && lost.empty();
     if (gpu_timeout_) f.reason = "gpu_timeout";
     else if (decode_error_) f.reason = "decode_error";
-    else if (lost) f.reason = "buffer_full";
+    else if (!lost.empty()) f.reason = lost;
     else if (job.reason == EndReason::Endpointing) f.reason = "endpointing";
     else if (job.reason == EndReason::SilenceTimeout) f.reason = "silence_timeout";
 

@@ -11,6 +11,7 @@
 #include "server/ServerConfig.h"
 #include <chrono>
 #include <thread>
+#include <nlohmann/json.hpp>
 
 namespace beast = boost::beast;
 namespace http = beast::http;
@@ -56,7 +57,8 @@ TEST(SessionHandler, SlowHandlerSurvivesHandshakeTimeout) {
     const auto handler_delay = std::chrono::milliseconds(2000); // exceeds it
 
     HttpRouter router = buildSlowRouter(handler_delay);
-    auto limiter = std::make_shared<ConnectionLimiter>(8, 2);
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2, 8);
+    ASSERT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
     // handleSession() requires a non-null AuthManager; the /slow route never
     // consults it, so its enabled/disabled state is irrelevant here
     auto auth_manager = std::make_shared<AuthManager>("");
@@ -108,7 +110,8 @@ TEST(SessionHandler, LargeBodyRejectedWhenHttpApiDisabled) {
 
     ServerConfig config; // enable_http_api = false
     HttpRouter router = buildSlowRouter(std::chrono::milliseconds(0));
-    auto limiter = std::make_shared<ConnectionLimiter>(8, 2);
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2, 8);
+    ASSERT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
     auto auth_manager = std::make_shared<AuthManager>("");
 
     std::thread server_thread([&]() {
@@ -153,7 +156,8 @@ TEST(SessionHandler, WebSocketUpgradeSurvivesHandshakeTimeoutAfterHandoff) {
     const auto post_upgrade_idle = std::chrono::milliseconds(1500); // exceeds it
 
     HttpRouter router; // no HTTP routes registered — this request must fall through to WS upgrade
-    auto limiter = std::make_shared<ConnectionLimiter>(8, 2);
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2, 8);
+    ASSERT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
     // handleSession() requires a non-null AuthManager; no "config" message is
     // ever sent in this test, so its enabled/disabled state is irrelevant
     auto auth_manager = std::make_shared<AuthManager>("");
@@ -189,4 +193,75 @@ TEST(SessionHandler, WebSocketUpgradeSurvivesHandshakeTimeoutAfterHandoff) {
                       << ") — the handshake watchdog likely force-closed the "
                          "socket after upgrade, before the idle client could "
                          "send anything";
+}
+
+// C23: health checks never wait for, nor hold, a session or pre-auth slot.
+TEST(SessionHandler, HealthIsServedWithEverySessionSlotTakenAndHoldsNoPreauthSlot) {
+    net::io_context ioc;
+    tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+    ServerConfig config;
+    HttpRouter router;
+    router.add(http::verb::get, "/health",
+        [](const http::request<http::string_body>& req, SendFn send, const ServerConfig&,
+           const std::shared_ptr<AuthManager>&) {
+            http::response<http::string_body> res{http::status::ok, req.version()};
+            res.body() = "ok";
+            res.prepare_payload();
+            send(res);
+        });
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 1, 1);
+    ASSERT_TRUE(limiter->tryAcquireSession(""));        // the only session slot is taken
+    ASSERT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
+    auto auth_manager = std::make_shared<AuthManager>("");
+
+    std::thread server_thread([&]() {
+        tcp::socket socket(ioc);
+        acceptor.accept(socket);
+        SessionHandler::handleSession(std::move(socket), limiter, "127.0.0.1",
+                                       config, auth_manager, nullptr, router);
+    });
+    tcp::socket client(ioc);
+    client.connect(acceptor.local_endpoint());
+    http::request<http::string_body> req{http::verb::get, "/health", 11};
+    req.set(http::field::host, "127.0.0.1");
+    http::write(client, req);
+    beast::flat_buffer buffer;
+    http::response<http::string_body> res;
+    http::read(client, buffer, res);
+    server_thread.join();
+
+    EXPECT_EQ(res.result(), http::status::ok);
+    // The pre-auth limit is 1 per IP: the finished health check gave its slot back.
+    EXPECT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
+}
+
+TEST(SessionHandler, StartBeyondTheCredentialsSessionLimitIsRejected) {
+    net::io_context ioc;
+    tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+    ServerConfig config;
+    HttpRouter router;
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 4, 1);
+    ASSERT_TRUE(limiter->tryAcquireSession(""));        // auth off: one credential, already in use
+    ASSERT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
+    auto auth_manager = std::make_shared<AuthManager>("");
+
+    std::thread server_thread([&]() {
+        tcp::socket socket(ioc);
+        acceptor.accept(socket);
+        SessionHandler::handleSession(std::move(socket), limiter, "127.0.0.1",
+                                       config, auth_manager, nullptr, router);
+    });
+    websocket::stream<tcp::socket> ws(ioc);
+    ws.next_layer().connect(acceptor.local_endpoint());
+    ws.handshake("127.0.0.1", "/");
+    ws.text(true);
+    ws.write(net::buffer(std::string(R"({"type":"start","protocol":2})")));
+    beast::flat_buffer buffer;
+    ws.read(buffer);
+    auto msg = nlohmann::json::parse(beast::buffers_to_string(buffer.data()));
+    EXPECT_EQ(msg["code"], "TOO_MANY_SESSIONS");
+    boost::system::error_code ec;
+    for (int i = 0; i < 3 && !ec; ++i) { buffer.clear(); ws.read(buffer, ec); }   // the server closes
+    EXPECT_TRUE(ec);
+    server_thread.join();
 }

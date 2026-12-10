@@ -46,7 +46,7 @@ TEST(HttpRouterTest, DoesNotMatchWrongMethod) {
 namespace {
 // Status the server would answer: an unmatched route falls through to the 404 in SessionHandler.
 http::status statusFor(const ServerConfig& cfg, http::verb verb, const char* path) {
-    auto limiter = std::make_shared<ConnectionLimiter>(8, 2);
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2, 8);
     HttpRouter router = buildRouter(cfg, limiter);
     http::request<http::string_body> req{verb, path, 11};
     std::optional<http::status> got;
