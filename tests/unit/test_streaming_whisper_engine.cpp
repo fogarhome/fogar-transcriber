@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include "whisper/StreamingWhisperEngine.h"
+#include "whisper/InferenceStats.h"
+#include <sstream>
 #include <whisper.h>
 #include <filesystem>
 #include <thread>
@@ -185,6 +187,36 @@ TEST_F(StreamingWhisperEngineTest, GatedLongSilencePreservesBothUtterances) {
     // no crash / no buffer-translation drift (force_commit clears buffer).
     EXPECT_NE(text.find("country"), std::string::npos);
     EXPECT_EQ(engine.getBufferSize(), 0u);
+}
+
+// ─── Inference counters (/metrics) ───────────────────────────────────────────
+
+static double statValue(const std::string& name) {
+    std::istringstream in(InferenceStats::instance().getMetrics());
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind(name + " ", 0) == 0) return std::stod(line.substr(name.size() + 1));
+    }
+    return -1.0;
+}
+
+TEST_F(StreamingWhisperEngineTest, EachDecodePassIsCountedWithItsAudio) {
+    StreamingWhisperEngine engine(ctx_);
+    const double passes0   = statValue("transcription_inference_passes_total");
+    const double decoded0  = statValue("transcription_decoded_audio_seconds_total");
+    const double received0 = statValue("transcription_received_audio_seconds_total");
+    const double seconds0  = statValue("transcription_inference_seconds_total");
+
+    engine.processAudioChunk(std::vector<float>(16000 * 3, 0.0f));  // no VAD: decoded as-is
+    engine.transcribeSlidingWindow(true);
+
+    EXPECT_DOUBLE_EQ(statValue("transcription_inference_passes_total") - passes0, 1.0);
+    EXPECT_NEAR(statValue("transcription_received_audio_seconds_total") - received0, 3.0, 1e-6);
+    EXPECT_NEAR(statValue("transcription_decoded_audio_seconds_total") - decoded0, 3.0, 1e-6);
+    EXPECT_GT(statValue("transcription_inference_seconds_total") - seconds0, 0.0);
+
+    engine.transcribeSlidingWindow(true);  // empty buffer: no pass
+    EXPECT_DOUBLE_EQ(statValue("transcription_inference_passes_total") - passes0, 1.0);
 }
 
 // ─── Configuración ───────────────────────────────────────────────────────────

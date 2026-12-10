@@ -1,6 +1,7 @@
 #include "HandleMetrics.h"
 #include "server/ServerConfig.h"
 #include "whisper/InferenceLimiter.h"
+#include "whisper/InferenceStats.h"
 #include "whisper/ModelCache.h"
 #include <boost/beast/version.hpp>
 
@@ -20,7 +21,8 @@ void HandleMetrics::handle(const http::request<http::string_body>& req,
         ModelCache::instance().getMetrics() +
         "# HELP transcription_active_connections Number of active WebSocket connections\n"
         "# TYPE transcription_active_connections gauge\n" +
-        limiter->getMetrics();
+        limiter->getMetrics() +
+        InferenceStats::instance().getMetrics();
 
     http::response<http::string_body> res;
     res.version(req.version());
