@@ -5,7 +5,10 @@
 #include <nlohmann/json.hpp>
 #include <poll.h>
 
+#include <sys/socket.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -173,12 +176,14 @@ void replyAndClose(Stream& stream, NativeHandle fd, http::response<http::string_
     http::write(stream, res, ec);
     if (ec) return;
     ::shutdown(fd, SHUT_WR);
-    std::vector<char> scratch(16 * 1024);
+    // Raw, non-blocking reads that discard: a TLS read could block forever on half a
+    // record, and nothing read now matters. Bounded by kLingerAfterReply in total.
+    char scratch[16 * 1024];
     const auto end = std::chrono::steady_clock::now() + kLingerAfterReply;
     while (std::chrono::steady_clock::now() < end) {
         if (!waitReadable(fd, std::chrono::milliseconds(100), [] { return false; })) continue;
-        stream.read_some(boost::asio::buffer(scratch), ec);
-        if (ec) return;   // the client closed too
+        const auto n = ::recv(fd, scratch, sizeof scratch, MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return;
     }
 }
 
@@ -364,6 +369,7 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
         }
 
         reading = false;
+        if (watchdog.joinable()) watchdog.join();   // before timed_out is read: no late shutdown
         boost::beast::get_lowest_layer(stream).non_blocking(false, nb_ec);   // replies are blocking writes
         if (timed_out) {
             Log::warn("HandleStream: deadline reached (no data or total duration), closing");
