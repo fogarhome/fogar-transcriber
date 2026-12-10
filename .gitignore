@@ -6,6 +6,7 @@ models/
 *.wav
 test_audio/
 venv/
+__pycache__/
 # Feature docs (superpowers — internal planning, not for repo)
 docs/superpowers/
 

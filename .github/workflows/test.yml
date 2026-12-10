@@ -16,6 +16,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Benchmark tests (no server, no models)
+        run: python3 bench/test_bench.py -v
+
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
