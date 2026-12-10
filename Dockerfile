@@ -69,6 +69,7 @@ RUN mkdir -p src/whisper src/server src/server/handlers src/audio && \
           src/audio/AudioDecoder.cpp \
           src/server/MultipartParser.cpp \
           src/server/HttpRouter.cpp \
+          src/server/Routes.cpp \
           src/server/handlers/HandleHealth.cpp \
           src/server/handlers/HandleReady.cpp \
           src/server/handlers/HandleMetrics.cpp \
