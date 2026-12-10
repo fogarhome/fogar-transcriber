@@ -8,6 +8,9 @@
 class ConnectionLimiter;
 
 namespace SessionHandler {
+    // Request body cap when POST /v1/audio/transcriptions is off: no other route takes a body.
+    constexpr size_t kMaxBodyWithoutHttpApi = 8 * 1024;
+
     // Reads one HTTP request from `socket` and either dispatches it to a
     // matching route in `router` (health/ready/metrics/transcribe — all
     // synchronous) or, if it's a WebSocket upgrade, hands the connection

@@ -28,6 +28,10 @@ add_executable(unit_tests
     ${CMAKE_SOURCE_DIR}/src/server/AuthManager.cpp
     ${CMAKE_SOURCE_DIR}/src/server/MultipartParser.cpp
     ${CMAKE_SOURCE_DIR}/src/server/HttpRouter.cpp
+    ${CMAKE_SOURCE_DIR}/src/server/Routes.cpp
+    ${CMAKE_SOURCE_DIR}/src/server/handlers/HandleHealth.cpp
+    ${CMAKE_SOURCE_DIR}/src/server/handlers/HandleReady.cpp
+    ${CMAKE_SOURCE_DIR}/src/server/handlers/HandleMetrics.cpp
     ${CMAKE_SOURCE_DIR}/src/server/SessionHandler.cpp
     ${CMAKE_SOURCE_DIR}/src/server/handlers/HandleTranscribe.cpp
 )

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-fogar-transcriber: real-time audio transcription microservice in C++17 using OpenAI Whisper (`whisper.cpp`). Clients stream raw PCM float32 audio over WebSocket (WS or WSS), receiving partial and final transcription results as JSON. It also serves an OpenAI-compatible file endpoint, `POST /v1/audio/transcriptions`, on the same port.
+fogar-transcriber: real-time audio transcription microservice in C++17 using OpenAI Whisper (`whisper.cpp`). Clients stream raw PCM float32 audio over WebSocket (WS or WSS), receiving partial and final transcription results as JSON. It can also serve an OpenAI-compatible file endpoint, `POST /v1/audio/transcriptions`, on the same port (off by default, `ENABLE_HTTP_API=true`).
 
 ## Build Commands
 
@@ -42,14 +42,14 @@ Tests that load a real model look for it in `third_party/whisper.cpp/models/` an
 # Download the Silero VAD model (required — silence gating is always on)
 ./third_party/whisper.cpp/models/download-vad-model.sh silero-v5.1.2
 
-# Run the server (binary defaults: port 9001, model ggml-small.bin)
+# Run the server (binary defaults: 127.0.0.1, port 9001, model ggml-small.bin)
 ./build/fogar-transcriber --model /path/to/ggml-base.bin
-# Or with params:
+# Or with params (a non-loopback bind requires --auth-token or --allow-no-auth):
 ./build/fogar-transcriber \
     --model /path/to/ggml-base.bin \
     --bind 0.0.0.0 --port 8003 \
     --whisper-beam-size 5 --whisper-threads 4 \
-    --auth-token YOUR_TOKEN \
+    --auth-token "$(openssl rand -hex 32)" \
     --cert server.crt --key server.key \
     --max-connections 8 --max-connections-per-ip 2 \
     --vad-model third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin
@@ -59,6 +59,12 @@ Tests that load a real model look for it in `third_party/whisper.cpp/models/` an
 ```
 
 Auth is a single static `AUTH_TOKEN` / `--auth-token`; empty disables auth. Any `AUTH_API_*` environment variable makes the server refuse to start (the external auth API was removed).
+
+Secure defaults (v3.0.0), all enforced in code and covered by tests:
+- Binds to `127.0.0.1` by default. On a non-loopback bind the server refuses to start without `AUTH_TOKEN` unless `ALLOW_NO_AUTH=true` / `--allow-no-auth`. A token shorter than 32 characters is always refused (`AuthManager::startupError`).
+- HTTP routes come from `server/Routes.cpp`: `/health` and `/ready` always (fogar-gateway polls `/ready`), `/metrics` unless `ENABLE_METRICS=false`, `POST /v1/audio/transcriptions` only with `ENABLE_HTTP_API=true` (it feeds client files to FFmpeg).
+- WebSocket: messages over 1 MB are rejected by Beast while reading; a valid `config` must arrive within `AUTH_TIMEOUT_SEC` (10); sessions end after `MAX_SESSION_SEC` (1800) with `SESSION_TOO_LONG`.
+- Never log client-controlled values (tokens, transcripts, the `type` field): log lengths, ids or fixed text.
 
 ### VAD silence gating (Silero, always on)
 
@@ -92,7 +98,7 @@ Model files must be placed in `./models/` before starting (mounted to `/app/mode
   - Validates the token in the JSON `config` message (when auth is enabled), then buffers incoming binary audio
   - A per-session `flushLoop` thread runs inference once ≥ `FLUSH_MIN_NEW_AUDIO_MS` (default 500 ms) of new audio has accumulated and the buffer holds ≥ 2 s (or after 400 ms of silence with unprocessed audio); it skips the cycle when the GPU is saturated
   - Sends `{"type":"transcription","text":"...","is_final":true/false}` responses, plus `status`, `warning` and `flow_control` messages
-- `HttpRouter` + `handlers/`: `/health`, `/ready`, `/metrics`, `POST /v1/audio/transcriptions`
+- `HttpRouter` + `Routes.cpp` + `handlers/`: `/health`, `/ready`, `/metrics` (switchable), `POST /v1/audio/transcriptions` (opt-in)
 - `AuthManager`: constant-time token comparison to resist timing attacks
 - `ConnectionLimiter` + `ConnectionGuard` (RAII): enforces global and per-IP connection caps
 - `ServerConfig`: plain struct aggregating all runtime configuration

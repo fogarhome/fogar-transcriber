@@ -21,11 +21,7 @@
 #include "whisper/ModelCache.h"
 #include "whisper/InferenceLimiter.h"
 #include "server/SessionTracker.h"
-#include "server/HttpRouter.h"
-#include "server/handlers/HandleHealth.h"
-#include "server/handlers/HandleReady.h"
-#include "server/handlers/HandleMetrics.h"
-#include "server/handlers/HandleTranscribe.h"
+#include "server/Routes.h"
 #include "log/Log.h"
 
 using tcp = boost::asio::ip::tcp;
@@ -94,6 +90,9 @@ ServerConfig configFromEnv() {
     if (auto v = env("AUTH_TOKEN"); !v.empty())
         cfg.auth_token = v;
 
+    if (auto v = env("ALLOW_NO_AUTH"); !v.empty())
+        cfg.allow_no_auth = (v == "true" || v == "1");
+
     // The external auth API (jota-db) was removed. Refuse to start rather than
     // silently run without auth when an old config still sets it.
     if (auto removed = AuthManager::findRemovedAuthVar(environ); !removed.empty()) {
@@ -142,6 +141,12 @@ ServerConfig configFromEnv() {
     if (auto v = env("HANDSHAKE_TIMEOUT_SEC"); !v.empty())
         cfg.handshake_timeout_sec = std::stoi(v);
 
+    if (auto v = env("AUTH_TIMEOUT_SEC"); !v.empty())
+        cfg.auth_timeout_sec = std::stoi(v);
+
+    if (auto v = env("MAX_SESSION_SEC"); !v.empty())
+        cfg.max_session_sec = std::stoi(v);
+
     if (auto v = env("WHISPER_TEMPERATURE"); !v.empty())
         cfg.whisper_temperature = std::stof(v);
 
@@ -169,6 +174,12 @@ ServerConfig configFromEnv() {
     if (auto v = env("MAX_AUDIO_DURATION_SEC"); !v.empty())
         cfg.max_audio_duration_sec = std::stoi(v);
 
+    if (auto v = env("ENABLE_HTTP_API"); !v.empty())
+        cfg.enable_http_api = (v == "true" || v == "1");
+
+    if (auto v = env("ENABLE_METRICS"); !v.empty())
+        cfg.enable_metrics = (v == "true" || v == "1");
+
     return cfg;
 }
 
@@ -177,13 +188,13 @@ ServerConfig configFromEnv() {
 void printUsage(const char* binary) {
     std::cout << "Usage: " << binary
               << " [--model path] [--bind address] [--port N]"
-              << " [--auth-token TOKEN]"
+              << " [--auth-token TOKEN] [--allow-no-auth]"
               << " [--cert cert.pem] [--key key.pem]"
               << " [--max-connections N] [--max-connections-per-ip N]"
               << " [--trusted-proxy-hosts HOSTS] [--trusted-proxy-refresh-sec N]"
               << " [--whisper-beam-size N] [--whisper-threads N]"
               << " [--max-concurrent-inference N] [--model-cache-ttl N]"
-              << " [--whisper-initial-prompt TEXT] [--session-timeout-sec N] [--handshake-timeout-sec N] [--shutdown-timeout-sec N]"
+              << " [--whisper-initial-prompt TEXT] [--session-timeout-sec N] [--handshake-timeout-sec N] [--auth-timeout-sec N] [--max-session-sec N] [--shutdown-timeout-sec N]"
               << " [--flush-min-new-audio-ms N]"
               << " [--whisper-temperature-inc-http F]"
               << " [--vad-model PATH] [--vad-threshold F] [--vad-min-speech-ms N]"
@@ -191,7 +202,8 @@ void printUsage(const char* binary) {
               << " [--vad-samples-overlap F]"
               << " [--env-file path]"
               << " [--max-upload-bytes N]"
-              << " [--max-audio-duration-sec N]" << std::endl;
+              << " [--max-audio-duration-sec N]"
+              << " [--enable-http-api] [--disable-metrics]" << std::endl;
     std::cout << "  --vad-model PATH           VAD (Silero) model file (default: third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin)\n"
               << "  --vad-threshold F          VAD speech probability threshold (default: 0.5)\n"
               << "  --vad-min-speech-ms N      min speech segment duration (default: 250)\n"
@@ -201,15 +213,16 @@ void printUsage(const char* binary) {
               << "  --vad-samples-overlap F    overlap seconds between segments (default: 0.1)\n";
     std::cout << "All options can also be set via environment variables (or a .env file):" << std::endl;
     std::cout << "  MODEL_PATH, BIND_ADDRESS, PORT," << std::endl;
-    std::cout << "  AUTH_TOKEN," << std::endl;
+    std::cout << "  AUTH_TOKEN, ALLOW_NO_AUTH," << std::endl;
     std::cout << "  TLS_CERT, TLS_KEY, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP," << std::endl;
     std::cout << "  TRUSTED_PROXY_HOSTS, TRUSTED_PROXY_REFRESH_SEC," << std::endl;
     std::cout << "  WHISPER_BEAM_SIZE, WHISPER_THREADS, MAX_CONCURRENT_INFERENCE," << std::endl;
-    std::cout << "  MODEL_CACHE_TTL, WHISPER_INITIAL_PROMPT, SESSION_TIMEOUT_SEC, HANDSHAKE_TIMEOUT_SEC, SHUTDOWN_TIMEOUT_SEC," << std::endl;
+    std::cout << "  MODEL_CACHE_TTL, WHISPER_INITIAL_PROMPT, SESSION_TIMEOUT_SEC, HANDSHAKE_TIMEOUT_SEC, AUTH_TIMEOUT_SEC, MAX_SESSION_SEC, SHUTDOWN_TIMEOUT_SEC," << std::endl;
     std::cout << "  WHISPER_TEMPERATURE, WHISPER_TEMPERATURE_INC, WHISPER_TEMPERATURE_INC_HTTP," << std::endl;
     std::cout << "  WHISPER_NO_SPEECH_THOLD, WHISPER_LOGPROB_THOLD" << std::endl;
     std::cout << "  FLUSH_MIN_NEW_AUDIO_MS" << std::endl;
     std::cout << "  MAX_UPLOAD_BYTES, MAX_AUDIO_DURATION_SEC" << std::endl;
+    std::cout << "  ENABLE_HTTP_API (default false), ENABLE_METRICS (default true)" << std::endl;
     std::cout << "CLI arguments override environment variables." << std::endl;
 }
 
@@ -242,6 +255,8 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.port = static_cast<unsigned short>(std::stoul(argv[++i]));
         } else if (arg == "--auth-token" && i + 1 < argc) {
             config.auth_token = argv[++i];
+        } else if (arg == "--allow-no-auth") {
+            config.allow_no_auth = true;
         } else if (arg == "--cert" && i + 1 < argc) {
             config.cert_path = argv[++i];
         } else if (arg == "--key" && i + 1 < argc) {
@@ -268,6 +283,10 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.session_timeout_sec = std::stoi(argv[++i]);
         } else if (arg == "--handshake-timeout-sec" && i + 1 < argc) {
             config.handshake_timeout_sec = std::stoi(argv[++i]);
+        } else if (arg == "--auth-timeout-sec" && i + 1 < argc) {
+            config.auth_timeout_sec = std::stoi(argv[++i]);
+        } else if (arg == "--max-session-sec" && i + 1 < argc) {
+            config.max_session_sec = std::stoi(argv[++i]);
         } else if (arg == "--shutdown-timeout-sec" && i + 1 < argc) {
             config.shutdown_timeout_sec = std::stoi(argv[++i]);
         } else if (arg == "--whisper-temperature" && i + 1 < argc) {
@@ -306,6 +325,10 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.max_upload_bytes = static_cast<size_t>(std::stoull(argv[++i]));
         } else if (arg == "--max-audio-duration-sec" && i + 1 < argc) {
             config.max_audio_duration_sec = std::stoi(argv[++i]);
+        } else if (arg == "--enable-http-api") {
+            config.enable_http_api = true;
+        } else if (arg == "--disable-metrics") {
+            config.enable_metrics = false;
         } else {
             // Drop anything after '=': "--auth-token=VALUE" must not print the secret.
             Log::error("Unknown argument: " + arg.substr(0, arg.find('=')));
@@ -318,36 +341,6 @@ ServerConfig parseArgs(int argc, char* argv[]) {
 }
 
 
-HttpRouter buildRouter(const ServerConfig& config,
-                       const std::shared_ptr<AuthManager>& auth,
-                       const std::shared_ptr<ConnectionLimiter>& limiter) {
-    HttpRouter router;
-
-    router.add(http::verb::get, "/health",
-        [](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
-            HandleHealth::handle(req, send, cfg, a);
-        });
-
-    router.add(http::verb::get, "/ready",
-        [](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
-            HandleReady::handle(req, send, cfg, a);
-        });
-
-    router.add(http::verb::get, "/metrics",
-        [limiter](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
-            HandleMetrics::handle(req, send, cfg, a, limiter);
-        });
-
-    router.add(http::verb::post, "/v1/audio/transcriptions",
-        [](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
-            HandleTranscribe::handle(req, send, cfg, a);
-        });
-
-    return router;
-}
-
-
-
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -355,6 +348,16 @@ int main(int argc, char* argv[]) {
         loadDotEnv(extractEnvFile(argc, argv));
 
         ServerConfig config = parseArgs(argc, argv);
+
+        if (auto err = AuthManager::startupError(config.bind_address, config.auth_token,
+                                                 config.allow_no_auth); !err.empty()) {
+            Log::error(err);
+            return 1;
+        }
+        if (config.auth_token.empty() && !AuthManager::isLoopback(config.bind_address)) {
+            Log::warn("ALLOW_NO_AUTH: listening on " + config.bind_address +
+                      " without authentication; anyone who reaches this port can use it");
+        }
 
         std::cout << "fogar-transcriber" << std::endl;
         std::cout << "─────────────────" << std::endl;
@@ -365,6 +368,7 @@ int main(int argc, char* argv[]) {
         Log::info("Bind:    " + config.bind_address + ":" + std::to_string(config.port));
         Log::info("SSL:     " + std::string(use_ssl ? "enabled" : "disabled"));
         Log::info("Auth:    " + std::string(config.auth_token.empty() ? "disabled" : "static token"));
+        Log::info("Endpoints: " + enabledEndpoints(config));
         Log::info("Limits:  " + std::to_string(config.max_connections) + " total, " +
                   std::to_string(config.max_connections_per_ip) + " per IP");
         Log::info("Whisper: beam_size=" + std::to_string(config.whisper_beam_size) +
@@ -453,7 +457,7 @@ int main(int argc, char* argv[]) {
             stop_trusted_refresh = true;
         });
 
-        HttpRouter router = buildRouter(config, auth_manager, limiter);
+        HttpRouter router = buildRouter(config, limiter);
 
         while (acceptor.is_open()) {
             tcp::socket socket(ioc);

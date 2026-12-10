@@ -38,7 +38,9 @@ void handleSession(tcp::socket socket,
     try {
         boost::beast::flat_buffer buffer;
         http::request_parser<http::string_body> parser;
-        parser.body_limit(config.max_upload_bytes);
+        // Only the opt-in OpenAI-style endpoint takes uploads; otherwise don't let an
+        // unauthenticated client make us buffer 25 MB per connection.
+        parser.body_limit(config.enable_http_api ? config.max_upload_bytes : kMaxBodyWithoutHttpApi);
 
         auto send404 = [](auto& stream, const http::request<http::string_body>& req) {
             http::response<http::string_body> res{http::status::not_found, req.version()};
@@ -81,6 +83,8 @@ void handleSession(tcp::socket socket,
                 config.vad_min_speech_ms, config.vad_min_silence_ms,
                 config.vad_max_speech_s, config.vad_speech_pad_ms,
                 config.vad_samples_overlap);
+            session->setAuthTimeout(config.auth_timeout_sec);
+            session->setMaxSessionDuration(config.max_session_sec);
             session->run(req);
         } else {
             boost::beast::http::read(socket, buffer, parser);
@@ -109,6 +113,8 @@ void handleSession(tcp::socket socket,
                 config.vad_min_speech_ms, config.vad_min_silence_ms,
                 config.vad_max_speech_s, config.vad_speech_pad_ms,
                 config.vad_samples_overlap);
+            session->setAuthTimeout(config.auth_timeout_sec);
+            session->setMaxSessionDuration(config.max_session_sec);
             session->run(req);
         }
     } catch (std::exception& e) {
