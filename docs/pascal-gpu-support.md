@@ -52,7 +52,7 @@ forward compatibility was attempted on non supported HW
 
 ```bash
 # During a transcription, watch the GPU:
-docker exec jota-transcriber nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader
+docker exec fogar-transcriber nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader
 
 # Expected output (GPU active):
 # 1424 MiB, 100 %

@@ -128,7 +128,20 @@ docker-compose up --build
 
 Model files must be placed in `./models/` before starting (mounted at `/app/models/` inside the container). This must include the Silero VAD model (`ggml-silero-v5.1.2.bin`) alongside the main Whisper model — silence gating is always on and has no environment-variable override, so `docker-compose.yml` passes `--vad-model /app/models/ggml-silero-v5.1.2.bin` explicitly.
 
-The image and container are still named `jota-transcriber`; only the executable inside is `fogar-transcriber`.
+The image (`fogar-transcriber:latest`), the container and the executable inside are all named `fogar-transcriber`.
+
+**Migrating from the old `jota-transcriber` container.** Before this rename, the image and container were named `jota-transcriber`. Stop and remove the old container **before** updating the checkout, then start the new one:
+
+```bash
+docker compose down              # with the old docker-compose.yml: removes jota-transcriber
+git pull                         # get the renamed docker-compose.yml
+docker compose up -d --build     # builds fogar-transcriber:latest and starts the fogar-transcriber container
+
+# Already pulled? Remove the old container by name instead of `docker compose down`:
+#   docker stop jota-transcriber && docker rm jota-transcriber
+# Optional, once the new container works:
+#   docker image rm jota-transcriber:latest
+```
 
 ## CLI Reference
 
