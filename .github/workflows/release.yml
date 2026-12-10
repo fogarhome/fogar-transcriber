@@ -39,7 +39,8 @@ jobs:
           npm install -g semantic-release \
           @semantic-release/changelog \
           @semantic-release/git \
-          @semantic-release/github
+          @semantic-release/github \
+          conventional-changelog-conventionalcommits
 
       - name: Run Semantic Release
         env:
