@@ -4,7 +4,9 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <chrono>
 #include "InferenceLimiter.h"
+#include "InferenceStats.h"
 #include "log/Log.h"
 #include "utils/AudioPreprocessor.h"
 #include "whisper/VadGate.h"
@@ -47,6 +49,7 @@ StreamingWhisperEngine::~StreamingWhisperEngine() {
 }
 
 bool StreamingWhisperEngine::processAudioChunk(const std::vector<float>& pcm_data) {
+    InferenceStats::instance().addReceived(pcm_data.size());  // counted even if dropped below
     std::lock_guard<std::mutex> lock(buffer_mutex_);
 
     // High-water mark: 20s = 320 000 samples. Drop incoming chunk if buffer is already full.
@@ -149,11 +152,16 @@ StreamingWhisperEngine::TranscribeResult StreamingWhisperEngine::transcribeSlidi
         params.initial_prompt = initial_prompt_.c_str();
     }
 
+    const auto t_start = std::chrono::steady_clock::now();
     int result = whisper_full_with_state(
         ctx_, state_, params,
         decode_buf.data(),
         static_cast<int>(decode_buf.size())
     );
+    InferenceStats::instance().addPass(
+        decode_buf.size(),
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_start).count());
 
     if (result != 0) {
         std::cerr << "[StreamingWhisperEngine] ERROR: Whisper result=" << result << std::endl;

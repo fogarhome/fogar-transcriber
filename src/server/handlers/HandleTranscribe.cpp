@@ -5,6 +5,7 @@
 #include "audio/AudioDecoder.h"
 #include "whisper/ModelCache.h"
 #include "whisper/InferenceLimiter.h"
+#include "whisper/InferenceStats.h"
 #include "whisper/VadGate.h"
 #include "log/Log.h"
 #include <whisper.h>
@@ -17,6 +18,7 @@
 #include <iomanip>
 #include <ctime>
 #include <random>
+#include <chrono>
 
 using json = nlohmann::json;
 namespace http = boost::beast::http;
@@ -181,6 +183,8 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
         } catch (...) { /* ignore invalid value, use default */ }
     }
 
+    InferenceStats::instance().addReceived(pcm.size());
+
     // ── 4d. VAD silence gating — mirrors the WS path; no-op when unconfigured ─
     std::unique_ptr<VadGate> vad_gate;
     std::vector<float> gated_samples;
@@ -279,9 +283,14 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
             params.initial_prompt = config.whisper_initial_prompt.c_str();
         }
 
+        const auto t_start = std::chrono::steady_clock::now();
         int rc = whisper_full_with_state(
             ctx, state, params,
             decode_buf.data(), static_cast<int>(decode_buf.size()));
+        InferenceStats::instance().addPass(
+            decode_buf.size(),
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_start).count());
 
         if (rc != 0) {
             whisper_free_state(state);

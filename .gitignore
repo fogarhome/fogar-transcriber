@@ -6,6 +6,10 @@ models/
 *.wav
 test_audio/
 venv/
+__pycache__/
+# Benchmark datasets and results hold transcripts: they live outside the repo
+manifest.jsonl
+bench/results/
 # Feature docs (superpowers — internal planning, not for repo)
 docs/superpowers/
 
