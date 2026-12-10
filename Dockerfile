@@ -59,6 +59,9 @@ COPY CMakeLists.txt .
 RUN mkdir -p src/whisper src/server src/server/handlers src/audio && \
     touch src/whisper/StreamingWhisperEngine.cpp \
           src/whisper/VadGate.cpp \
+          src/whisper/SpeechSegmenter.cpp \
+          src/whisper/ChunkDecoder.cpp \
+          src/whisper/TranscriptionPipeline.cpp \
           src/server.cpp \
           src/server/SessionHandler.cpp \
           src/server/StreamingSession.cpp \
