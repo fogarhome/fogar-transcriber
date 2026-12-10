@@ -275,6 +275,60 @@ async def _receive_fogar(ws, final: asyncio.Future, res: dict) -> None:
             res["errors"].append(m.get("code"))
 
 
+async def run_fogar_http(url: str, pcm: array.array, speech_end: float, args) -> dict:
+    """One dictation through POST /v1/audio/stream: a chunked body at real-time pace,
+    the transcript in the response. `url` is the server's ws:// or http:// base."""
+    return await asyncio.to_thread(_fogar_http_blocking, url, pcm, speech_end, args)
+
+
+def _fogar_http_blocking(url: str, pcm: array.array, speech_end: float, args) -> dict:
+    import http.client
+
+    u = urllib.parse.urlsplit(url)
+    secure = u.scheme in ("https", "wss")
+    conn_cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+    conn = conn_cls(u.hostname, u.port, timeout=args.final_timeout_s)
+    query = {"language": args.language}
+    if args.endpointing_ms:
+        query["endpointing_silence_ms"] = str(args.endpointing_ms)
+    headers = {"Content-Type": "audio/pcm;rate=16000;encoding=float32"}
+    if os.environ.get("TRANSCRIBER_TOKEN"):
+        headers["Authorization"] = "Bearer " + os.environ["TRANSCRIBER_TOKEN"]
+
+    chunk_samples = SAMPLE_RATE * args.chunk_ms // 1000
+    chunks = [to_float32_bytes(c) for c in _split(pcm, chunk_samples)]
+    voice_chunk = min(len(chunks) - 1, int(speech_end * SAMPLE_RATE) // chunk_samples)
+    marks = {}
+
+    def body():
+        t0 = time.monotonic()
+        for i, c in enumerate(chunks):
+            time.sleep(max(0.0, t0 + (i + 1) * args.chunk_ms / 1000 - time.monotonic()))
+            yield c
+            if i == voice_chunk:
+                marks["voice"] = time.monotonic()
+        marks["end"] = time.monotonic()   # the last chunk is out: the body ends
+
+    conn.request("POST", "/v1/audio/stream?" + urllib.parse.urlencode(query), body=body(),
+                 headers=headers, encode_chunked=True)
+    resp = conn.getresponse()
+    data = resp.read()
+    t_final = time.monotonic()
+    conn.close()
+    if resp.status != 200:
+        raise RuntimeError(f"HTTP {resp.status}")
+    msg = json.loads(data)
+    return {
+        "partials": 0,
+        "segments": len(msg.get("segments", [])),
+        "busy": 0, "buffer_full": 0, "flow_pause": 0, "errors": [],
+        "text": msg.get("text", ""),
+        "complete": msg.get("complete", True),
+        "latency_voice_ms": (t_final - marks.get("voice", t_final)) * 1000,
+        "latency_end_ms": (t_final - marks.get("end", t_final)) * 1000,
+    }
+
+
 async def run_elevenlabs(url: str, pcm: array.array, speech_end: float, args) -> dict:
     """Reference: ElevenLabs realtime STT (the gateway's provider) with a single manual commit."""
     import websockets
@@ -428,7 +482,8 @@ def main(argv: list[str] | None = None) -> int:
                     "ElevenLabs realtime URL with --provider elevenlabs")
     ap.add_argument("--dataset", required=True, type=Path, help="directory with manifest.jsonl")
     ap.add_argument("--out", type=Path, help="write the full results here (JSON)")
-    ap.add_argument("--provider", choices=["fogar", "elevenlabs"], default="fogar")
+    ap.add_argument("--provider", choices=["fogar", "fogar-http", "elevenlabs"], default="fogar",
+                    help="fogar: WebSocket; fogar-http: POST /v1/audio/stream (same --url ws://host:port)")
     ap.add_argument("--elevenlabs-model", default="scribe_v2_realtime")
     ap.add_argument("--language", default="es")
     ap.add_argument("--chunk-ms", type=int, default=100)
@@ -447,9 +502,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     entries = load_manifest(args.dataset)[: args.limit]
-    run = run_fogar if args.provider == "fogar" else run_elevenlabs
+    run = {"fogar": run_fogar, "fogar-http": run_fogar_http, "elevenlabs": run_elevenlabs}[args.provider]
     metrics_url = None
-    if args.provider == "fogar":
+    if args.provider in ("fogar", "fogar-http"):
         metrics_url = args.metrics_url or metrics_url_for(args.url)
 
     rows = []

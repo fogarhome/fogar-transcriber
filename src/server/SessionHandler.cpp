@@ -8,6 +8,7 @@
 #include "server/HandshakeWatchdog.h"
 #include "server/AuthManager.h"
 #include "server/ServerConfig.h"
+#include "server/handlers/HandleStream.h"
 #include "log/Log.h"
 
 using tcp = boost::asio::ip::tcp;
@@ -15,6 +16,66 @@ namespace websocket = boost::beast::websocket;
 namespace ssl = boost::asio::ssl;
 
 namespace SessionHandler {
+
+namespace {
+
+// One request on `stream` (a TCP socket or a TLS stream over it). The header is read
+// first, so the body can be read as a stream when the route wants it that way.
+template <class Stream>
+void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, ConnectionGuard& guard,
+           const ServerConfig& config, const std::shared_ptr<AuthManager>& auth_manager,
+           const HttpRouter& router) {
+    boost::beast::flat_buffer buffer;
+    http::request_parser<http::empty_body> header;
+    http::read_header(stream, buffer, header);
+    // The header is in hand: what follows (a handler, a body read with its own deadline,
+    // a WS upgrade) is legitimate processing, not a client trickling bytes (#81).
+    handshake_watchdog.disarm();
+
+    if (websocket::is_upgrade(header.get())) {
+        websocket::stream<Stream> ws(std::move(stream));
+        auto session = std::make_shared<StreamingSession<websocket::stream<Stream>>>(std::move(ws), config, auth_manager);
+        session->setOnAuthenticated([&guard](const std::string& c) { return guard.authenticate(c); });
+        session->run(header.get());
+        return;
+    }
+
+    const auto& h = header.get();
+    const std::string target(h.target());
+    const std::string path = target.substr(0, target.find('?'));
+    if (config.enable_http_api && h.method() == http::verb::post && path == HandleStream::kPath) {
+        // Not released here: the request authenticates and takes a session slot itself.
+        HandleStream::handle(stream, buffer, header, config, auth_manager, guard, fd);
+        return;
+    }
+
+    guard.releasePreauth();   // a plain HTTP request is not a pending session
+
+    // Every other route takes a small body, read whole. Only the opt-in OpenAI-style
+    // endpoint takes an upload; otherwise no unauthenticated client makes us buffer 25 MB.
+    const size_t limit = config.enable_http_api ? config.max_upload_bytes : kMaxBodyWithoutHttpApi;
+    // Beast checks body_limit against a Content-Length only while parsing the header,
+    // which used a parser without this limit: check it here, before reading the body.
+    if (auto len = header.content_length(); len && *len > limit) {
+        Log::warn("Request body over the limit, closing");
+        return;
+    }
+    http::request_parser<http::string_body> parser(std::move(header));
+    parser.body_limit(limit);
+    http::read(stream, buffer, parser);
+    auto req = parser.release();
+
+    SendFn send = [&](http::response<http::string_body> res) { http::write(stream, res); };
+    if (!router.dispatch(req, send, config, auth_manager)) {
+        http::response<http::string_body> res{http::status::not_found, req.version()};
+        res.set(http::field::content_type, "application/json");
+        res.body() = R"({"error":{"message":"Not found","type":"not_found"}})";
+        res.prepare_payload();
+        http::write(stream, res);
+    }
+}
+
+}  // namespace
 
 void handleSession(tcp::socket socket,
                    const std::shared_ptr<ConnectionLimiter>& limiter,
@@ -27,73 +88,22 @@ void handleSession(tcp::socket socket,
 
     // The ConnectionGuard slot above is held from here on. Before the
     // StreamingSession exists (and takes over via its own idle watchdog,
-    // jota-transcriber#68), the TLS handshake and the initial HTTP upgrade
+    // jota-transcriber#68), the TLS handshake and the initial HTTP header
     // read below have no timeout at all otherwise: a client that opens a
     // TCP connection and sends nothing (or trickles data arbitrarily
     // slowly) would hold this slot forever. native_handle() is captured
     // before any std::move below — it's the same OS-level fd regardless of
     // which C++ wrapper currently owns it.
-    HandshakeWatchdog handshake_watchdog(socket.native_handle(), config.handshake_timeout_sec);
+    const int fd = socket.native_handle();
+    HandshakeWatchdog handshake_watchdog(fd, config.handshake_timeout_sec);
 
     try {
-        boost::beast::flat_buffer buffer;
-        http::request_parser<http::string_body> parser;
-        // Only the opt-in OpenAI-style endpoint takes uploads; otherwise don't let an
-        // unauthenticated client make us buffer 25 MB per connection.
-        parser.body_limit(config.enable_http_api ? config.max_upload_bytes : kMaxBodyWithoutHttpApi);
-
-        auto send404 = [](auto& stream, const http::request<http::string_body>& req) {
-            http::response<http::string_body> res{http::status::not_found, req.version()};
-            res.set(http::field::content_type, "application/json");
-            res.body() = R"({"error":{"message":"Not found","type":"not_found"}})";
-            res.prepare_payload();
-            boost::beast::http::write(stream, res);
-        };
-
         if (ssl_ctx) {
             ssl::stream<tcp::socket> ssl_stream(std::move(socket), *ssl_ctx);
             ssl_stream.handshake(ssl::stream_base::server);
-            boost::beast::http::read(ssl_stream, buffer, parser);
-            auto req = parser.release();
-            // Full request (headers + body) is in hand — whatever happens
-            // next (a synchronous handler or a WS upgrade) is legitimate
-            // processing, not the "client trickling data slowly" case this
-            // watchdog exists to guard against (jota-transcriber#81).
-            handshake_watchdog.disarm();
-
-            SendFn send = [&](http::response<http::string_body> res) {
-                boost::beast::http::write(ssl_stream, res);
-            };
-            if (!websocket::is_upgrade(req)) {
-                guard.releasePreauth();   // a plain HTTP request is not a pending session
-                if (!router.dispatch(req, send, config, auth_manager)) send404(ssl_stream, req);
-                return;
-            }
-
-            websocket::stream<ssl::stream<tcp::socket>> ws(std::move(ssl_stream));
-            auto session = std::make_shared<StreamingSession<websocket::stream<ssl::stream<tcp::socket>>>>(
-                std::move(ws), config, auth_manager);
-            session->setOnAuthenticated([&guard](const std::string& c) { return guard.authenticate(c); });
-            session->run(req);
+            serve(ssl_stream, fd, handshake_watchdog, guard, config, auth_manager, router);
         } else {
-            boost::beast::http::read(socket, buffer, parser);
-            auto req = parser.release();
-            handshake_watchdog.disarm(); // see TLS branch above (jota-transcriber#81)
-
-            SendFn send = [&](http::response<http::string_body> res) {
-                boost::beast::http::write(socket, res);
-            };
-            if (!websocket::is_upgrade(req)) {
-                guard.releasePreauth();   // a plain HTTP request is not a pending session
-                if (!router.dispatch(req, send, config, auth_manager)) send404(socket, req);
-                return;
-            }
-
-            websocket::stream<tcp::socket> ws(std::move(socket));
-            auto session = std::make_shared<StreamingSession<websocket::stream<tcp::socket>>>(
-                std::move(ws), config, auth_manager);
-            session->setOnAuthenticated([&guard](const std::string& c) { return guard.authenticate(c); });
-            session->run(req);
+            serve(socket, fd, handshake_watchdog, guard, config, auth_manager, router);
         }
     } catch (std::exception& e) {
         Log::error("Session exception from " + client_ip + ": " + e.what());

@@ -25,8 +25,16 @@
 inline void forceSocketShutdown(SOCKET fd) {
     ::shutdown(fd, SD_BOTH);
 }
+// Wakes a thread blocked reading this socket (the read returns EOF); writes still work.
+inline void stopSocketReads(SOCKET fd) {
+    ::shutdown(fd, SD_RECEIVE);
+}
 #else
 inline void forceSocketShutdown(int fd) {
     ::shutdown(fd, SHUT_RDWR);
+}
+// Wakes a thread blocked reading this socket (the read returns EOF); writes still work.
+inline void stopSocketReads(int fd) {
+    ::shutdown(fd, SHUT_RD);
 }
 #endif

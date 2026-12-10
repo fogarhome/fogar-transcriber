@@ -21,6 +21,7 @@ High-performance real-time audio transcription microservice built with C++17 and
 - Utterances ended by the client (`commit`), by opt-in server-side endpointing, or by a 60 s silence safety net
 - WebSocket (WS) and WebSocket over TLS (WSS)
 - OpenAI-compatible file transcription over HTTP (`POST /v1/audio/transcriptions`, opt-in)
+- Streaming upload over HTTP (`POST /v1/audio/stream`, opt-in): decoded while it arrives, text at the end
 - Authentication: optional static token (`AUTH_TOKEN`)
 - Per-IP and global connection limits, with an opt-in DNS-based exemption for a trusted gateway proxy
 - Non-blocking reads — the socket never waits for inference; chunks wait for a GPU slot and partials never take the last one
@@ -149,7 +150,7 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--key FILE` | — | TLS private key |
 | `--auth-token TOKEN` | — | Static token (32+ characters) — constant-time comparison. Empty = auth disabled |
 | `--allow-no-auth` | off | Allow an empty token on a non-loopback bind |
-| `--enable-http-api` | off | Serve `POST /v1/audio/transcriptions` |
+| `--enable-http-api` | off | Serve `POST /v1/audio/transcriptions` and `POST /v1/audio/stream` |
 | `--disable-metrics` | off (`/metrics` on) | Stop serving `/metrics` |
 | `--env-file PATH` | — | Load `KEY=VALUE` pairs from a file into the environment (existing variables win) |
 | `--max-connections N` | `256` | Open sockets (technical cap). See [Limits](#limits) |
@@ -171,8 +172,8 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--whisper-temperature-inc-http F` | `0.2` | Same, but for `POST /v1/audio/transcriptions` only — whisper.cpp's own upstream default |
 | `--whisper-no-speech-thold F` | `0.3` | Probability threshold to reject non-speech segments |
 | `--whisper-logprob-thold F` | `-0.7` | Log-prob threshold to reject low-confidence segments (`-1.0` disables) |
-| `--max-upload-bytes N` | `26214400` (25 MB) | Max body size for `POST /v1/audio/transcriptions` |
-| `--max-audio-duration-sec N` | `600` (10 min) | Max DECODED PCM duration for `POST /v1/audio/transcriptions`, independent of upload byte size |
+| `--max-upload-bytes N` | `26214400` (25 MB) | Max body size for the HTTP API (`/v1/audio/transcriptions`, `/v1/audio/stream`) |
+| `--max-audio-duration-sec N` | `600` (10 min) | Max audio duration for the HTTP API, independent of upload byte size |
 | `--vad-model PATH` | `third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin` | Silero VAD model file — always required (WebSocket and HTTP) |
 | `--vad-threshold F` | `0.5` | VAD speech probability threshold (WebSocket and HTTP) |
 | `--vad-min-speech-ms N` | `250` | Minimum speech segment duration (**HTTP only**) |
@@ -287,6 +288,7 @@ The same port serves both WebSocket and HTTP (see [Secure defaults](#secure-defa
 | `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503) based on inference capacity |
 | `GET /metrics` | Prometheus text format — active inferences, connections, model load state. On by default; `ENABLE_METRICS=false` turns it off |
 | `POST /v1/audio/transcriptions` | OpenAI-compatible file transcription (`multipart/form-data`). Off by default; `ENABLE_HTTP_API=true` turns it on |
+| `POST /v1/audio/stream` | Streaming upload of raw float32 audio (chunked), transcribed while it arrives by the same pipeline as the WebSocket; the whole text comes back at the end. Off by default, same switch. See [clients/API_GUIDE.md](clients/API_GUIDE.md#http-alternative-post-v1audiostream) |
 
 ### `POST /v1/audio/transcriptions`
 
