@@ -1,3 +1,13 @@
+## [3.0.0](https://github.com/fogarhome/fogar-transcriber/compare/v2.0.0...v3.0.0) (2026-12-10)
+
+### ⚠ BREAKING CHANGES
+
+* secure defaults (loopback bind, token rules, opt-in HTTP API, WS limits) ([#100](https://github.com/fogarhome/fogar-transcriber/issues/100))
+
+### Features
+
+* secure defaults (loopback bind, token rules, opt-in HTTP API, WS limits) ([#100](https://github.com/fogarhome/fogar-transcriber/issues/100)) ([c70dd74](https://github.com/fogarhome/fogar-transcriber/commit/c70dd749cc865b82fc2648219df06d67fb160496))
+
 # [2.0.0](https://github.com/fogarhome/fogar-transcriber/compare/v1.4.2...v2.0.0) (2026-12-09)
 
 * refactor!: remove the legacy jota-db external auth API ([#94](https://github.com/fogarhome/fogar-transcriber/issues/94)) [skip ci] ([c48c1fe](https://github.com/fogarhome/fogar-transcriber/commit/c48c1feda162720fae98a82cda91b872f6e8636e))
