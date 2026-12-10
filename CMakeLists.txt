@@ -11,9 +11,8 @@ option(BUILD_SERVER "Build the server executable" ON)
 # Agregar whisper.cpp como subdirectorio
 add_subdirectory(third_party/whisper.cpp)
 
-# Librería StreamingWhisperEngine (independiente de Boost/OpenSSL)
+# Transcription engine library: VAD segmenter, decoder and pipeline (no Boost/OpenSSL)
 add_library(streaming_whisper
-    src/whisper/StreamingWhisperEngine.cpp
     src/whisper/VadGate.cpp
     src/whisper/SpeechSegmenter.cpp
     src/whisper/ChunkDecoder.cpp

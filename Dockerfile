@@ -57,8 +57,7 @@ COPY CMakeLists.txt .
 # CMake checks that sources exist at configure time; create empty stubs so
 # configuration passes without src/ yet (they are overwritten later).
 RUN mkdir -p src/whisper src/server src/server/handlers src/audio && \
-    touch src/whisper/StreamingWhisperEngine.cpp \
-          src/whisper/VadGate.cpp \
+    touch src/whisper/VadGate.cpp \
           src/whisper/SpeechSegmenter.cpp \
           src/whisper/ChunkDecoder.cpp \
           src/whisper/TranscriptionPipeline.cpp \
