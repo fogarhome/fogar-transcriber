@@ -198,6 +198,73 @@ TEST(SpeechSegmenter, SilenceSafetyNetNeedsSpeechFirst) {
     EXPECT_TRUE(feedLive(seg, tone(10.0, 0.0f)).empty());
 }
 
+TEST(SpeechSegmenter, AClickDoesNotEndAnUtterance) {
+    SpeechSegmenter::Config cfg;
+    cfg.endpoint_silence_ms = 800;
+    cfg.max_silence_ms = 2000;
+    auto seg = makeScripted(cfg);
+    EXPECT_TRUE(feedLive(seg, concat({tone(0.1), tone(3.0, 0.0f)})).empty());
+}
+
+TEST(SpeechSegmenter, FlushNeverReturnsAnEndEvenWhenItsLastFrameReachesTheEndpoint) {
+    SpeechSegmenter::Config cfg;
+    cfg.endpoint_silence_ms = 800;   // 25 frames
+    auto seg = makeScripted(cfg);
+    // 1.5 s of tone = 46 frames + 448 samples; then 64 + 24 * 512 + 100 samples of silence:
+    // 24 silent frames are processed and 100 samples wait for the commit's zero padding.
+    auto ev = seg.feed(concat({tone(1.5), tone((64 + 24 * 512 + 100) / double(kRate), 0.0f)}).data(),
+                       24000 + 64 + 24 * 512 + 100);
+    EXPECT_EQ(count(ev, Kind::Endpointing), 0);
+    auto rest = seg.flush();
+    EXPECT_EQ(count(rest, Kind::Endpointing), 0);
+    EXPECT_EQ(count(rest, Kind::SilenceTimeout), 0);
+    EXPECT_EQ(count(ev, Kind::Chunk) + count(rest, Kind::Chunk), 1);
+}
+
+TEST(SpeechSegmenter, ForcedCutLooksOnlyAtTheLastSeconds) {
+    auto seg = makeScripted();
+    // The only dip is at 16 s, outside the 3 s window before the 20 s limit: not the cut point.
+    auto ev = feedLive(seg, concat({tone(16.0), tone(0.064, 0.5f), tone(6.0)}));
+    ASSERT_EQ(count(ev, Kind::Chunk), 1);
+    EXPECT_GT(seconds(ev[0].chunk.end_sample), 19.0);
+}
+
+TEST(SpeechSegmenter, EventsDoNotDependOnHowTheAudioIsSplit) {
+    SpeechSegmenter::Config cfg;
+    cfg.endpoint_silence_ms = 800;
+    const auto audio = concat({tone(2.0), tone(0.5, 0.0f), tone(1.0), tone(1.2, 0.0f), tone(1.5), tone(1.2, 0.0f)});
+    auto live = makeScripted(cfg);
+    auto once = makeScripted(cfg);
+    auto a = feedLive(live, audio);
+    auto b = once.feed(audio.data(), audio.size());
+    ASSERT_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        EXPECT_EQ(a[i].kind, b[i].kind);
+        EXPECT_EQ(a[i].chunk.start_sample, b[i].chunk.start_sample);
+        EXPECT_EQ(a[i].chunk.end_sample, b[i].chunk.end_sample);
+    }
+}
+
+TEST(SpeechSegmenter, HysteresisKeepsTheCurrentState) {
+    // In-between probabilities (0.4) never start speech...
+    auto quiet = makeScripted();
+    EXPECT_TRUE(feedLive(quiet, concat({tone(1.0, 0.0f), tone(30.0, 0.5f)})).empty());
+    EXPECT_TRUE(quiet.flush().empty());
+    // ...and never end it: no pause, so no cut before the flush.
+    auto talking = makeScripted();
+    EXPECT_TRUE(feedLive(talking, concat({tone(2.0), tone(3.0, 0.5f)})).empty());
+    auto rest = talking.flush();
+    ASSERT_EQ(count(rest, Kind::Chunk), 1);
+    EXPECT_NEAR(rest[0].chunk.speech_ms, 5000, 60);
+}
+
+TEST(SpeechSegmenter, LongPauseCutKeepsOnlyAShortTail) {
+    auto seg = makeScripted();
+    auto ev = feedLive(seg, concat({tone(0.5), tone(1.6, 0.0f)}));
+    ASSERT_EQ(count(ev, Kind::Chunk), 1);
+    EXPECT_LE(seconds(ev[0].chunk.end_sample - ev[0].chunk.start_sample), 0.5 + 0.35 + 0.35);
+}
+
 TEST(SpeechSegmenter, FlushKeepsTheLastPartialFrame) {
     auto seg = makeScripted();
     std::vector<float> audio = tone(1.0);

@@ -55,7 +55,12 @@ private:
  *   stays bounded while nobody speaks;
  * - the segmenter ends the utterance itself after endpoint_silence_ms without
  *   speech (only if asked for, > 0) or after max_silence_ms (always), counted
- *   from the last speech frame and only once the utterance has had speech.
+ *   from the last speech frame and only once the utterance has had at least
+ *   min_speech_ms of speech (a click does not start the clock).
+ *
+ * The VAD state (Silero LSTM and the speech/silence hysteresis) is never reset
+ * between utterances: the stream is continuous, and an utterance can end in the
+ * middle of a feed() whose probabilities are already computed.
  *
  * Not thread-safe: one instance per session, fed from one thread at a time.
  */
@@ -101,7 +106,8 @@ public:
     /// starts a new utterance.
     std::vector<Event> flush();
 
-    /// The open chunk so far (for partial transcripts) and its speech.
+    /// The open chunk so far (for partial transcripts) and its speech. The reference
+    /// is invalidated by the next feed() or flush(): copy it under the caller's lock.
     const std::vector<float>& openChunk() const { return open_; }
     int openChunkSpeechMs() const { return framesToMs(open_speech_frames_); }
 
@@ -111,7 +117,7 @@ private:
     static int framesToMs(int frames) { return frames * FrameVad::kFrameSamples / 16; }
     static int msToFrames(int ms) { return (ms * 16 + FrameVad::kFrameSamples - 1) / FrameVad::kFrameSamples; }
 
-    void processFrame(const float* frame, float prob, std::vector<Event>& out);
+    void processFrame(const float* frame, float prob, std::vector<Event>& out, bool allow_end);
     void cutAt(size_t frames, std::vector<Event>& out);   // closes frames [0, frames) of the open chunk
     void closeUtterance(std::vector<Event>& out);           // last chunk, trailing silence trimmed
     void startUtterance();

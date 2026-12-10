@@ -16,6 +16,9 @@ SileroFrameVad::SileroFrameVad(const std::string& model_path, int n_threads) {
     if (!ctx_) {
         throw std::runtime_error("[SileroFrameVad] Failed to load VAD model: " + model_path);
     }
+    // The LSTM state buffer is not zeroed on init (whisper_vad_detect_speech resets it on
+    // every call; the streaming variant never does): start from a known state.
+    whisper_vad_reset_state(ctx_);
 }
 
 SileroFrameVad::~SileroFrameVad() {
@@ -50,7 +53,7 @@ std::vector<SpeechSegmenter::Event> SpeechSegmenter::feed(const float* samples, 
         throw std::runtime_error("[SpeechSegmenter] VAD returned a wrong number of probabilities");
     }
     for (int i = 0; i < n_frames; ++i) {
-        processFrame(pending_.data() + static_cast<size_t>(i) * FrameVad::kFrameSamples, probs[i], out);
+        processFrame(pending_.data() + static_cast<size_t>(i) * FrameVad::kFrameSamples, probs[i], out, true);
     }
     pending_.erase(pending_.begin(), pending_.begin() + static_cast<size_t>(n_frames) * FrameVad::kFrameSamples);
     return out;
@@ -67,15 +70,14 @@ std::vector<SpeechSegmenter::Event> SpeechSegmenter::flush() {
         if (probs.size() != 1) {
             throw std::runtime_error("[SpeechSegmenter] VAD returned a wrong number of probabilities");
         }
-        processFrame(frame.data(), probs[0], out);
+        processFrame(frame.data(), probs[0], out, false);  // the commit ends this utterance, not the VAD
     }
-    // processFrame may have ended the utterance on that last frame: then there is nothing left.
     closeUtterance(out);
     startUtterance();
     return out;
 }
 
-void SpeechSegmenter::processFrame(const float* frame, float prob, std::vector<Event>& out) {
+void SpeechSegmenter::processFrame(const float* frame, float prob, std::vector<Event>& out, bool allow_end) {
     if (prob >= cfg_.threshold) in_speech_ = true;
     else if (prob < cfg_.neg_threshold) in_speech_ = false;
 
@@ -86,8 +88,9 @@ void SpeechSegmenter::processFrame(const float* frame, float prob, std::vector<E
     if (in_speech_) {
         ++open_speech_frames_;
         trailing_silence_frames_ = 0;
-        utterance_had_speech_ = true;
         silence_since_speech_frames_ = 0;
+        // A click is not speech: only enough of it starts the clock of the end rules.
+        if (framesToMs(open_speech_frames_) >= cfg_.min_speech_ms) utterance_had_speech_ = true;
     } else {
         ++trailing_silence_frames_;
         if (utterance_had_speech_) ++silence_since_speech_frames_;
@@ -105,29 +108,27 @@ void SpeechSegmenter::processFrame(const float* frame, float prob, std::vector<E
     }
 
     // The segmenter ends the utterance: endpointing (if asked for) or the safety net.
-    if (utterance_had_speech_) {
-        EventKind end = EventKind::Chunk;
-        if (cfg_.endpoint_silence_ms > 0 && silence_since_speech_frames_ >= msToFrames(cfg_.endpoint_silence_ms)) {
-            end = EventKind::Endpointing;
-        } else if (silence_since_speech_frames_ >= msToFrames(cfg_.max_silence_ms)) {
-            end = EventKind::SilenceTimeout;
-        }
-        if (end != EventKind::Chunk) {
+    if (allow_end && utterance_had_speech_) {
+        const bool endpoint = cfg_.endpoint_silence_ms > 0 &&
+                              silence_since_speech_frames_ >= msToFrames(cfg_.endpoint_silence_ms);
+        if (endpoint || silence_since_speech_frames_ >= msToFrames(cfg_.max_silence_ms)) {
             closeUtterance(out);
-            out.push_back(Event{end, {}});
+            out.push_back(Event{endpoint ? EventKind::Endpointing : EventKind::SilenceTimeout, {}});
             startUtterance();
             return;
         }
     }
 
-    // Pause after enough speech (or a long pause after any speech): cut in the middle of the pause.
+    // Pause after enough speech (or a long pause after any speech): cut in the middle of
+    // the pause, keeping at most the pre-roll as tail.
+    const int keep_tail = std::min(trailing_silence_frames_ / 2, msToFrames(cfg_.preroll_ms));
     const bool pause_cut =
         open_speech_frames_ > 0 &&
         ((framesToMs(open_speech_frames_) >= cfg_.min_chunk_speech_ms_to_cut &&
           trailing_silence_frames_ >= msToFrames(cfg_.pause_ms)) ||
          trailing_silence_frames_ >= msToFrames(cfg_.long_pause_ms));
     if (pause_cut) {
-        cutAt(open_probs_.size() - trailing_silence_frames_ / 2, out);
+        cutAt(open_probs_.size() - trailing_silence_frames_ + keep_tail, out);
         return;
     }
 
@@ -150,6 +151,7 @@ void SpeechSegmenter::cutAt(size_t frames, std::vector<Event>& out) {
     const int speech = static_cast<int>(std::count(open_speech_.begin(), open_speech_.begin() + frames, 1));
     const size_t n_samples = frames * FrameVad::kFrameSamples;
     if (framesToMs(speech) >= cfg_.min_speech_ms) {
+        utterance_had_speech_ = true;
         Chunk c;
         c.samples.assign(open_.begin(), open_.begin() + n_samples);
         c.start_sample = open_start_sample_;
