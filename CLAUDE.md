@@ -80,7 +80,7 @@ docker-compose up --build
 docker-compose build
 ```
 
-Model files must be placed in `./models/` before starting (mounted to `/app/models/` in the container; `.env.example` sets `MODEL_PATH=/app/models/ggml-medium.bin`). Also place the Silero VAD model (`ggml-silero-v5.1.2.bin`) in `./models/` — `docker-compose.yml` passes `--vad-model /app/models/ggml-silero-v5.1.2.bin` explicitly since VAD flags have no env-var override. The Docker image and container are still named `jota-transcriber`; the executable inside is `fogar-transcriber`.
+Model files must be placed in `./models/` before starting (mounted to `/app/models/` in the container; `.env.example` sets `MODEL_PATH=/app/models/ggml-medium.bin`). Also place the Silero VAD model (`ggml-silero-v5.1.2.bin`) in `./models/` — `docker-compose.yml` passes `--vad-model /app/models/ggml-silero-v5.1.2.bin` explicitly since VAD flags have no env-var override. The Docker image (`fogar-transcriber:latest`), the container and the executable inside are all named `fogar-transcriber`. Hosts still running the old `jota-transcriber` container must `docker compose down` it before pulling the rename (see README, "Migrating from the old `jota-transcriber` container").
 
 ## Architecture
 
