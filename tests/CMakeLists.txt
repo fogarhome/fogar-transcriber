@@ -12,6 +12,7 @@ add_executable(unit_tests
     unit/test_streaming_whisper_engine.cpp
     unit/test_vad_gate.cpp
     unit/test_speech_segmenter.cpp
+    unit/test_transcription_pipeline.cpp
     unit/test_streaming_session.cpp
     unit/test_audio_decoder.cpp
     unit/test_multipart_parser.cpp

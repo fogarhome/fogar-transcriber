@@ -16,6 +16,8 @@ add_library(streaming_whisper
     src/whisper/StreamingWhisperEngine.cpp
     src/whisper/VadGate.cpp
     src/whisper/SpeechSegmenter.cpp
+    src/whisper/ChunkDecoder.cpp
+    src/whisper/TranscriptionPipeline.cpp
 )
 
 target_include_directories(streaming_whisper PUBLIC
