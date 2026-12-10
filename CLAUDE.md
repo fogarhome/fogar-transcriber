@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-fogar-transcriber: real-time audio transcription microservice in C++17 using OpenAI Whisper (`whisper.cpp`). Clients stream raw PCM float32 audio over WebSocket (WS or WSS, protocol 2), receiving confirmed `segment`s, provisional `partial`s and one `final` per utterance as JSON. It can also serve an OpenAI-compatible file endpoint, `POST /v1/audio/transcriptions`, on the same port (off by default, `ENABLE_HTTP_API=true`).
+fogar-transcriber: real-time audio transcription microservice in C++17 using OpenAI Whisper (`whisper.cpp`). Clients stream raw PCM float32 audio over WebSocket (WS or WSS, protocol 2), receiving confirmed `segment`s, provisional `partial`s and one `final` per utterance as JSON. It can also serve, on the same port and off by default (`ENABLE_HTTP_API=true`), an OpenAI-compatible file endpoint, `POST /v1/audio/transcriptions`, and a streaming upload, `POST /v1/audio/stream` (`src/server/handlers/HandleStream.h`): the same pipeline fed from a chunked body, the whole text in the response. `SessionHandler` reads the request header first and only then decides between a WebSocket session, a streamed body or a normal route. `src/server/SessionOptions.h` holds the options and pipeline construction both entries share.
 
 ## Build Commands
 

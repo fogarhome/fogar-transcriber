@@ -56,6 +56,7 @@ python3 bench/bench.py --url ws://127.0.0.1:8003 --dataset ~/fogar-bench/fleurs-
 - `--limit N` runs only the first N dictations.
 - `--tail-silence-ms` adds silence before `commit`, for clients that keep the microphone open (both providers).
 - `--partials off` and `--endpointing-ms N` set those session options (fogar only).
+- `--provider fogar-http` sends each dictation as a chunked `POST /v1/audio/stream` at the same pace, with the same `--url ws://host:port` (the server needs `ENABLE_HTTP_API=true`). `latency_end_ms` counts from the end of the body.
 - A dictation that fails (timeout, closed without a final) is reported as an error and the run continues; the exit code is 1 if any failed.
 - If the server has `AUTH_TOKEN`, pass it in `TRANSCRIBER_TOKEN`, never on the command line.
 - `--provider elevenlabs --url wss://api.elevenlabs.io/v1/speech-to-text/realtime` runs the same dictations against ElevenLabs realtime STT (the gateway's current provider, with a single manual commit) as a reference. The key goes in `ELEVENLABS_API_KEY`. This sends the audio to a third party: use it only with the public set unless the owner of the recordings agrees.

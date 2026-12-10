@@ -1,6 +1,6 @@
 # Integration guide — fogar-transcriber API
 
-The server exposes a WebSocket endpoint that receives streaming audio and returns real-time transcriptions. The same port also serves HTTP (`/health`, `/ready`, `/metrics`, and the OpenAI-compatible `POST /v1/audio/transcriptions` when enabled; see the [README](../README.md#http-endpoints)). The server listens on `127.0.0.1` by default and is meant to sit behind fogar-gateway.
+The server exposes a WebSocket endpoint that receives streaming audio and returns real-time transcriptions. The same port also serves HTTP (`/health`, `/ready`, `/metrics`, and, when enabled, the OpenAI-compatible `POST /v1/audio/transcriptions` and the streaming upload `POST /v1/audio/stream` described below; see the [README](../README.md#http-endpoints)). The server listens on `127.0.0.1` by default and is meant to sit behind fogar-gateway.
 
 This guide describes **WebSocket protocol 2**. Protocol 1 (`config` / `end` / `transcription`) is no longer supported.
 
@@ -300,6 +300,43 @@ Sent when this session's chunks are waiting for a free inference slot.
 | `QUEUE_FULL` | yes | The server's decode queue is full; reconnect and retry later |
 
 Exceeding the 1 MB message limit or the input rate limit closes the connection without an `error` message. So do 20 invalid messages before `start`, more than 256 pending utterances (commits whose finals the client never reads), and a client that stops reading: a message that cannot be written within 10 s ends the session.
+
+---
+
+## HTTP alternative: `POST /v1/audio/stream`
+
+For clients that only want the whole text at the end, without protocol messages. The body is the audio; the server transcribes it **while it arrives**, with the same pipeline as the WebSocket, so when the body ends only the last chunk is left. Off unless `ENABLE_HTTP_API=true`.
+
+```
+POST /v1/audio/stream?language=es&endpointing_silence_ms=1000 HTTP/1.1
+Authorization: Bearer <AUTH_TOKEN>              (if the server has one)
+Content-Type: audio/pcm;rate=16000;encoding=float32
+Transfer-Encoding: chunked                      (a Content-Length body works too)
+
+<float32 little-endian, 16 kHz, mono, sent as it is recorded>
+```
+
+| Query parameter | Meaning |
+|---|---|
+| `language` | As in `start` (default `es`) |
+| `prompt` | As in `start`, URL-encoded, at most 1000 bytes |
+| `endpointing_silence_ms` | 200-10000: the response goes out at the first pause this long, without waiting for the end of the body |
+
+Any other parameter is an error.
+
+**Response `200`:** `{"text": "...", "segments": [{"start_ms", "end_ms", "text"}], "complete": true, "reason"?: "..."}`, with the same `reason`/`complete` contract as the WebSocket `final`. The server closes the connection after answering. There are no partials, `busy` or `flow_control`: the client cannot read while it uploads, so back-pressure is TCP (the server stops reading while its decode queue is long).
+
+| Status | When |
+|---|---|
+| `400` `INVALID_CONFIG` | Bad query parameter |
+| `401` `AUTH_FAILED` | Missing or wrong token |
+| `404` | The HTTP API is off |
+| `413` `TOO_LARGE` / `TOO_LONG` | Body over `MAX_UPLOAD_BYTES`, or audio over `MAX_AUDIO_DURATION_SEC` (the connection may close before the client sent everything) |
+| `415` | `Content-Type` is not `audio/pcm` |
+| `429` `TOO_MANY_SESSIONS` | The token already holds `MAX_SESSIONS_PER_TOKEN` sessions (a stream counts as one) |
+| `503` `QUEUE_FULL` | The decode queue is full (`Retry-After`) |
+
+A client that sends nothing for `SESSION_TIMEOUT_SEC` (30 s) has its connection closed without a response.
 
 ---
 
