@@ -270,15 +270,37 @@ TEST_F(HandleStreamTest, TheRouteIsOffWithTheHttpApi) {
 }
 
 TEST_F(HandleStreamTest, AWrongContentTypeIs415) {
+    for (const std::string& ct : {"audio/wav", "audio/pcmx", "audio/pcm;rate=8000", "audio/pcm; encoding=int16",
+                                  "audio/pcm;channels=2"}) {
+        auto port = serveOnce();
+        auto r = post(port, "/v1/audio/stream", {bytes(silence(0.1))}, 0ms, "", ct);
+        TearDownServer();
+        EXPECT_EQ(r.status, 415) << ct;
+    }
+}
+
+TEST_F(HandleStreamTest, Expect100ContinueIsAnswered) {
+    needsModel();
     auto port = serveOnce();
-    auto r = post(port, "/v1/audio/stream", {bytes(silence(0.1))}, 0ms, "", "audio/wav");
+    tcp::socket s(client_ioc_);
+    s.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
+    const std::string audio = bytes(jfk_);
+    net::write(s, net::buffer("POST /v1/audio/stream?language=en HTTP/1.1\r\nHost: x\r\nContent-Type: audio/pcm\r\n"
+                              "Expect: 100-continue\r\nContent-Length: " + std::to_string(audio.size()) + "\r\n\r\n"));
+    std::string interim(25, '\0');
+    net::read(s, net::buffer(interim));   // sent before the body, as curl waits for it
+    EXPECT_EQ(interim, "HTTP/1.1 100 Continue\r\n\r\n");
+    net::write(s, net::buffer(audio));
+    beast::flat_buffer buf;
+    http::response<http::string_body> res;
+    http::read(s, buf, res);
     TearDownServer();
-    EXPECT_EQ(r.status, 415);
+    EXPECT_EQ(res.result_int(), 200);
 }
 
 TEST_F(HandleStreamTest, InvalidQueryParametersAre400) {
     for (const std::string& q : {"?endpointing_silence_ms=100", "?endpointing_silence_ms=abc", "?language=xx",
-                                 "?language=zq%0A", "?unknown=1"}) {
+                                 "?language=zq%0A", "?unknown=1", "?language=en&language=es", "?prompt=a%00b"}) {
         auto port = serveOnce();
         auto r = post(port, "/v1/audio/stream" + q, {bytes(silence(0.1))});
         TearDownServer();
