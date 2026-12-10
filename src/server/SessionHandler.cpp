@@ -82,6 +82,7 @@ void handleSession(tcp::socket socket,
                 config.vad_max_speech_s, config.vad_speech_pad_ms,
                 config.vad_samples_overlap);
             session->setAuthTimeout(config.auth_timeout_sec);
+            session->setMaxSessionDuration(config.max_session_sec);
             session->run(req);
         } else {
             boost::beast::http::read(socket, buffer, parser);
@@ -111,6 +112,7 @@ void handleSession(tcp::socket socket,
                 config.vad_max_speech_s, config.vad_speech_pad_ms,
                 config.vad_samples_overlap);
             session->setAuthTimeout(config.auth_timeout_sec);
+            session->setMaxSessionDuration(config.max_session_sec);
             session->run(req);
         }
     } catch (std::exception& e) {

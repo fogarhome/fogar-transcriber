@@ -153,6 +153,7 @@ protected:
                                     5, 4, "", session_timeout_sec, 0.2f, 0.2f, 0.3f, -1.0f
                                 );
                                 session->setAuthTimeout(auth_timeout_sec_);
+                                session->setMaxSessionDuration(max_session_sec_);
                                 session->run(req);
                             } catch (...) {}
                         });
@@ -187,6 +188,7 @@ protected:
     }
 
     int auth_timeout_sec_ = 0; // set before startServer(); 0 = off, as in the older tests
+    int max_session_sec_ = 0;  // same
 
 private:
     net::io_context ioc_;
@@ -723,6 +725,49 @@ TEST_F(StreamingSessionTest, MessageTypeNeverLoggedAndNonStringTypeRejected) {
     EXPECT_NE(logs.find("Unknown message type"), std::string::npos) << "capture did not see the session logs";
     EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
     EXPECT_EQ(logs.find("forged"), std::string::npos) << logs;
+}
+
+// Before the fix a second "config" took another model reference and only one
+// was released on close, so the model could never be unloaded.
+TEST_F(StreamingSessionTest, DoubleConfigReleasesEveryModelReference) {
+    auto port = startServer(false);
+    {
+        auto client = connect(port);
+        client.sendJson({{"type", "config"}, {"language", "es"}});
+        ASSERT_EQ(client.recvJson()["type"], "ready");
+        client.sendJson({{"type", "config"}, {"language", "en"}});
+        ASSERT_EQ(client.recvJson()["type"], "ready");
+        client.sendJson({{"type", "end"}});
+        EXPECT_TRUE(client.recvJson()["is_final"].get<bool>());
+    }
+    for (int i = 0; i < 50 && ModelCache::instance().refCount() != 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(ModelCache::instance().refCount(), 0);
+}
+
+TEST_F(StreamingSessionTest, SessionClosedAfterMaxDurationWithError) {
+    max_session_sec_ = 1;
+    auto port = startServer(false, /*session_timeout_sec=*/30);
+    auto client = connectShared(port);
+    client->sendJson({{"type", "config"}, {"language", "es"}});
+    ASSERT_EQ(client->recvJson()["type"], "ready");
+
+    auto code = std::make_shared<std::promise<std::string>>();
+    auto code_future = code->get_future();
+    std::thread([client, code]() {
+        std::string last;
+        try {
+            for (;;) {
+                auto msg = client->recvJson();
+                if (msg["type"] == "error") last = msg["code"];
+            }
+        } catch (...) {}
+        code->set_value(last);
+    }).detach();
+
+    ASSERT_EQ(code_future.wait_for(std::chrono::seconds(4)), std::future_status::ready)
+        << "session outlived the 1 s max duration";
+    EXPECT_EQ(code_future.get(), "SESSION_TOO_LONG");
 }
 
 TEST(MsToSamples16kHzTest, ConvertsMillisecondsToSampleCount) {

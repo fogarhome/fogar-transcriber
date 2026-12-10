@@ -105,6 +105,8 @@ public:
     // Seconds a client has to send a valid "config" before the socket is closed
     // (0 = only the idle timeout applies). Call before run().
     void setAuthTimeout(int seconds) { auth_timeout_sec_ = seconds; }
+    // Hard cap on the session's total duration (0 = unlimited). Call before run().
+    void setMaxSessionDuration(int seconds) { max_session_sec_ = seconds; }
 
     void shutdown() override {
         // Triggered asynchronously by signal handler (SessionTracker::shutdownAll()),
@@ -365,6 +367,12 @@ private:
             
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
+                if (model_acquired_) {
+                    // Repeated config: drop the previous engine and its model reference,
+                    // or the model can never be unloaded.
+                    engine_.reset();
+                    ModelCache::instance().release();
+                }
                 model_acquired_ = true;
 
                 // Create engine with shared context (creates its own whisper_state)
@@ -542,6 +550,7 @@ private:
     std::chrono::steady_clock::time_point last_audio_time_;
     bool watchdog_fired_ = false;      // idle or auth timeout already forced the socket shut
     int auth_timeout_sec_ = 0;
+    int max_session_sec_ = 0;
     const std::chrono::steady_clock::time_point started_at_ = std::chrono::steady_clock::now();
 
     // Sliding window logic
@@ -610,6 +619,23 @@ private:
                     Log::warn("No valid config within " + std::to_string(auth_timeout_sec_) +
                               "s, forcing socket shutdown", session_id_);
                     forceSocketShutdown(beast::get_lowest_layer(ws_).native_handle());
+                }
+            }
+
+            // A broken or hostile client with a valid token must not keep a session
+            // (and its GPU share) forever. Same shutdown path as the idle timeout.
+            if (max_session_sec_ > 0 && !watchdog_fired_) {
+                auto age_s = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - started_at_).count();
+                if (age_s >= max_session_sec_) {
+                    watchdog_fired_ = true;
+                    Log::warn("Max session duration (" + std::to_string(max_session_sec_) +
+                              "s) reached, closing", session_id_);
+                    lock.unlock();
+                    sendError("Session exceeded the maximum duration of " +
+                              std::to_string(max_session_sec_) + " seconds", "SESSION_TOO_LONG");
+                    forceSocketShutdown(beast::get_lowest_layer(ws_).native_handle());
+                    continue;
                 }
             }
 
