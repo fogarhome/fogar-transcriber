@@ -554,7 +554,11 @@ TEST_F(StreamingSessionTest, TwoUtterancesOnOneConnectionEachAreTheirSegments) {
         EXPECT_EQ(f["utterance"], u);
         EXPECT_EQ(f["complete"], true);
         EXPECT_EQ(f["text"], joined);
-        EXPECT_NE(f["text"].get<std::string>().find("country"), std::string::npos) << f.dump();
+        const std::string text = f["text"];
+        EXPECT_NE(text.find("country"), std::string::npos) << f.dump();
+        // Said once, transcribed once: a cut encoder context made Whisper repeat chunks.
+        EXPECT_EQ(text.find("Americans"), text.rfind("Americans")) << f.dump();
+        EXPECT_NE(text.find("fellow"), std::string::npos) << f.dump();   // and the first words are there
         EXPECT_TRUE(ofType(msgs, "partial").empty());
     }
 }
