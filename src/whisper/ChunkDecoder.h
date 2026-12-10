@@ -17,7 +17,7 @@ public:
     virtual std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial) = 0;
 };
 
-/// Whisper decoder: one pass per chunk, encoder context cut to the chunk length.
+/// Whisper decoder: one pass per chunk, with the full 30 s encoder context.
 class WhisperChunkDecoder : public ChunkDecoder {
 public:
     struct Params {

@@ -2,9 +2,7 @@
 
 #include <whisper.h>
 
-#include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <stdexcept>
 #include <utility>
 
@@ -43,8 +41,9 @@ std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const s
     p.no_speech_thold = params_.no_speech_thold;
     p.logprob_thold = params_.logprob_thold;
 
-    // Encoder attends only to the chunk (50 positions per second), not to 30 s of padding.
-    p.audio_ctx = std::max(64, static_cast<int>(std::ceil(audio.size() / 16000.0 * 50.0)));
+    // audio_ctx stays at its full 30 s on purpose. Cutting it to the chunk length made
+    // Whisper repeat chunks or drop them (FLEURS, ggml-base: 26% WER against 6.6% with
+    // the full context, even on whisper.cpp v1.9.6). The old sliding window cut it too.
 
     std::string full_prompt = params_.initial_prompt;
     if (!prompt.empty()) {
