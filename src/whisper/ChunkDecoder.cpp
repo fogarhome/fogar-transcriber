@@ -21,7 +21,7 @@ WhisperChunkDecoder::~WhisperChunkDecoder() {
     if (state_) whisper_free_state(state_);
 }
 
-std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const std::string& prompt) {
+std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const std::string& prompt, bool partial) {
     if (audio.empty()) return {};
 
     whisper_full_params p = whisper_full_default_params(
@@ -60,7 +60,7 @@ std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const s
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     if (rc != 0) throw std::runtime_error("[WhisperChunkDecoder] whisper_full failed: " + std::to_string(rc));
 
-    if (params_.language == "auto") {
+    if (!partial && params_.language == "auto") {
         const char* detected = whisper_lang_str(whisper_full_lang_id_from_state(state_));
         if (detected) params_.language = detected;
     }

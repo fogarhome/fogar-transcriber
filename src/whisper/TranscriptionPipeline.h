@@ -26,11 +26,21 @@
  *   when no chunk is waiting, only if an inference slot is free right away, and
  *   at most once per partial_interval.
  * - onFinal: the utterance is over (commit, endpointing or the silence safety
- *   net). Its text is the concatenation of its segments.
+ *   net). Its text is the concatenation of its segments. complete:false with
+ *   reason "gpu_timeout" (a chunk got no inference slot in time) or
+ *   "decode_error" (Whisper failed on a chunk) when audio was lost.
+ *
+ * Partials never delay a chunk of their own session (they run only with the
+ * queue empty) and never take the last free inference slot (another session's
+ * chunk may need it). A chunk that closes during a partial still waits for that
+ * partial's decode, bounded by the open chunk (<= max_chunk_ms of audio).
  * - onBusy: chunks are waiting for an inference slot (true), or not anymore.
  *
  * One worker thread per pipeline decodes in order; whoever feeds audio never
- * waits for inference. Callbacks run on the worker thread.
+ * waits for inference. Callbacks run on the worker thread, without the lock and
+ * without an inference slot; an exception from a callback is logged and dropped.
+ * stop() (or the destructor) discards queued audio and returns within ~100 ms
+ * plus any decode in progress; it may be called from a callback.
  */
 class TranscriptionPipeline {
 public:
@@ -48,7 +58,7 @@ public:
         int utterance = 0;
         std::string text;
         bool complete = true;
-        std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout"
+        std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error"
     };
 
     struct Callbacks {
@@ -93,6 +103,7 @@ private:
     void finish(const Job& job);
     void maybePartial(std::unique_lock<std::mutex>& lock);
     std::string promptFor() const;
+    bool stopping();
 
     std::unique_ptr<SpeechSegmenter> segmenter_;
     std::unique_ptr<ChunkDecoder> decoder_;
@@ -111,8 +122,10 @@ private:
     // Worker-only state.
     std::string utterance_text_;
     int utterance_index_ = 0;           // segments sent in the current utterance
-    bool utterance_incomplete_ = false;
+    bool gpu_timeout_ = false;
+    bool decode_error_ = false;
     bool busy_ = false;
 
+    std::mutex join_mutex_;             // two threads calling stop() at once
     std::thread worker_;
 };

@@ -38,22 +38,33 @@ public:
     }
 };
 
-// Records every call; answers "<n>s" with the chunk length in tenths of a second.
+// Records every call. By default answers " c<n>" with the chunk length in tenths of a
+// second, so texts tell chunks apart; `respond` overrides that (and may throw).
 struct FakeDecoderLog {
     std::mutex m;
-    std::vector<size_t> sizes;
-    std::vector<std::string> prompts;
+    std::vector<size_t> sizes;           // chunk decodes only
+    std::vector<std::string> prompts;    // chunk decodes only
+    int partial_calls = 0;
+    std::function<std::string(size_t samples, int call)> respond;
+
+    std::vector<size_t> chunkSizes() { std::lock_guard<std::mutex> l(m); return sizes; }
+    int partials() { std::lock_guard<std::mutex> l(m); return partial_calls; }
 };
 
 class FakeDecoder : public ChunkDecoder {
 public:
     explicit FakeDecoder(std::shared_ptr<FakeDecoderLog> log, std::chrono::milliseconds delay = 0ms)
         : log_(std::move(log)), delay_(delay) {}
-    std::string decode(const std::vector<float>& audio, const std::string& prompt) override {
+    std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial) override {
         std::this_thread::sleep_for(delay_);
         std::lock_guard<std::mutex> l(log_->m);
-        log_->sizes.push_back(audio.size());
-        log_->prompts.push_back(prompt);
+        if (partial) {
+            ++log_->partial_calls;
+        } else {
+            log_->sizes.push_back(audio.size());
+            log_->prompts.push_back(prompt);
+        }
+        if (log_->respond) return log_->respond(audio.size(), static_cast<int>(log_->sizes.size()));
         return " c" + std::to_string(audio.size() * 10 / kRate);
     }
 private:
@@ -72,6 +83,14 @@ struct Sink {
     std::vector<std::string> partials;
     std::vector<TranscriptionPipeline::Final> finals;
     std::vector<bool> busy;
+
+    std::vector<std::string> segmentTexts() {
+        std::lock_guard<std::mutex> l(m);
+        std::vector<std::string> out;
+        for (const auto& s : segments) out.push_back(s.second);
+        return out;
+    }
+    size_t partialCount() { std::lock_guard<std::mutex> l(m); return partials.size(); }
 
     TranscriptionPipeline::Callbacks callbacks() {
         TranscriptionPipeline::Callbacks cb;
@@ -130,8 +149,10 @@ TEST_F(PipelineTest, EachChunkIsDecodedOnceInOrderAndTheFinalConcatenatesThem) {
     p->commit();
     ASSERT_TRUE(sink_.waitFinals(1));
 
-    ASSERT_EQ(sink_.segments.size(), 2u);
-    EXPECT_EQ(log_->sizes.size(), 2u);                 // one pass per chunk, nothing re-decoded
+    // One pass per chunk, nothing re-decoded, in feed order: the 2 s chunk, then the 1.5 s one.
+    ASSERT_EQ(log_->chunkSizes().size(), 2u);
+    EXPECT_GT(log_->chunkSizes()[0], log_->chunkSizes()[1]);
+    EXPECT_EQ(sink_.segmentTexts(), (std::vector<std::string>{" c22", " c18"}));
     EXPECT_EQ(sink_.segment_indices, (std::vector<int>{0, 1}));
     const auto& f = sink_.finals[0];
     EXPECT_EQ(f.utterance, 1);
@@ -231,7 +252,7 @@ TEST_F(PipelineTest, ChunksWaitForASlotAndKeepTheirOrder) {
     held.reset();  // the slot frees up
     ASSERT_TRUE(sink_.waitFinals(1));
     EXPECT_TRUE(sink_.finals[0].complete);
-    EXPECT_EQ(sink_.segment_indices, (std::vector<int>{0, 1}));
+    EXPECT_EQ(sink_.segmentTexts(), (std::vector<std::string>{" c22", " c18"}));  // feed order
     EXPECT_EQ(sink_.busy, (std::vector<bool>{true, false}));
 }
 
@@ -256,19 +277,116 @@ TEST_F(PipelineTest, PartialsCoverOnlyTheOpenChunkAndNeverDelayAChunk) {
     EXPECT_LE(sink_.partials.size(), 14u);
 }
 
-TEST_F(PipelineTest, NoPartialWhenTheGpuIsBusy) {
+TEST_F(PipelineTest, NoPartialWhenTheGpuIsBusyAndSegmentsKeepTheirOrder) {
     InferenceLimiter::instance().setMaxConcurrency(1);
     auto held = std::make_unique<InferenceLimiter::Guard>();
     TranscriptionPipeline::Config cfg;
     cfg.partial_interval = 100ms;
     auto p = make({}, cfg);
-    feedLive(*p, tone(1.5), /*real_time=*/true);
-    EXPECT_TRUE(sink_.partials.empty());
-    EXPECT_TRUE(log_->sizes.empty());
+    auto audio = tone(2.0); auto s = tone(0.6, 0.0f); auto b = tone(1.5);
+    audio.insert(audio.end(), s.begin(), s.end()); audio.insert(audio.end(), b.begin(), b.end());
+    feedLive(*p, audio, /*real_time=*/true);
+    EXPECT_EQ(sink_.partialCount(), 0u);
+    EXPECT_EQ(log_->partials(), 0);
+    EXPECT_TRUE(log_->chunkSizes().empty());
     held.reset();
     p->commit();
     ASSERT_TRUE(sink_.waitFinals(1));
-    EXPECT_EQ(sink_.segments.size(), 1u);
+    EXPECT_EQ(sink_.segmentTexts(), (std::vector<std::string>{" c22", " c18"}));
+}
+
+TEST_F(PipelineTest, PartialsNeverTakeTheLastFreeSlot) {
+    InferenceLimiter::instance().setMaxConcurrency(1);   // the only slot is free, but it is the last one
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 100ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5), /*real_time=*/true);
+    EXPECT_EQ(log_->partials(), 0);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.segmentTexts().size(), 1u);  // chunks still get it
+}
+
+TEST_F(PipelineTest, AHallucinatedLastChunkIsDroppedAndTheFinalStaysComplete) {
+    log_->respond = [](size_t samples, int) {
+        return samples < 2 * kRate ? std::string(" la la la la la la") : std::string(" hola");
+    };
+    auto p = make({}, noPartials());
+    auto audio = tone(2.0); auto s = tone(0.6, 0.0f); auto b = tone(1.5);
+    audio.insert(audio.end(), s.begin(), s.end()); audio.insert(audio.end(), b.begin(), b.end());
+    feedLive(*p, audio);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.finals[0].text, " hola");
+    EXPECT_TRUE(sink_.finals[0].complete);
+    EXPECT_EQ(sink_.segmentTexts(), (std::vector<std::string>{" hola"}));
+}
+
+TEST_F(PipelineTest, ADecodeErrorMakesTheFinalIncompleteWithItsOwnReason) {
+    log_->respond = [](size_t, int call) -> std::string {
+        if (call == 2) throw std::runtime_error("whisper_full failed");
+        return " ok";
+    };
+    auto p = make({}, noPartials());
+    auto audio = tone(2.0); auto s = tone(0.6, 0.0f); auto b = tone(1.5);
+    audio.insert(audio.end(), s.begin(), s.end()); audio.insert(audio.end(), b.begin(), b.end());
+    feedLive(*p, audio);
+    p->commit();
+    feedLive(*p, tone(1.5));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(2));
+    EXPECT_EQ(sink_.finals[0].text, " ok");
+    EXPECT_FALSE(sink_.finals[0].complete);
+    EXPECT_EQ(sink_.finals[0].reason, "decode_error");
+    EXPECT_TRUE(sink_.finals[1].complete);  // the next utterance starts clean
+    EXPECT_EQ(sink_.finals[1].reason, "");
+}
+
+TEST_F(PipelineTest, StopReturnsQuicklyWhileAChunkWaitsForTheGpu) {
+    InferenceLimiter::instance().setMaxConcurrency(1);
+    InferenceLimiter::Guard held;
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.chunk_slot_timeout = 10000ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    p->commit();
+    feedLive(*p, tone(1.5));
+    p->commit();
+    std::this_thread::sleep_for(150ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    p->stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 500ms);
+    EXPECT_TRUE(log_->chunkSizes().empty());   // queued audio discarded, nothing decoded
+}
+
+TEST_F(PipelineTest, ACallbackThatThrowsOrStopsThePipelineIsSafe) {
+    TranscriptionPipeline* self = nullptr;
+    TranscriptionPipeline::Callbacks cb = sink_.callbacks();
+    cb.onSegment = [](int, int, const std::string&, int64_t, int64_t) { throw std::runtime_error("socket gone"); };
+    auto inner = cb.onFinal;
+    cb.onFinal = [&self, inner](const TranscriptionPipeline::Final& f) { inner(f); self->stop(); };
+    TranscriptionPipeline p(std::make_unique<SpeechSegmenter>(std::make_unique<ScriptedVad>(), SpeechSegmenter::Config{}),
+                            std::make_unique<FakeDecoder>(log_), noPartials(), cb);
+    self = &p;
+    feedLive(p, tone(1.5));
+    p.commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_FALSE(sink_.finals[0].text.empty());  // the throwing onSegment did not stop the final
+}
+
+TEST_F(PipelineTest, PromptIsCutToPromptCharsWithoutSplittingAUtf8Character) {
+    log_->respond = [](size_t, int) { return std::string(" \xC3\xB1" "and\xC3\xBA"); };  // " ñandú", 8 bytes
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.prompt_chars = 6;   // the cut falls in the middle of "ñ"
+    auto p = make({}, cfg);
+    auto audio = tone(2.0); auto s = tone(0.6, 0.0f); auto b = tone(1.5);
+    audio.insert(audio.end(), s.begin(), s.end()); audio.insert(audio.end(), b.begin(), b.end());
+    feedLive(*p, audio);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    std::lock_guard<std::mutex> l(log_->m);
+    ASSERT_EQ(log_->prompts.size(), 2u);
+    EXPECT_EQ(log_->prompts[1], "and\xC3\xBA");
 }
 
 TEST_F(PipelineTest, QueuedAudioIsReportedForBackPressure) {
@@ -277,7 +395,9 @@ TEST_F(PipelineTest, QueuedAudioIsReportedForBackPressure) {
     auto p = make({}, noPartials());
     feedLive(*p, tone(1.5));
     p->commit();
-    std::this_thread::sleep_for(100ms);  // the worker took the chunk and waits for a slot
+    // Wait until the worker has taken the first chunk (it waits for a slot, out of the queue).
+    for (int i = 0; i < 200 && p->queuedAudioSeconds() > 0.0; ++i) std::this_thread::sleep_for(10ms);
+    ASSERT_DOUBLE_EQ(p->queuedAudioSeconds(), 0.0);
     feedLive(*p, tone(2.0));
     p->commit();
     EXPECT_NEAR(p->queuedAudioSeconds(), 2.0, 0.1);  // the second chunk; the first is out of the queue

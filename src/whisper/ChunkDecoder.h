@@ -12,8 +12,9 @@ struct whisper_state;
 class ChunkDecoder {
 public:
     virtual ~ChunkDecoder() = default;
-    /// `prompt` is the text that precedes the chunk (may be empty). Throws on failure.
-    virtual std::string decode(const std::vector<float>& audio, const std::string& prompt) = 0;
+    /// `prompt` is the text that precedes the chunk (may be empty). `partial` marks a
+    /// throwaway guess over the open chunk. Throws on failure.
+    virtual std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial) = 0;
 };
 
 /// Whisper decoder: one pass per chunk, encoder context cut to the chunk length.
@@ -37,9 +38,10 @@ public:
     WhisperChunkDecoder(const WhisperChunkDecoder&) = delete;
     WhisperChunkDecoder& operator=(const WhisperChunkDecoder&) = delete;
 
-    std::string decode(const std::vector<float>& audio, const std::string& prompt) override;
+    std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial) override;
 
-    /// Language actually used: "auto" is locked to the detected one after the first chunk.
+    /// Language actually used: "auto" is locked to the one detected in the first chunk
+    /// (never in a partial, which may hold too little speech).
     const std::string& language() const { return params_.language; }
 
 private:

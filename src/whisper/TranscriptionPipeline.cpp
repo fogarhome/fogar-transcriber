@@ -8,6 +8,27 @@
 #include "utils/HallucinationGuard.h"
 #include "whisper/InferenceLimiter.h"
 
+namespace {
+
+// A throwing callback must not reach the worker's thread boundary (std::terminate).
+template <class F, class... Args>
+void safeCall(const char* name, const F& f, Args&&... args) {
+    if (!f) return;
+    try {
+        f(std::forward<Args>(args)...);
+    } catch (const std::exception& e) {
+        Log::error(std::string("TranscriptionPipeline: ") + name + " callback threw: " + e.what());
+    } catch (...) {
+        Log::error(std::string("TranscriptionPipeline: ") + name + " callback threw");
+    }
+}
+
+bool blank(const std::string& s) { return s.find_first_not_of(" \t\n") == std::string::npos; }
+
+constexpr auto kSlotWaitSlice = std::chrono::milliseconds(100);
+
+}  // namespace
+
 TranscriptionPipeline::TranscriptionPipeline(std::unique_ptr<SpeechSegmenter> segmenter,
                                              std::unique_ptr<ChunkDecoder> decoder,
                                              Config config,
@@ -26,8 +47,13 @@ void TranscriptionPipeline::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
+        queue_.clear();          // the client is gone: queued audio is not worth the GPU
+        queued_samples_ = 0;
     }
     cv_.notify_all();
+    // Called from a callback (worker thread): the worker exits on its own after it returns.
+    if (std::this_thread::get_id() == worker_.get_id()) return;
+    std::lock_guard<std::mutex> join_lock(join_mutex_);
     if (worker_.joinable()) worker_.join();
 }
 
@@ -74,7 +100,7 @@ void TranscriptionPipeline::enqueue(std::vector<SpeechSegmenter::Event> events, 
 
 void TranscriptionPipeline::workerLoop() {
     std::unique_lock<std::mutex> lock(mutex_);
-    while (true) {
+    while (!stopping_) {
         if (!queue_.empty()) {
             Job job = std::move(queue_.front());
             queue_.pop_front();
@@ -85,7 +111,6 @@ void TranscriptionPipeline::workerLoop() {
             lock.lock();
             continue;
         }
-        if (stopping_) break;
         if (cfg_.partials) {
             maybePartial(lock);
             if (!queue_.empty() || stopping_) continue;
@@ -96,47 +121,60 @@ void TranscriptionPipeline::workerLoop() {
     }
 }
 
+bool TranscriptionPipeline::stopping() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stopping_;
+}
+
 void TranscriptionPipeline::decodeChunk(const Job& job) {
-    // Chunks never skip their turn: wait for a slot, but not forever.
+    // Chunks never skip their turn: wait for a slot, in short slices so stop() is not held up.
     std::optional<InferenceLimiter::TryGuard> slot;
     slot.emplace();
-    if (!slot->acquired()) {
-        if (!busy_ && cb_.onBusy) cb_.onBusy(true);
-        busy_ = true;
+    bool acquired = slot->acquired();
+    if (!acquired) {
         slot.reset();
-        slot.emplace(cfg_.chunk_slot_timeout);
+        if (!busy_) safeCall("onBusy", cb_.onBusy, true);
+        busy_ = true;
+        const auto deadline = std::chrono::steady_clock::now() + cfg_.chunk_slot_timeout;
+        while (!acquired && !stopping() && std::chrono::steady_clock::now() < deadline) {
+            slot.emplace(std::min<std::chrono::milliseconds>(
+                kSlotWaitSlice, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    deadline - std::chrono::steady_clock::now())));
+            acquired = slot->acquired();
+            if (!acquired) slot.reset();
+        }
+    }
+    if (!acquired) {
+        if (!stopping()) {
+            gpu_timeout_ = true;
+            Log::warn("Chunk dropped: no inference slot within " +
+                      std::to_string(cfg_.chunk_slot_timeout.count()) + " ms");
+        }
+        return;  // still busy: onBusy(false) only once a slot is really free
     }
     if (busy_) {
         busy_ = false;
-        if (cb_.onBusy) cb_.onBusy(false);
-    }
-    if (!slot->acquired()) {
-        utterance_incomplete_ = true;
-        Log::warn("Chunk dropped: no inference slot within " +
-                  std::to_string(cfg_.chunk_slot_timeout.count()) + " ms");
-        return;
+        safeCall("onBusy", cb_.onBusy, false);
     }
 
     std::string text;
     try {
-        text = decoder_->decode(job.chunk.samples, promptFor());
+        text = decoder_->decode(job.chunk.samples, promptFor(), false);
     } catch (const std::exception& e) {
-        utterance_incomplete_ = true;
+        decode_error_ = true;
         Log::error(std::string("Chunk decode failed: ") + e.what());
         return;
     }
-    slot.reset();
+    slot.reset();  // free the GPU before the callback, which may block on the socket
 
-    if (text.find_first_not_of(" \t\n") == std::string::npos) return;
+    if (blank(text)) return;
     if (isHallucination(text)) {
         Log::warn("Dropping hallucinated chunk (len=" + std::to_string(text.size()) + ")");
         return;
     }
     utterance_text_ += text;
-    if (cb_.onSegment) {
-        cb_.onSegment(job.utterance, utterance_index_, text,
-                      job.chunk.start_sample / 16, job.chunk.end_sample / 16);
-    }
+    safeCall("onSegment", cb_.onSegment, job.utterance, utterance_index_, text,
+             job.chunk.start_sample / 16, job.chunk.end_sample / 16);
     ++utterance_index_;
 }
 
@@ -144,15 +182,17 @@ void TranscriptionPipeline::finish(const Job& job) {
     Final f;
     f.utterance = job.utterance;
     f.text = std::move(utterance_text_);
-    f.complete = !utterance_incomplete_;
-    if (!f.complete) f.reason = "gpu_timeout";
+    f.complete = !gpu_timeout_ && !decode_error_;
+    if (gpu_timeout_) f.reason = "gpu_timeout";
+    else if (decode_error_) f.reason = "decode_error";
     else if (job.reason == EndReason::Endpointing) f.reason = "endpointing";
     else if (job.reason == EndReason::SilenceTimeout) f.reason = "silence_timeout";
 
     utterance_text_.clear();
     utterance_index_ = 0;
-    utterance_incomplete_ = false;
-    if (cb_.onFinal) cb_.onFinal(f);
+    gpu_timeout_ = false;
+    decode_error_ = false;
+    safeCall("onFinal", cb_.onFinal, f);
 }
 
 void TranscriptionPipeline::maybePartial(std::unique_lock<std::mutex>& lock) {
@@ -170,10 +210,12 @@ void TranscriptionPipeline::maybePartial(std::unique_lock<std::mutex>& lock) {
 
     std::string text;
     {
-        InferenceLimiter::TryGuard slot;  // never wait for a partial
-        if (slot.acquired()) {
+        // Never wait for a partial, and never take the last free slot: another
+        // session's chunk may need it.
+        InferenceLimiter::TryGuard slot;
+        if (slot.acquired() && InferenceLimiter::instance().hasCapacity()) {
             try {
-                text = decoder_->decode(audio, promptFor());
+                text = decoder_->decode(audio, promptFor(), true);
             } catch (const std::exception& e) {
                 Log::warn(std::string("Partial decode failed: ") + e.what());
             }
@@ -182,9 +224,9 @@ void TranscriptionPipeline::maybePartial(std::unique_lock<std::mutex>& lock) {
 
     lock.lock();
     // A chunk or an end arrived meanwhile: this guess is already stale.
-    if (!queue_.empty() || text.find_first_not_of(" \t\n") == std::string::npos || isHallucination(text)) return;
+    if (!queue_.empty() || stopping_ || blank(text) || isHallucination(text)) return;
     lock.unlock();
-    if (cb_.onPartial) cb_.onPartial(utterance, text);
+    safeCall("onPartial", cb_.onPartial, utterance, text);
     lock.lock();
 }
 
