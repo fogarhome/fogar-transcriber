@@ -350,6 +350,8 @@ private:
 
                 Log::info("Auth passed", session_id_);
             }
+            // Stops the auth deadline now: loading the model below can take longer than it.
+            authenticated_ = true;
 
             if (msg.contains("language")) {
                 language_ = msg["language"];
@@ -405,8 +407,8 @@ private:
                 last_audio_time_ = std::chrono::steady_clock::now();
             }
 
-            Log::info("Session ready (lang=" + language_ +
-                      ", beam=" + std::to_string(whisper_beam_size_) +
+            // language_ is client-controlled: not logged (the client gets it back in "ready").
+            Log::info("Session ready (beam=" + std::to_string(whisper_beam_size_) +
                       ", vad=" + std::to_string(vad_thold) +
                       ")", session_id_);
             sendReady();
@@ -549,6 +551,7 @@ private:
     std::condition_variable flush_cv_;
     std::chrono::steady_clock::time_point last_audio_time_;
     bool watchdog_fired_ = false;      // idle or auth timeout already forced the socket shut
+    std::atomic<bool> authenticated_{false}; // a config passed the token check (set before the model loads)
     int auth_timeout_sec_ = 0;
     int max_session_sec_ = 0;
     const std::chrono::steady_clock::time_point started_at_ = std::chrono::steady_clock::now();
@@ -611,7 +614,7 @@ private:
             }
 
             // Unauthenticated clients get a short deadline, not the full idle timeout.
-            if (auth_timeout_sec_ > 0 && !configured_ && !watchdog_fired_) {
+            if (auth_timeout_sec_ > 0 && !authenticated_ && !watchdog_fired_) {
                 auto age_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - started_at_).count();
                 if (age_s >= auth_timeout_sec_) {
@@ -632,8 +635,22 @@ private:
                     Log::warn("Max session duration (" + std::to_string(max_session_sec_) +
                               "s) reached, closing", session_id_);
                     lock.unlock();
-                    sendError("Session exceeded the maximum duration of " +
-                              std::to_string(max_session_sec_) + " seconds", "SESSION_TOO_LONG");
+                    // Best effort: a client that stopped reading (full send buffer) or a
+                    // writer stuck on write_mutex_ must not block the shutdown below.
+                    {
+                        std::unique_lock<std::mutex> wl(write_mutex_, std::try_to_lock);
+                        if (wl) {
+                            boost::system::error_code ec;
+                            beast::get_lowest_layer(ws_).non_blocking(true, ec);
+                            const std::string err = json{
+                                {"type", "error"},
+                                {"message", "Session exceeded the maximum duration of " +
+                                            std::to_string(max_session_sec_) + " seconds"},
+                                {"code", "SESSION_TOO_LONG"}}.dump();
+                            ws_.text(true);
+                            ws_.write(net::buffer(err), ec);
+                        }
+                    }
                     forceSocketShutdown(beast::get_lowest_layer(ws_).native_handle());
                     continue;
                 }

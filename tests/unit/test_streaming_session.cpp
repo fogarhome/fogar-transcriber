@@ -675,8 +675,11 @@ TEST_F(StreamingSessionTest, IdleSessionForceClosedWithinTimeout) {
 TEST_F(StreamingSessionTest, OversizedTextBeforeConfigClosesConnection) {
     auto port = startServer(true);
     auto client = connect(port);
-    client.sendText(std::string(1 * 1024 * 1024 + 1, 'a'));
-    EXPECT_ANY_THROW(client.recvJson());
+    // The server may reset the connection mid-write, so the send can throw too.
+    EXPECT_ANY_THROW({
+        client.sendText(std::string(1 * 1024 * 1024 + 1, 'a'));
+        client.recvJson();
+    });
 }
 
 // A client that never authenticates must not hold a connection slot for the
