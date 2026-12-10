@@ -160,9 +160,18 @@ def metrics_url_for(ws_url: str) -> str:
     return urllib.parse.urlunsplit((scheme, u.netloc, "/metrics", "", ""))
 
 
-def fetch_metrics(url: str) -> dict[str, float]:
-    with urllib.request.urlopen(url, timeout=10) as r:  # noqa: S310 — URL built from --url
-        return parse_metrics(r.read().decode())
+def fetch_metrics(url: str, tries: int = 5) -> dict[str, float]:
+    """Retries briefly: right after a dictation the closing WebSocket can still hold the
+    server's per-IP connection slot, and the server resets the new connection."""
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:  # noqa: S310 — URL from --url
+                return parse_metrics(r.read().decode())
+        except OSError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+    return {}
 
 
 # ── Streaming clients ────────────────────────────────────────────────────────
@@ -436,16 +445,16 @@ def main(argv: list[str] | None = None) -> int:
         end = e["speech_end_s"] if e.get("speech_end_s") is not None else speech_end_s(pcm)
         row = {"id": e["id"], "audio_s": len(pcm) / SAMPLE_RATE, "speech_end_s": end}
         pcm = pcm + array.array("h", [0] * (SAMPLE_RATE * args.tail_silence_ms // 1000))
-        before = fetch_metrics(metrics_url) if metrics_url else None
-        try:
+        try:  # one failed dictation must not lose the rest of the run
+            before = fetch_metrics(metrics_url) if metrics_url else None
             row.update(asyncio.run(run(args.url, pcm, end, args)))
-        except Exception as ex:  # one failed dictation must not lose the rest of the run
+            if before is not None:
+                after = fetch_metrics(metrics_url)
+                for k, name in COUNTERS.items():
+                    if name in before and name in after:
+                        row[k] = after[name] - before[name]
+        except Exception as ex:
             row["error"] = f"{type(ex).__name__}: {ex}"[:200]
-        if before is not None:
-            after = fetch_metrics(metrics_url)
-            for k, name in COUNTERS.items():
-                if name in before and name in after:
-                    row[k] = after[name] - before[name]
         if "error" not in row:
             row["errors"], row["ref_words"] = wer_counts(e["text"], row["text"], True)
             row["errors_raw"], row["ref_words_raw"] = wer_counts(e["text"], row["text"], False)
