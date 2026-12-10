@@ -627,6 +627,9 @@ private:
 
             // A broken or hostile client with a valid token must not keep a session
             // (and its GPU share) forever. Same shutdown path as the idle timeout.
+            // shortcut: these checks run on the flush thread, so a client that stops reading
+            // can still stall them while sendMessage() blocks on a partial; move the timeouts
+            // to a watchdog thread that never writes when the engine task reworks this loop.
             if (max_session_sec_ > 0 && !watchdog_fired_) {
                 auto age_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - started_at_).count();

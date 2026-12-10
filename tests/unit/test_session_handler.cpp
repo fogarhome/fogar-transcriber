@@ -99,6 +99,42 @@ TEST(SessionHandler, SlowHandlerSurvivesHandshakeTimeout) {
         << "response arrived before the handler's artificial delay finished";
 }
 
+// With the HTTP API off, an unauthenticated client must not make the server
+// buffer a large body (it used to read up to max_upload_bytes, 25 MB).
+TEST(SessionHandler, LargeBodyRejectedWhenHttpApiDisabled) {
+    net::io_context ioc;
+    tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+    uint16_t port = acceptor.local_endpoint().port();
+
+    ServerConfig config; // enable_http_api = false
+    HttpRouter router = buildSlowRouter(std::chrono::milliseconds(0));
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2);
+    auto auth_manager = std::make_shared<AuthManager>("");
+
+    std::thread server_thread([&]() {
+        tcp::socket socket(ioc);
+        acceptor.accept(socket);
+        SessionHandler::handleSession(std::move(socket), limiter, "127.0.0.1",
+                                       config, auth_manager, /*ssl_ctx=*/nullptr, router);
+    });
+
+    tcp::socket client_socket(ioc);
+    client_socket.connect(acceptor.local_endpoint());
+    http::request<http::string_body> req{http::verb::post, "/slow", 11};
+    req.set(http::field::host, "127.0.0.1");
+    req.body() = std::string(SessionHandler::kMaxBodyWithoutHttpApi + 1, 'x');
+    req.prepare_payload();
+
+    boost::system::error_code ec;
+    http::write(client_socket, req, ec); // may fail if the server already closed
+    beast::flat_buffer buffer;
+    http::response<http::string_body> res;
+    if (!ec) http::read(client_socket, buffer, res, ec);
+    server_thread.join();
+
+    EXPECT_TRUE(ec) << "server answered " << res.result_int() << " instead of dropping the oversized request";
+}
+
 // jota-transcriber#81 follow-up: the refactor made handleSession()'s
 // WebSocket-upgrade branch reachable from a test for the first time, but
 // only the non-upgrading HTTP path got one (above). This exercises the

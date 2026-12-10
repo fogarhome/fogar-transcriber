@@ -87,7 +87,7 @@ cd third_party/whisper.cpp/models
 ./scripts/generate_certs.sh
 ```
 
-> **Note on auth:** the only auth mode is a per-service static `AUTH_TOKEN` (`--auth-token`), at least 32 characters (`openssl rand -hex 32`). The old external auth API (`AUTH_API_*` variables, `--auth-api-*` flags) was removed; the server refuses to start if any `AUTH_API_*` variable is still set. Leaving `AUTH_TOKEN` empty disables authentication entirely — every token is accepted.
+> **Note on auth:** the only auth mode is a per-service static `AUTH_TOKEN` (`--auth-token`), at least 32 characters (`openssl rand -hex 32`). The old external auth API (`AUTH_API_*` variables, `--auth-api-*` flags) was removed; the server refuses to start if any `AUTH_API_*` variable is still set. Leaving `AUTH_TOKEN` empty disables authentication entirely — every token is accepted. Prefer the `AUTH_TOKEN` variable (or `.env`) over `--auth-token` in production: command-line arguments are visible to other local users in `/proc/<pid>/cmdline`.
 
 ### Secure defaults
 

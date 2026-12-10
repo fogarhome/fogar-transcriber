@@ -38,7 +38,9 @@ void handleSession(tcp::socket socket,
     try {
         boost::beast::flat_buffer buffer;
         http::request_parser<http::string_body> parser;
-        parser.body_limit(config.max_upload_bytes);
+        // Only the opt-in OpenAI-style endpoint takes uploads; otherwise don't let an
+        // unauthenticated client make us buffer 25 MB per connection.
+        parser.body_limit(config.enable_http_api ? config.max_upload_bytes : kMaxBodyWithoutHttpApi);
 
         auto send404 = [](auto& stream, const http::request<http::string_body>& req) {
             http::response<http::string_body> res{http::status::not_found, req.version()};
