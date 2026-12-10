@@ -201,15 +201,19 @@ TEST(SessionHandler, HealthIsServedWithEverySessionSlotTakenAndHoldsNoPreauthSlo
     tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
     ServerConfig config;
     HttpRouter router;
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 1, 1);
+    bool slot_free_while_serving = false;
     router.add(http::verb::get, "/health",
-        [](const http::request<http::string_body>& req, SendFn send, const ServerConfig&,
+        [&](const http::request<http::string_body>& req, SendFn send, const ServerConfig&,
            const std::shared_ptr<AuthManager>&) {
+            // The per-IP pre-auth limit is 1: free only if this request gave its slot back.
+            slot_free_while_serving = limiter->tryAcquireConnection("127.0.0.1");
+            if (slot_free_while_serving) { limiter->releasePreauth("127.0.0.1"); limiter->releaseConnection(); }
             http::response<http::string_body> res{http::status::ok, req.version()};
             res.body() = "ok";
             res.prepare_payload();
             send(res);
         });
-    auto limiter = std::make_shared<ConnectionLimiter>(8, 1, 1);
     ASSERT_TRUE(limiter->tryAcquireSession(""));        // the only session slot is taken
     ASSERT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
     auto auth_manager = std::make_shared<AuthManager>("");
@@ -231,8 +235,7 @@ TEST(SessionHandler, HealthIsServedWithEverySessionSlotTakenAndHoldsNoPreauthSlo
     server_thread.join();
 
     EXPECT_EQ(res.result(), http::status::ok);
-    // The pre-auth limit is 1 per IP: the finished health check gave its slot back.
-    EXPECT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
+    EXPECT_TRUE(slot_free_while_serving) << "the health check held its pre-auth slot while being served";
 }
 
 TEST(SessionHandler, StartBeyondTheCredentialsSessionLimitIsRejected) {

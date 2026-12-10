@@ -86,9 +86,9 @@ int TranscriptionPipeline::currentUtterance() const {
     return feeding_utterance_;
 }
 
-void TranscriptionPipeline::markAudioLost(const std::string& reason) {
+bool TranscriptionPipeline::markAudioLost(const std::string& reason) {
     std::lock_guard<std::mutex> lock(mutex_);
-    lost_utterances_.emplace(feeding_utterance_, reason);   // the first reason stays
+    return lost_utterances_.emplace(feeding_utterance_, reason).second;   // the first reason stays
 }
 
 void TranscriptionPipeline::enqueue(std::vector<SpeechSegmenter::Event> events, bool commit) {

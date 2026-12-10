@@ -9,7 +9,8 @@
  * - Connections: a technical cap on open sockets (file descriptors), held from
  *   accept to close.
  * - Before authentication: at most `max_preauth_per_ip` connections per IP that
- *   have not authenticated yet. It only slows down clients without a token; it is
+ *   have not authenticated yet, and at most half of `max_connections` in total, so
+ *   clients without a token from many IPs cannot lock out the gateway. It only slows down clients without a token; it is
  *   released as soon as a connection authenticates or turns out to be a plain
  *   HTTP request.
  * - After authentication: at most `max_sessions_per_credential` WebSocket
@@ -39,6 +40,7 @@ private:
     size_t max_preauth_per_ip_;
     size_t max_sessions_per_credential_;
     size_t connections_ = 0;
+    size_t preauth_total_ = 0;
     std::unordered_map<std::string, size_t> preauth_per_ip_;
     std::unordered_map<std::string, size_t> sessions_per_credential_;
     size_t sessions_ = 0;

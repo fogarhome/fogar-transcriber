@@ -297,7 +297,7 @@ Sent when this session's chunks are waiting for a free inference slot.
 | `CONFIG_ERROR` | yes | Error while initializing the engine (e.g. model not found) |
 | `UTTERANCE_TOO_LONG` | yes | One utterance reached `MAX_SESSION_SEC` (default 1800 s) of audio |
 | `TOO_MANY_SESSIONS` | yes | This token already holds `MAX_SESSIONS_PER_TOKEN` sessions (default 64) |
-| `QUEUE_FULL` | no | The server's decode queue is full; retry `start` later |
+| `QUEUE_FULL` | yes | The server's decode queue is full; reconnect and retry later |
 
 Exceeding the 1 MB message limit or the input rate limit closes the connection without an `error` message. So do 20 invalid messages before `start`, more than 256 pending utterances (commits whose finals the client never reads), and a client that stops reading: a message that cannot be written within 10 s ends the session.
 

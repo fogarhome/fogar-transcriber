@@ -97,7 +97,8 @@ public:
 
     /// The caller dropped audio of the current utterance (back-pressure): its final
     /// will be complete:false with this reason ("buffer_full", "queue_full").
-    void markAudioLost(const std::string& reason);
+    /// True the first time for this utterance.
+    bool markAudioLost(const std::string& reason);
 
     /// Stops the worker after the jobs already queued; idempotent.
     void stop();
