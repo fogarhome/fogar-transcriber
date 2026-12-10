@@ -283,6 +283,8 @@ private:
             InferenceStats::instance().addRejected("queue_full");
             Log::warn("Decode queue full, start rejected", session_id_);
             sendError("The server is busy, try again later", "QUEUE_FULL");
+            // Close: an idle connection must not keep one of the credential's session slots.
+            closeWith(websocket::close_code::try_again_later, "Queue full");
             return;
         }
 
@@ -426,8 +428,9 @@ private:
             sendMessage({{"type", "flow_control"}, {"action", "resume"}});
         }
         if (queued >= HIGH_WATER_SEC || global_full) {
-            pipeline_->markAudioLost(global_full ? "queue_full" : "buffer_full");
-            if (global_full) InferenceStats::instance().addRejected("queue_full");
+            const char* why = global_full ? "queue_full" : "buffer_full";
+            // One count per utterance that lost audio, not per dropped frame.
+            if (pipeline_->markAudioLost(why)) InferenceStats::instance().addRejected(std::string(why) + "_audio");
             const size_t dropped = ++dropped_chunks_;
             if (!flow_paused_) {
                 flow_paused_ = true;

@@ -9,7 +9,7 @@ struct ServerConfig {
     std::string cert_path;
     std::string key_path;
     size_t max_connections = 256;           // technical cap on open sockets (file descriptors)
-    size_t max_connections_per_ip = 4;      // connections per IP that have not authenticated yet
+    size_t max_connections_per_ip = 32;     // connections per IP that have not authenticated yet (a gateway reconnect burst fits)
     size_t max_sessions_per_token = 64;     // WebSocket sessions per credential (the gateway is one)
     double max_queued_audio_sec = 120.0;    // audio waiting for the GPU, all sessions; beyond it new audio is dropped
     int session_timeout_sec = 30;       // seconds before disconnecting idle sessions

@@ -2,6 +2,8 @@
 
 #include "whisper/InferenceStats.h"
 
+#include <algorithm>
+
 ConnectionLimiter::ConnectionLimiter(size_t max_connections, size_t max_preauth_per_ip,
                                      size_t max_sessions_per_credential)
     : max_connections_(max_connections),
@@ -14,6 +16,11 @@ bool ConnectionLimiter::tryAcquireConnection(const std::string& ip) {
         InferenceStats::instance().addRejected("connections");
         return false;
     }
+    // Clients without a token from many IPs must not fill every slot and lock out the gateway.
+    if (preauth_total_ >= std::max<size_t>(1, max_connections_ / 2)) {
+        InferenceStats::instance().addRejected("preauth");
+        return false;
+    }
     size_t& preauth = preauth_per_ip_[ip];
     if (preauth >= max_preauth_per_ip_) {
         if (preauth == 0) preauth_per_ip_.erase(ip);
@@ -21,6 +28,7 @@ bool ConnectionLimiter::tryAcquireConnection(const std::string& ip) {
         return false;
     }
     ++preauth;
+    ++preauth_total_;
     ++connections_;
     return true;
 }
@@ -29,7 +37,10 @@ void ConnectionLimiter::releasePreauth(const std::string& ip) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = preauth_per_ip_.find(ip);
     if (it == preauth_per_ip_.end()) return;
-    if (it->second > 0) --it->second;
+    if (it->second > 0) {
+        --it->second;
+        if (preauth_total_ > 0) --preauth_total_;
+    }
     if (it->second == 0) preauth_per_ip_.erase(it);
 }
 

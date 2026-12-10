@@ -355,6 +355,15 @@ int main(int argc, char* argv[]) {
             Log::error(err);
             return 1;
         }
+        // A zero, negative (wrapped by stoul) or NaN limit would reject everything or nothing.
+        if (config.max_connections == 0 || config.max_connections > 100000 ||
+            config.max_connections_per_ip == 0 || config.max_connections_per_ip > 100000 ||
+            config.max_sessions_per_token == 0 || config.max_sessions_per_token > 100000 ||
+            !(config.max_queued_audio_sec > 0 && config.max_queued_audio_sec <= 86400)) {
+            Log::error("Invalid limits: MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP and MAX_SESSIONS_PER_TOKEN "
+                       "must be 1-100000, and MAX_QUEUED_AUDIO_SEC a number of seconds above 0");
+            return 1;
+        }
         if (config.auth_token.empty() && !AuthManager::isLoopback(config.bind_address)) {
             Log::warn("ALLOW_NO_AUTH: listening on " + config.bind_address +
                       " without authentication; anyone who reaches this port can use it");
@@ -419,11 +428,24 @@ int main(int argc, char* argv[]) {
         Log::info("Listening on " + std::string(use_ssl ? "wss" : "ws") +
                   "://" + config.bind_address + ":" + std::to_string(config.port));
 
-        // Thread vector: collect all session threads so we can join them at shutdown.
-        // shortcut: finished threads are only joined at shutdown, so this grows by one per
-        // connection (each health probe too) and keeps their stacks; reap finished threads
-        // in the accept loop if memory grows in long runs.
-        std::vector<std::thread> session_threads;
+        // One thread per connection. Finished ones are joined on the next accept, or a
+        // joinable thread keeps its stack mapped and long runs (health probes included)
+        // would leak memory until pthread_create fails.
+        struct SessionThread {
+            std::thread thread;
+            std::shared_ptr<std::atomic<bool>> done;
+        };
+        std::vector<SessionThread> session_threads;
+        auto reapFinished = [&session_threads]() {
+            for (auto it = session_threads.begin(); it != session_threads.end();) {
+                if (it->done->load()) {
+                    if (it->thread.joinable()) it->thread.join();
+                    it = session_threads.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        };
 
         // Run ioc in a dedicated thread so async_wait fires even while accept() blocks.
         // ioc outlives ioc_thread: declared in this scope, joined at end of scope.
@@ -442,6 +464,8 @@ int main(int argc, char* argv[]) {
             tcp::socket socket(ioc);
             boost::system::error_code ec;
             acceptor.accept(socket, ec);
+
+            reapFinished();
 
             if (ec) {
                 if (ec == boost::asio::error::operation_aborted) break;
@@ -462,14 +486,14 @@ int main(int argc, char* argv[]) {
             Log::info("New connection from " + client_ip);
 
             try {
-                session_threads.emplace_back(SessionHandler::handleSession,
-                        std::move(socket),
-                        limiter,
-                        client_ip,
-                        config,
-                        auth_manager,
-                        ssl_ctx,
-                        router);
+                auto done = std::make_shared<std::atomic<bool>>(false);
+                std::thread t([s = std::move(socket), &limiter, client_ip, &config, &auth_manager,
+                               &ssl_ctx, &router, done]() mutable {
+                    SessionHandler::handleSession(std::move(s), limiter, client_ip, config,
+                                                  auth_manager, ssl_ctx, router);
+                    *done = true;
+                });
+                session_threads.push_back({std::move(t), done});
             } catch (const std::exception& e) {
                 limiter->releasePreauth(client_ip);
                 limiter->releaseConnection();
@@ -499,8 +523,8 @@ int main(int argc, char* argv[]) {
         });
         watchdog.detach();
 
-        for (auto& t : session_threads) {
-            if (t.joinable()) t.join();
+        for (auto& s : session_threads) {
+            if (s.thread.joinable()) s.thread.join();
         }
 
 

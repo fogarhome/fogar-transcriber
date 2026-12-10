@@ -153,7 +153,7 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--disable-metrics` | off (`/metrics` on) | Stop serving `/metrics` |
 | `--env-file PATH` | — | Load `KEY=VALUE` pairs from a file into the environment (existing variables win) |
 | `--max-connections N` | `256` | Open sockets (technical cap). See [Limits](#limits) |
-| `--max-connections-per-ip N` | `4` | Connections per IP that have not authenticated yet |
+| `--max-connections-per-ip N` | `32` | Connections per IP that have not authenticated yet |
 | `--max-sessions-per-token N` | `64` | WebSocket sessions per token (all sessions when auth is off) |
 | `--max-queued-audio-sec N` | `120` | Audio waiting for the GPU, all sessions; beyond it audio is dropped |
 | `--session-timeout-sec N` | `30` | Idle session timeout |
@@ -190,12 +190,12 @@ Limits follow the credential, not the IP: the usual client is one gateway proces
 | Layer | Setting (env / flag) | Default | What it protects |
 |---|---|---|---|
 | Open sockets | `MAX_CONNECTIONS` / `--max-connections` | `256` | File descriptors: a technical cap on every open connection |
-| Before authentication | `MAX_CONNECTIONS_PER_IP` / `--max-connections-per-ip` | `4` | Connections per IP that have not sent a valid `start` yet (they also get `AUTH_TIMEOUT_SEC`, 10 s). Plain HTTP requests (`/health`, `/ready`, `/metrics`) give their slot back as soon as the request is read |
-| After authentication | `MAX_SESSIONS_PER_TOKEN` / `--max-sessions-per-token` | `64` | WebSocket sessions per token (all sessions when auth is off). Beyond it: `TOO_MANY_SESSIONS` and the connection closes. Per-user quotas are the gateway's job |
-| GPU | `MAX_QUEUED_AUDIO_SEC` / `--max-queued-audio-sec` | `120` | Audio waiting to be decoded, all sessions together. When full, a new `start` gets `QUEUE_FULL`, incoming audio is dropped and the utterance ends with `reason: "queue_full"` |
+| Before authentication | `MAX_CONNECTIONS_PER_IP` / `--max-connections-per-ip` | `32` | Connections per IP that have not sent a valid `start` yet (they also get `AUTH_TIMEOUT_SEC`, 10 s); the default fits a gateway reconnecting all its sessions at once. Unauthenticated connections from all IPs together take at most half of `MAX_CONNECTIONS`. Plain HTTP requests (`/health`, `/ready`, `/metrics`) give their slot back as soon as the request is read |
+| After authentication | `MAX_SESSIONS_PER_TOKEN` / `--max-sessions-per-token` | `64` | WebSocket sessions per token. With auth off, everyone who reaches the port shares these 64. Beyond it: `TOO_MANY_SESSIONS` and the connection closes. Per-user quotas are the gateway's job |
+| GPU | `MAX_QUEUED_AUDIO_SEC` / `--max-queued-audio-sec` | `120` | Audio waiting to be decoded, all sessions together. When full, a new `start` gets `QUEUE_FULL` and the connection closes; incoming audio is dropped and the utterance ends with `reason: "queue_full"` |
 | GPU | `MAX_CONCURRENT_INFERENCE` / `--max-concurrent-inference` | `4` | Whisper decodes running at the same time |
 
-`/metrics` reports `transcription_active_connections`, `transcription_active_sessions`, `transcription_queue_audio_seconds` and `transcription_rejected_total{reason}` (`connections`, `preauth_per_ip`, `sessions_per_credential`, `queue_full`).
+`/metrics` reports `transcription_active_connections`, `transcription_active_sessions`, `transcription_queue_audio_seconds` and `transcription_rejected_total{reason}` (`connections`, `preauth`, `preauth_per_ip`, `sessions_per_credential`, `queue_full` for rejected starts, and `queue_full_audio` / `buffer_full_audio` once per utterance that lost audio). The limits must be positive; the server refuses to start otherwise. A WebSocket upgrade is always a session, whatever its path.
 
 `TRUSTED_PROXY_HOSTS` / `TRUSTED_PROXY_REFRESH_SEC` were removed: the token identifies the gateway, so it needs no IP exemption. The server logs a warning and ignores them if they are set; the `--trusted-proxy-*` flags are rejected.
 
