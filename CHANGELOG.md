@@ -1,3 +1,9 @@
+## [3.1.1](https://github.com/fogarhome/fogar-transcriber/compare/v3.1.0...v3.1.1) (2026-12-10)
+
+### Bug Fixes
+
+* **docker:** add Routes.cpp to the dependency-cache stub list ([#104](https://github.com/fogarhome/fogar-transcriber/issues/104)) ([f078e4c](https://github.com/fogarhome/fogar-transcriber/commit/f078e4cc1ed5875dcfba1b4d045a9b2d11086ec8))
+
 ## [3.1.0](https://github.com/fogarhome/fogar-transcriber/compare/v3.0.0...v3.1.0) (2026-12-10)
 
 ### Features
