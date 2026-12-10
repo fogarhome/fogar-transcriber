@@ -7,7 +7,7 @@
 #include <thread>
 
 // jota-transcriber#68 covered a session that had already completed its
-// WebSocket handshake and then went idle forever. That fix (the flushLoop
+// WebSocket handshake and then went idle forever. That fix (the session watchdog
 // watchdog in StreamingSession) doesn't cover an earlier, wider gap: the
 // ConnectionGuard slot in handleSession() is acquired *before* the TLS
 // handshake and the initial HTTP upgrade request are read, and neither has

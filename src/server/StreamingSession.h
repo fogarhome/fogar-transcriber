@@ -113,14 +113,24 @@ public:
 private:
     // ── Messages ────────────────────────────────────────────────────────────
 
+    // Every write has a deadline enforced by the watchdog: SO_SNDTIMEO does not work with
+    // Asio's synchronous writes (it retries on EWOULDBLOCK), the same as reads (#68).
     void sendMessage(const json& msg) {
+        // Whisper can split a UTF-8 character between segments: replace, never throw.
+        const std::string str = msg.dump(-1, ' ', false, json::error_handler_t::replace);
+        std::lock_guard<std::mutex> lock(write_mutex_);
+        if (write_failed_) return;
         try {
-            const std::string str = msg.dump();
-            std::lock_guard<std::mutex> lock(write_mutex_);
+            io_deadline_ = std::chrono::steady_clock::now() + WRITE_TIMEOUT;
             ws_.text(true);
             ws_.write(net::buffer(str));
-        } catch (std::exception& e) {
-            Log::warn(std::string("Failed to send message: ") + e.what(), session_id_);
+            io_deadline_ = NO_DEADLINE;
+        } catch (std::exception&) {
+            // A client that cannot take our messages is gone: end the session.
+            io_deadline_ = NO_DEADLINE;
+            write_failed_ = true;
+            Log::warn("Failed to send a message, closing the session", session_id_);
+            forceSocketShutdown(beast::get_lowest_layer(ws_).native_handle());
         }
     }
 
@@ -128,12 +138,23 @@ private:
         sendMessage({{"type", "error"}, {"message", message}, {"code", code}});
     }
 
+    // A graceful close waits for the peer's close frame: bounded by the watchdog too.
     void closeWith(websocket::close_code code, const std::string& reason) {
-        try {
-            std::lock_guard<std::mutex> lock(write_mutex_);
-            boost::system::error_code ec;
-            ws_.close(websocket::close_reason(code, reason), ec);
-        } catch (...) {}
+        std::lock_guard<std::mutex> lock(write_mutex_);
+        if (write_failed_) return;
+        io_deadline_ = std::chrono::steady_clock::now() + CLOSE_TIMEOUT;
+        boost::system::error_code ec;
+        ws_.close(websocket::close_reason(code, reason), ec);
+        io_deadline_ = NO_DEADLINE;
+        write_failed_ = true;   // nothing else goes out after a close
+    }
+
+    // Malformed traffic before start: a few errors are fine, a flood is not.
+    bool tooManyErrorsBeforeStart() {
+        if (pipeline_ || ++errors_before_start_ < MAX_ERRORS_BEFORE_START) return false;
+        Log::warn("Too many invalid messages before start, closing", session_id_);
+        closeWith(websocket::close_code::policy_error, "Too many invalid messages");
+        return true;
     }
 
     void handleJsonMessage(const std::string& message) {
@@ -141,12 +162,14 @@ private:
         try {
             msg = json::parse(message);
         } catch (json::parse_error& e) {
+            if (tooManyErrorsBeforeStart()) return;
             // e.what() echoes the bytes it last read (possibly a token): log only id and position.
             Log::warn("JSON parse error (id=" + std::to_string(e.id) + ", byte=" + std::to_string(e.byte) + ")", session_id_);
             sendError("Invalid JSON", "PARSE_ERROR");
             return;
         }
         if (!msg.is_object() || !msg.contains("type") || !msg["type"].is_string()) {
+            if (tooManyErrorsBeforeStart()) return;
             Log::warn("Received JSON without a string 'type' field", session_id_);
             sendError("Missing 'type' field", "INVALID_MESSAGE");
             return;
@@ -162,10 +185,17 @@ private:
             sendError("Protocol v1 is no longer supported: send {\"type\":\"start\",\"protocol\":2}", "PROTOCOL_UNSUPPORTED");
             closeWith(websocket::close_code::policy_error, "Protocol unsupported");
         } else if (!pipeline_) {
+            if (tooManyErrorsBeforeStart()) return;
             Log::warn("Message received before start", session_id_);
             sendError("Session not started. Send 'start' first.", "NOT_STARTED");
         } else if (type == "commit") {
-            utterance_samples_ = 0;
+            // Each commit queues a final: a client that floods commits and never reads
+            // them must not grow the queue without bound.
+            if (pipeline_->queuedJobs() >= MAX_QUEUED_JOBS) {
+                Log::warn("Too many pending utterances, closing", session_id_);
+                closeWith(websocket::close_code::policy_error, "Too many pending utterances");
+                return;
+            }
             pipeline_->commit();
         } else {
             Log::warn("Unknown message type", session_id_);
@@ -179,9 +209,7 @@ private:
         if (msg.contains("language")) {
             if (!msg["language"].is_string()) return "'language' must be a string";
             language = msg["language"];
-            if (language != "auto" && (language.size() > 8 || whisper_lang_id(language.c_str()) < 0)) {
-                return "Unknown 'language'";
-            }
+            if (!isKnownLanguage(language)) return "Unknown 'language'";
         }
         if (msg.contains("partials")) {
             if (!msg["partials"].is_boolean()) return "'partials' must be true or false";
@@ -284,6 +312,8 @@ private:
             Log::error(std::string("Start failed: ") + e.what(), session_id_);
             releasePipeline();
             sendError("Configuration failed", "CONFIG_ERROR");
+            // A server-side failure: retrying on this connection only reloads the models.
+            closeWith(websocket::close_code::internal_error, "Configuration failed");
             return;
         }
 
@@ -309,7 +339,6 @@ private:
             sendMessage({{"type", "partial"}, {"utterance", utterance}, {"text", text}});
         };
         cb.onFinal = [this](const TranscriptionPipeline::Final& f) {
-            utterance_samples_ = 0;   // the segmenter may have ended it on its own
             // Transcripts are personal data: log only their size.
             Log::info("Final (utterance=" + std::to_string(f.utterance) + ", len=" +
                       std::to_string(f.text.size()) + (f.reason.empty() ? "" : ", reason=" + f.reason) + ")",
@@ -329,6 +358,7 @@ private:
         // Messages over MAX_MESSAGE_BYTES never get here: read_message_max() in run().
         const size_t size = buffer.size();
         if (!pipeline_) {
+            if (tooManyErrorsBeforeStart()) return;
             Log::warn("Binary frame received before start (" + std::to_string(size) + " bytes)", session_id_);
             sendError("Session not started. Send 'start' first.", "NOT_STARTED");
             return;
@@ -356,9 +386,24 @@ private:
         InferenceStats::instance().addReceived(pcm.size());
 
         // Back-pressure: the GPU is behind by more than the high-water mark of queued audio.
-        if (pipeline_->queuedAudioSeconds() >= HIGH_WATER_SEC) {
+        const double queued = pipeline_->queuedAudioSeconds();
+        if (flow_paused_ && queued < LOW_WATER_SEC) {
+            // Sent with the next frame after the queue drains (the watchdog never writes).
+            const size_t dropped = dropped_chunks_;
+            dropped_chunks_ = 0;
+            flow_paused_ = false;
+            Log::info("Decode queue drained (dropped=" + std::to_string(dropped) + ")", session_id_);
+            if (dropped % WARNING_INTERVAL_CHUNKS != 0) {
+                sendMessage({{"type", "warning"}, {"code", "buffer_full"}, {"dropped_chunks", dropped},
+                             {"message", "Decode queue full, dropping incoming audio"}});
+            }
+            sendMessage({{"type", "flow_control"}, {"action", "resume"}});
+        }
+        if (queued >= HIGH_WATER_SEC) {
+            pipeline_->markAudioLost();
             const size_t dropped = ++dropped_chunks_;
-            if (!flow_paused_.exchange(true)) {
+            if (!flow_paused_) {
+                flow_paused_ = true;
                 Log::warn("Decode queue full, pausing the client", session_id_);
                 sendMessage({{"type", "flow_control"}, {"action", "pause"}});
             }
@@ -370,6 +415,12 @@ private:
         }
 
         // Per-utterance cap (MAX_SESSION_SEC): a client that never ends an utterance.
+        // Counted on this thread only: the utterance number tells when a new one began.
+        const int utterance = pipeline_->currentUtterance();
+        if (utterance != counted_utterance_) {
+            counted_utterance_ = utterance;
+            utterance_samples_ = 0;
+        }
         utterance_samples_ += pcm.size();
         if (cfg_.max_session_sec > 0 &&
             utterance_samples_ > static_cast<int64_t>(cfg_.max_session_sec) * 16000) {
@@ -388,7 +439,8 @@ private:
         }
     }
 
-    // ── Watchdog: idle and auth deadlines, back-pressure resume ──────────────
+    // ── Watchdog: deadlines only. It never writes and never takes a lock that a ──
+    // ── write holds, so a client that stops reading cannot stall it.            ──
 
     void watchdogLoop() {
         std::unique_lock<std::mutex> lk(watchdog_mutex_);
@@ -398,34 +450,36 @@ private:
             const auto now = std::chrono::steady_clock::now();
 
             // A client that goes quiet without closing must not hold the connection
-            // forever (jota-transcriber#68); an unauthenticated one gets a short deadline.
-            const bool idle = cfg_.session_timeout_sec > 0 &&
-                              now - last_activity_.load() >= std::chrono::seconds(cfg_.session_timeout_sec);
-            const bool no_auth = cfg_.auth_timeout_sec > 0 && !authenticated_ &&
-                                 now - started_at_ >= std::chrono::seconds(cfg_.auth_timeout_sec);
-            if (idle || no_auth) {
-                Log::warn(idle ? "Idle timeout, forcing socket shutdown"
-                               : "No valid start within the auth timeout, forcing socket shutdown", session_id_);
+            // forever (jota-transcriber#68); an unauthenticated one gets a short deadline;
+            // a write or close that the client never lets finish has its own deadline.
+            const char* why = nullptr;
+            if (cfg_.session_timeout_sec > 0 &&
+                now - last_activity_.load() >= std::chrono::seconds(cfg_.session_timeout_sec)) {
+                why = "Idle timeout";
+            } else if (cfg_.auth_timeout_sec > 0 && !authenticated_ &&
+                       now - started_at_ >= std::chrono::seconds(cfg_.auth_timeout_sec)) {
+                why = "No valid start within the auth timeout";
+            } else if (now > io_deadline_.load()) {
+                why = "Client stopped reading";
+            }
+            if (why) {
+                Log::warn(std::string(why) + ", forcing socket shutdown", session_id_);
                 forceSocketShutdown(beast::get_lowest_layer(ws_).native_handle());
                 break;
             }
-
-            if (flow_paused_) {
-                std::lock_guard<std::mutex> pl(pipeline_mutex_);
-                if (pipeline_ && pipeline_->queuedAudioSeconds() < LOW_WATER_SEC) {
-                    const size_t dropped = dropped_chunks_.exchange(0);
-                    flow_paused_ = false;
-                    Log::info("Decode queue drained (dropped=" + std::to_string(dropped) + ")", session_id_);
-                    // shortcut: written from the watchdog, so a client that stopped reading can
-                    // stall the deadlines above; move them to a non-writing thread if that bites.
-                    if (dropped % WARNING_INTERVAL_CHUNKS != 0) {
-                        sendMessage({{"type", "warning"}, {"code", "buffer_full"}, {"dropped_chunks", dropped},
-                                     {"message", "Decode queue full, dropping incoming audio"}});
-                    }
-                    sendMessage({{"type", "flow_control"}, {"action", "resume"}});
-                }
-            }
         }
+    }
+
+    // ISO 639-1 code known to Whisper, or "auto". Checked without whisper_lang_id(),
+    // which logs unknown codes: client text must not reach the logs.
+    static bool isKnownLanguage(const std::string& lang) {
+        if (lang == "auto") return true;
+        if (lang.size() < 2 || lang.size() > 3) return false;
+        for (char c : lang) if (c < 'a' || c > 'z') return false;
+        for (int i = 0; i <= whisper_lang_max_id(); ++i) {
+            if (lang == whisper_lang_str(i)) return true;
+        }
+        return false;
     }
 
     void stopWatchdog() {
@@ -469,6 +523,11 @@ private:
     static constexpr double HIGH_WATER_SEC = 20.0;   // queued audio before dropping
     static constexpr double LOW_WATER_SEC = 10.0;    // queued audio to resume
     static constexpr size_t WARNING_INTERVAL_CHUNKS = 10;
+    static constexpr size_t MAX_QUEUED_JOBS = 256;          // pending chunks + finals per session
+    static constexpr int MAX_ERRORS_BEFORE_START = 20;
+    static constexpr std::chrono::seconds WRITE_TIMEOUT{10};
+    static constexpr std::chrono::seconds CLOSE_TIMEOUT{2};
+    static constexpr std::chrono::steady_clock::time_point NO_DEADLINE = std::chrono::steady_clock::time_point::max();
 
     StreamType ws_;
     const ServerConfig cfg_;
@@ -481,7 +540,14 @@ private:
     std::atomic<bool> model_acquired_{false};
     std::atomic<bool> authenticated_{false};
 
+    // shortcut: ws_.read() answers pings and closes itself, outside write_mutex_, so the
+    // stream can be written from two threads (inherited from v1; matters on TLS). Fix with
+    // async I/O on a strand or a single writer queue if TLS sessions show corruption.
     std::mutex write_mutex_;
+    bool write_failed_ = false;                    // guarded by write_mutex_
+    std::atomic<std::chrono::steady_clock::time_point> io_deadline_{NO_DEADLINE};
+    int errors_before_start_ = 0;                  // read thread only
+    int counted_utterance_ = 0;                    // read thread only
     size_t bytes_received_in_window_ = 0;
     std::chrono::steady_clock::time_point rate_limit_start_ = std::chrono::steady_clock::now();
     std::atomic<int64_t> utterance_samples_{0};

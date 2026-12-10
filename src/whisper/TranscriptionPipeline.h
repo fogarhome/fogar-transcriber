@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <set>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -27,8 +28,9 @@
  *   at most once per partial_interval.
  * - onFinal: the utterance is over (commit, endpointing or the silence safety
  *   net). Its text is the concatenation of its segments. complete:false with
- *   reason "gpu_timeout" (a chunk got no inference slot in time) or
- *   "decode_error" (Whisper failed on a chunk) when audio was lost.
+ *   reason "gpu_timeout" (a chunk got no inference slot in time),
+ *   "decode_error" (Whisper failed on a chunk) or "buffer_full" (the caller
+ *   dropped audio, see markAudioLost) when audio was lost.
  *
  * Partials never delay a chunk of their own session (they run only with the
  * queue empty) and never take the last free inference slot (another session's
@@ -58,7 +60,7 @@ public:
         int utterance = 0;
         std::string text;
         bool complete = true;
-        std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error"
+        std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error", "buffer_full"
     };
 
     struct Callbacks {
@@ -83,8 +85,19 @@ public:
     /// The client ends the current utterance. A final always follows, possibly empty.
     void commit();
 
-    /// Seconds of closed chunks waiting to be decoded (for back-pressure).
+    /// Seconds of closed chunks waiting to be decoded (for back-pressure). Leaves out
+    /// the chunk being decoded and the open chunk.
     double queuedAudioSeconds() const;
+
+    /// Jobs (chunks and utterance ends) waiting for the worker.
+    size_t queuedJobs() const;
+
+    /// The utterance that the next audio or commit belongs to (starts at 1).
+    int currentUtterance() const;
+
+    /// The caller dropped audio of the current utterance (back-pressure): its final
+    /// will be complete:false with reason "buffer_full".
+    void markAudioLost();
 
     /// Stops the worker after the jobs already queued; idempotent.
     void stop();
@@ -118,6 +131,7 @@ private:
     bool stopping_ = false;
     size_t open_samples_at_last_partial_ = 0;
     std::chrono::steady_clock::time_point last_partial_{};
+    std::set<int> lost_utterances_;     // utterances with audio dropped by the caller
 
     // Worker-only state.
     std::string utterance_text_;

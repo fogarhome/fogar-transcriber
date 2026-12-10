@@ -171,7 +171,8 @@ protected:
         auth_ = std::make_shared<AuthManager>(require_auth ? "valid-token" : "");
         doAccept();
         server_thread_ = std::thread([this] { ioc_.run(); });
-        return acceptor_->local_endpoint().port();
+        startServerPortForTests_ = acceptor_->local_endpoint().port();
+        return startServerPortForTests_;
     }
 
     void doAccept() {
@@ -204,6 +205,7 @@ protected:
     }
 
     ServerConfig cfg_;
+    uint16_t startServerPortForTests_ = 0;   // the running server's port
     int max_silence_ms_ = 60000;
     std::chrono::milliseconds chunk_slot_timeout_{10000};
     std::vector<float> jfk_;
@@ -273,6 +275,9 @@ TEST_F(StreamingSessionTest, InvalidStartOptionsAreRejectedWithoutReady) {
         {{"language", 7}},
         {{"partials", "yes"}},
         {{"prompt", std::string(1001, 'a')}},
+        {{"endpointing", {{"silence_ms", 10001}}}},
+        {{"language", "english"}},
+        {{"language", "EN"}},
     };
     for (const auto& extra : bad) {
         json msg = {{"type", "start"}, {"protocol", 2}};
@@ -282,7 +287,51 @@ TEST_F(StreamingSessionTest, InvalidStartOptionsAreRejectedWithoutReady) {
         EXPECT_EQ(reply["type"], "error") << extra.dump();
         EXPECT_EQ(reply["code"], "INVALID_CONFIG") << extra.dump();
     }
-    client.start({{"endpointing", {{"silence_ms", 200}}}});  // the edges are valid; the session is alive
+    client.start({{"endpointing", {{"silence_ms", 200}}}});  // the lower edge is valid; the session is alive
+    auto other = connect(startServerPortForTests_);
+    other.start({{"endpointing", {{"silence_ms", 10000}}}, {"language", "auto"}});  // the upper edge too
+}
+
+TEST_F(StreamingSessionTest, ProtocolAsAFloatIsRejected) {
+    auto client = connectShared(startServer());
+    client->sendJson({{"type", "start"}, {"protocol", 2.0}});
+    EXPECT_EQ(client->recvJson()["code"], "PROTOCOL_UNSUPPORTED");
+}
+
+// An unknown language must be rejected without reaching the logs (whisper.cpp logs
+// unknown codes itself, so the server must not ask it).
+TEST_F(StreamingSessionTest, UnknownLanguageNeverReachesTheLogs) {
+    auto port = startServer();
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    {
+        auto client = connect(port);
+        client.sendJson({{"type", "start"}, {"protocol", 2}, {"language", "zq\n"}});
+        EXPECT_EQ(client.recvJson()["code"], "INVALID_CONFIG");
+        client.sendJson({{"type", "start"}, {"protocol", 2}, {"language", "zq"}});
+        EXPECT_EQ(client.recvJson()["code"], "INVALID_CONFIG");
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("Invalid start message"), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("zq"), std::string::npos) << logs;
+}
+
+TEST_F(StreamingSessionTest, ConfigErrorClosesTheConnectionAndReleasesTheModel) {
+    cfg_.vad_model_path = "";   // the server cannot build the pipeline
+    auto client = connectShared(startServer());
+    client->sendJson({{"type", "start"}, {"protocol", 2}});
+    EXPECT_EQ(client->recvJson()["code"], "CONFIG_ERROR");
+    EXPECT_TRUE(serverClosesWithin(client, 3s));
+    for (int i = 0; i < 50 && ModelCache::instance().refCount() != 0; ++i) std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(ModelCache::instance().refCount(), 0);
+}
+
+TEST_F(StreamingSessionTest, AFloodOfInvalidMessagesBeforeStartIsCut) {
+    auto client = connectShared(startServer());
+    try {
+        for (int i = 0; i < 50; ++i) client->sendJson({{"type", "commit"}});
+    } catch (...) {}
+    EXPECT_TRUE(serverClosesWithin(client, 3s));
 }
 
 TEST_F(StreamingSessionTest, SecondStartIsRejectedAndEveryModelReferenceIsReleased) {
@@ -621,10 +670,37 @@ TEST_F(StreamingSessionTest, BackPressurePausesThenResumesWhenTheQueueDrains) {
     while (ofType(msgs, "flow_control").empty()) msgs.push_back(client.recvJson());
     EXPECT_EQ(ofType(msgs, "flow_control").front()["action"], "pause");
     held.reset();                                          // the GPU frees up
+    // resume comes with the next audio frame once the queue has drained below 10 s.
+    std::atomic<bool> resumed{false};
+    std::thread keep_sending([&] {
+        for (int i = 0; i < 300 && !resumed; ++i) {
+            client.sendAudio(silence(0.1));
+            std::this_thread::sleep_for(100ms);
+        }
+    });
     while (ofType(msgs, "flow_control").size() < 2) msgs.push_back(client.recvJson());
+    resumed = true;
+    keep_sending.join();
     EXPECT_EQ(ofType(msgs, "flow_control").back()["action"], "resume");
     EXPECT_FALSE(ofType(msgs, "warning").empty());
     EXPECT_EQ(ofType(msgs, "warning").back()["code"], "buffer_full");
+    client.sendJson({{"type", "commit"}});
+    auto rest = client.recvUntilFinals(1);
+    EXPECT_EQ(rest.back()["complete"], false);          // dropped audio is reported as lost
+    EXPECT_EQ(rest.back()["reason"], "buffer_full");
+}
+
+TEST_F(StreamingSessionTest, FloodingCommitsWhileTheGpuIsBusyClosesTheConnection) {
+    useRealModel();
+    InferenceLimiter::instance().setMaxConcurrency(1);
+    InferenceLimiter::Guard held;                          // the worker waits on the first chunk
+    auto client = connectShared(startServer());
+    client->start({{"language", "en"}, {"partials", false}});
+    client->sendAudio(jfk_);
+    try {
+        for (int i = 0; i < 400; ++i) client->sendJson({{"type", "commit"}});
+    } catch (...) {}   // the server may cut the connection mid-flood
+    EXPECT_TRUE(serverClosesWithin(client, 5s)) << "pending finals grew without bound";
 }
 
 // Transcripts are personal data: they reach the client but never the logs.
