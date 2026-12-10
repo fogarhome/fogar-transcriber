@@ -102,6 +102,10 @@ public:
         releaseModel();
     }
 
+    // Seconds a client has to send a valid "config" before the socket is closed
+    // (0 = only the idle timeout applies). Call before run().
+    void setAuthTimeout(int seconds) { auth_timeout_sec_ = seconds; }
+
     void shutdown() override {
         // Triggered asynchronously by signal handler (SessionTracker::shutdownAll()),
         // from a thread other than the one possibly blocked in ws_.read() below.
@@ -122,6 +126,8 @@ public:
             // synchronous Boost.Asio/Beast read (jota-transcriber#68) — Asio treats
             // the resulting EWOULDBLOCK as a spurious wakeup and retries the
             // blocking read instead of propagating a timeout.
+            // Beast rejects larger messages while reading, before buffering them.
+            ws_.read_message_max(MAX_MESSAGE_BYTES);
             ws_.accept(req);
             Log::info("WebSocket handshake accepted", session_id_);
 
@@ -238,27 +244,27 @@ private:
         try {
             json msg = json::parse(message);
 
-            if (!msg.contains("type")) {
-                Log::warn("Received JSON without 'type' field", session_id_);
+            if (!msg.is_object() || !msg.contains("type") || !msg["type"].is_string()) {
+                Log::warn("Received JSON without a string 'type' field", session_id_);
                 sendError("Missing 'type' field", "INVALID_MESSAGE");
                 return;
             }
 
+            // `type` is client-controlled: it may be echoed back to the client, never logged.
             std::string type = msg["type"];
-            Log::debug("JSON message received: type=" + type, session_id_);
 
             if (type == "config") {
                 handleConfig(msg);
             }
             else if (!configured_) {
-                Log::warn("Message type='" + type + "' received before config", session_id_);
+                Log::warn("Message received before config", session_id_);
                 sendError("Session not configured. Send 'config' first.", "NOT_CONFIGURED");
             }
             else if (type == "end") {
                 handleEnd();
             }
             else {
-                Log::warn("Unknown message type: " + type, session_id_);
+                Log::warn("Unknown message type", session_id_);
                 sendError("Unknown message type: " + type, "UNKNOWN_TYPE");
             }
         }
@@ -270,17 +276,7 @@ private:
     }
 
     void handleBinaryMessage(const std::vector<unsigned char>& data) {
-        // Guard: reject oversized frames immediately — 1 MB = ~16s of float32 audio @ 16kHz,
-        // far beyond any legitimate streaming chunk.
-        constexpr size_t MAX_FRAME_BYTES = 1 * 1024 * 1024; // 1 MB
-        if (data.size() > MAX_FRAME_BYTES) {
-            Log::warn("Binary frame too large (" + std::to_string(data.size()) +
-                      " bytes > 1MB limit), closing connection", session_id_);
-            boost::system::error_code ec;
-            ws_.close(websocket::close_reason(websocket::close_code::policy_error, "Frame too large"), ec);
-            return;
-        }
-
+        // Messages over MAX_MESSAGE_BYTES never get here: read_message_max() in run().
         if (data.size() < sizeof(float)) {
             Log::warn("Binary frame too small for float32 (" + std::to_string(data.size()) + " bytes), ignoring", session_id_);
             return;
@@ -504,6 +500,8 @@ private:
     std::unique_ptr<StreamingWhisperEngine> engine_;
     std::string session_id_;
     bool configured_;
+    // 1 MB = ~16s of float32 audio @ 16kHz, far beyond any legitimate chunk or JSON message.
+    static constexpr size_t MAX_MESSAGE_BYTES = 1 * 1024 * 1024;
     static constexpr size_t WARNING_INTERVAL_CHUNKS = 10; // how often a dropped_chunks warning is re-sent during a saturation episode
     bool buffer_overflowed_; // true while a saturation episode (HWM..LWM hysteresis) is active
     size_t dropped_chunks_;  // chunks dropped in the CURRENT episode; resets to 0 when it ends
@@ -542,7 +540,9 @@ private:
     std::mutex flush_cv_mutex_;
     std::condition_variable flush_cv_;
     std::chrono::steady_clock::time_point last_audio_time_;
-    bool idle_shutdown_triggered_ = false;
+    bool watchdog_fired_ = false;      // idle or auth timeout already forced the socket shut
+    int auth_timeout_sec_ = 0;
+    const std::chrono::steady_clock::time_point started_at_ = std::chrono::steady_clock::now();
 
     // Sliding window logic
     std::string full_transcription_;     // filtered (hallucinations discarded)
@@ -589,14 +589,26 @@ private:
             // interrupt that synchronous read, so force it from here instead:
             // this thread runs regardless of configured_/engine_ state, so an
             // unconfigured session (never sent "config") is covered too.
-            if (session_timeout_sec_ > 0 && !idle_shutdown_triggered_) {
+            if (session_timeout_sec_ > 0 && !watchdog_fired_) {
                 auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - last_audio_time_).count();
                 if (idle_s >= session_timeout_sec_) {
-                    idle_shutdown_triggered_ = true;
+                    watchdog_fired_ = true;
                     Log::warn("Idle timeout (" + std::to_string(idle_s) + "s >= " +
                               std::to_string(session_timeout_sec_) +
                               "s), forcing socket shutdown", session_id_);
+                    forceSocketShutdown(beast::get_lowest_layer(ws_).native_handle());
+                }
+            }
+
+            // Unauthenticated clients get a short deadline, not the full idle timeout.
+            if (auth_timeout_sec_ > 0 && !configured_ && !watchdog_fired_) {
+                auto age_s = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - started_at_).count();
+                if (age_s >= auth_timeout_sec_) {
+                    watchdog_fired_ = true;
+                    Log::warn("No valid config within " + std::to_string(auth_timeout_sec_) +
+                              "s, forcing socket shutdown", session_id_);
                     forceSocketShutdown(beast::get_lowest_layer(ws_).native_handle());
                 }
             }

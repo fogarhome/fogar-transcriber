@@ -152,6 +152,7 @@ protected:
                                     auth_manager,
                                     5, 4, "", session_timeout_sec, 0.2f, 0.2f, 0.3f, -1.0f
                                 );
+                                session->setAuthTimeout(auth_timeout_sec_);
                                 session->run(req);
                             } catch (...) {}
                         });
@@ -172,6 +173,20 @@ protected:
     std::shared_ptr<WsTestClient> connectShared(uint16_t port) {
         return std::make_shared<WsTestClient>(client_ioc_, port);
     }
+
+    // True if the server ends the connection within `limit` (any error/EOF on read).
+    static bool serverClosesWithin(const std::shared_ptr<WsTestClient>& client,
+                                   std::chrono::seconds limit) {
+        auto done = std::make_shared<std::promise<void>>();
+        auto done_future = done->get_future();
+        std::thread([client, done]() {
+            try { for (;;) client->recvJson(); } catch (...) {}
+            done->set_value();
+        }).detach();
+        return done_future.wait_for(limit) == std::future_status::ready;
+    }
+
+    int auth_timeout_sec_ = 0; // set before startServer(); 0 = off, as in the older tests
 
 private:
     net::io_context ioc_;
@@ -408,7 +423,7 @@ TEST_F(StreamingSessionTest, FlowControlPauseAndPeriodicWarningOnSustainedOverfl
 
     // Fill the buffer to exactly the 20s HWM using multiple sub-1MB frames (real
     // clients never send 20s in one frame — README recommends 100-500ms chunks —
-    // and a single 1.28MB frame would collide with the 1MB MAX_FRAME_BYTES guard
+    // and a single 1.28MB frame would collide with the 1MB MAX_MESSAGE_BYTES guard
     // in handleBinaryMessage()). Each 5s/320000-byte chunk is well under that
     // limit. The HWM check compares against the buffer size BEFORE each chunk
     // (0s, 5s, 10s, 15s — all under 20s), so none of these fill chunks are
@@ -532,7 +547,7 @@ TEST_F(StreamingSessionTest, FlowControlResumeAfterRealDrainAndCounterResetsNext
     // Second episode: push the buffer back over HWM with a few sub-1MB silence
     // frames (each individually accepted since the precheck compares against the
     // current, now-small, post-resume buffer — same reasoning as the initial HWM
-    // fill in Task 1's test, and same 1MB MAX_FRAME_BYTES constraint: a single
+    // fill in Task 1's test, and same 1MB MAX_MESSAGE_BYTES constraint: a single
     // 20s/1.28MB frame would be rejected outright by handleBinaryMessage()'s
     // oversized-frame guard, so it must be split), then drop exactly 10 filler
     // chunks. The periodic warning must report dropped_chunks == 10, not 22 —
@@ -650,6 +665,64 @@ TEST_F(StreamingSessionTest, IdleSessionForceClosedWithinTimeout) {
     EXPECT_EQ(std::future_status::ready, status)
         << "server never force-closed the idle session — the ConnectionLimiter "
            "slot would leak forever, exactly as in the jota-transcriber#68 incident";
+}
+
+// A message over 1 MB must be rejected by Beast while reading, even before
+// "config": without read_message_max() it was buffered (up to Beast's 16 MB
+// default) and parsed, and the client got PARSE_ERROR back instead.
+TEST_F(StreamingSessionTest, OversizedTextBeforeConfigClosesConnection) {
+    auto port = startServer(true);
+    auto client = connect(port);
+    client.sendText(std::string(1 * 1024 * 1024 + 1, 'a'));
+    EXPECT_ANY_THROW(client.recvJson());
+}
+
+// A client that never authenticates must not hold a connection slot for the
+// whole idle timeout (30 s by default).
+TEST_F(StreamingSessionTest, UnauthenticatedSessionClosedAfterAuthTimeout) {
+    auth_timeout_sec_ = 1;
+    auto port = startServer(true, /*session_timeout_sec=*/30);
+    auto client = connectShared(port);
+    EXPECT_TRUE(serverClosesWithin(client, std::chrono::seconds(4)))
+        << "unauthenticated session outlived the 1 s auth timeout";
+}
+
+TEST_F(StreamingSessionTest, AuthenticatedSessionOutlivesAuthTimeout) {
+    auth_timeout_sec_ = 1;
+    auto port = startServer(true, /*session_timeout_sec=*/30);
+    auto client = connect(port);
+    client.sendJson({{"type", "config"}, {"token", "valid-token"}});
+    ASSERT_EQ(client.recvJson()["type"], "ready");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+    client.sendJson({{"type", "end"}});
+    auto msg = client.recvJson();
+    EXPECT_EQ(msg["type"], "transcription");
+    EXPECT_TRUE(msg["is_final"].get<bool>());
+}
+
+// `type` is client-controlled: it must never reach the logs (line injection),
+// and a non-string `type` is an INVALID_MESSAGE, not a dead session.
+TEST_F(StreamingSessionTest, MessageTypeNeverLoggedAndNonStringTypeRejected) {
+    auto port = startServer(false);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    {
+        auto client = connect(port);
+        client.sendJson({{"type", "zq9w\n[ERROR] forged"}});
+        EXPECT_EQ(client.recvJson()["code"], "NOT_CONFIGURED");
+        client.sendJson({{"type", "config"}, {"language", "es"}});
+        EXPECT_EQ(client.recvJson()["type"], "ready");
+        client.sendJson({{"type", "zq9w-unknown"}});
+        EXPECT_EQ(client.recvJson()["code"], "UNKNOWN_TYPE");
+        client.sendJson({{"type", 42}});
+        EXPECT_EQ(client.recvJson()["code"], "INVALID_MESSAGE");
+        client.sendJson({{"type", "end"}}); // session still alive
+        EXPECT_TRUE(client.recvJson()["is_final"].get<bool>());
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("Unknown message type"), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("forged"), std::string::npos) << logs;
 }
 
 TEST(MsToSamples16kHzTest, ConvertsMillisecondsToSampleCount) {

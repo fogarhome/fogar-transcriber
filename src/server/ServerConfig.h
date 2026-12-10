@@ -14,6 +14,7 @@ struct ServerConfig {
     int trusted_proxy_refresh_sec = 30; // DNS re-resolution interval for trusted hosts
     int session_timeout_sec = 30;       // seconds before disconnecting idle sessions
     int handshake_timeout_sec = 10;     // seconds to complete TLS/HTTP-upgrade handshake before forcing the socket closed
+    int auth_timeout_sec = 10;          // seconds after the WS upgrade to send a valid "config" (0 = off)
 
     // Auth
     std::string auth_token;             // static token; empty = auth disabled

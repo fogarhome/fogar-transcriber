@@ -141,6 +141,9 @@ ServerConfig configFromEnv() {
     if (auto v = env("HANDSHAKE_TIMEOUT_SEC"); !v.empty())
         cfg.handshake_timeout_sec = std::stoi(v);
 
+    if (auto v = env("AUTH_TIMEOUT_SEC"); !v.empty())
+        cfg.auth_timeout_sec = std::stoi(v);
+
     if (auto v = env("WHISPER_TEMPERATURE"); !v.empty())
         cfg.whisper_temperature = std::stof(v);
 
@@ -188,7 +191,7 @@ void printUsage(const char* binary) {
               << " [--trusted-proxy-hosts HOSTS] [--trusted-proxy-refresh-sec N]"
               << " [--whisper-beam-size N] [--whisper-threads N]"
               << " [--max-concurrent-inference N] [--model-cache-ttl N]"
-              << " [--whisper-initial-prompt TEXT] [--session-timeout-sec N] [--handshake-timeout-sec N] [--shutdown-timeout-sec N]"
+              << " [--whisper-initial-prompt TEXT] [--session-timeout-sec N] [--handshake-timeout-sec N] [--auth-timeout-sec N] [--shutdown-timeout-sec N]"
               << " [--flush-min-new-audio-ms N]"
               << " [--whisper-temperature-inc-http F]"
               << " [--vad-model PATH] [--vad-threshold F] [--vad-min-speech-ms N]"
@@ -211,7 +214,7 @@ void printUsage(const char* binary) {
     std::cout << "  TLS_CERT, TLS_KEY, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP," << std::endl;
     std::cout << "  TRUSTED_PROXY_HOSTS, TRUSTED_PROXY_REFRESH_SEC," << std::endl;
     std::cout << "  WHISPER_BEAM_SIZE, WHISPER_THREADS, MAX_CONCURRENT_INFERENCE," << std::endl;
-    std::cout << "  MODEL_CACHE_TTL, WHISPER_INITIAL_PROMPT, SESSION_TIMEOUT_SEC, HANDSHAKE_TIMEOUT_SEC, SHUTDOWN_TIMEOUT_SEC," << std::endl;
+    std::cout << "  MODEL_CACHE_TTL, WHISPER_INITIAL_PROMPT, SESSION_TIMEOUT_SEC, HANDSHAKE_TIMEOUT_SEC, AUTH_TIMEOUT_SEC, SHUTDOWN_TIMEOUT_SEC," << std::endl;
     std::cout << "  WHISPER_TEMPERATURE, WHISPER_TEMPERATURE_INC, WHISPER_TEMPERATURE_INC_HTTP," << std::endl;
     std::cout << "  WHISPER_NO_SPEECH_THOLD, WHISPER_LOGPROB_THOLD" << std::endl;
     std::cout << "  FLUSH_MIN_NEW_AUDIO_MS" << std::endl;
@@ -277,6 +280,8 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.session_timeout_sec = std::stoi(argv[++i]);
         } else if (arg == "--handshake-timeout-sec" && i + 1 < argc) {
             config.handshake_timeout_sec = std::stoi(argv[++i]);
+        } else if (arg == "--auth-timeout-sec" && i + 1 < argc) {
+            config.auth_timeout_sec = std::stoi(argv[++i]);
         } else if (arg == "--shutdown-timeout-sec" && i + 1 < argc) {
             config.shutdown_timeout_sec = std::stoi(argv[++i]);
         } else if (arg == "--whisper-temperature" && i + 1 < argc) {
