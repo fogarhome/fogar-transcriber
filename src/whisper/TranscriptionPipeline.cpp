@@ -74,6 +74,21 @@ double TranscriptionPipeline::queuedAudioSeconds() const {
     return static_cast<double>(queued_samples_) / 16000.0;
 }
 
+size_t TranscriptionPipeline::queuedJobs() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return queue_.size();
+}
+
+int TranscriptionPipeline::currentUtterance() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return feeding_utterance_;
+}
+
+void TranscriptionPipeline::markAudioLost() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lost_utterances_.insert(feeding_utterance_);
+}
+
 void TranscriptionPipeline::enqueue(std::vector<SpeechSegmenter::Event> events, bool commit) {
     for (auto& e : events) {
         Job job;
@@ -179,12 +194,18 @@ void TranscriptionPipeline::decodeChunk(const Job& job) {
 }
 
 void TranscriptionPipeline::finish(const Job& job) {
+    bool lost;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lost = lost_utterances_.erase(job.utterance) > 0;
+    }
     Final f;
     f.utterance = job.utterance;
     f.text = std::move(utterance_text_);
-    f.complete = !gpu_timeout_ && !decode_error_;
+    f.complete = !gpu_timeout_ && !decode_error_ && !lost;
     if (gpu_timeout_) f.reason = "gpu_timeout";
     else if (decode_error_) f.reason = "decode_error";
+    else if (lost) f.reason = "buffer_full";
     else if (job.reason == EndReason::Endpointing) f.reason = "endpointing";
     else if (job.reason == EndReason::SilenceTimeout) f.reason = "silence_timeout";
 
