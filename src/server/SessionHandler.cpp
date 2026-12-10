@@ -27,12 +27,14 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
            const HttpRouter& router) {
     boost::beast::flat_buffer buffer;
     http::request_parser<http::empty_body> header;
+    // Each route enforces its own body limit below; Beast's default (1 MiB, checked
+    // against Content-Length while parsing the header) would drop larger uploads.
+    header.body_limit(boost::none);
     http::read_header(stream, buffer, header);
-    // The header is in hand: what follows (a handler, a body read with its own deadline,
-    // a WS upgrade) is legitimate processing, not a client trickling bytes (#81).
-    handshake_watchdog.disarm();
 
     if (websocket::is_upgrade(header.get())) {
+        // From here the session's own watchdog takes over (#68, #81).
+        handshake_watchdog.disarm();
         websocket::stream<Stream> ws(std::move(stream));
         auto session = std::make_shared<StreamingSession<websocket::stream<Stream>>>(std::move(ws), config, auth_manager);
         session->setOnAuthenticated([&guard](const std::string& c) { return guard.authenticate(c); });
@@ -44,6 +46,8 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
     const std::string target(h.target());
     const std::string path = target.substr(0, target.find('?'));
     if (config.enable_http_api && h.method() == http::verb::post && path == HandleStream::kPath) {
+        // The stream has its own deadlines (no data, total duration) from here.
+        handshake_watchdog.disarm();
         // Not released here: the request authenticates and takes a session slot itself.
         HandleStream::handle(stream, buffer, header, config, auth_manager, guard, fd);
         return;
@@ -64,6 +68,9 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
     parser.body_limit(limit);
     http::read(stream, buffer, parser);
     auto req = parser.release();
+    // The whole request is in hand: the handler's own work is not a client trickling
+    // bytes, so the deadline ends here and not before the body (#81).
+    handshake_watchdog.disarm();
 
     SendFn send = [&](http::response<http::string_body> res) { http::write(stream, res); };
     if (!router.dispatch(req, send, config, auth_manager)) {

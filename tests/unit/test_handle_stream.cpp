@@ -22,6 +22,7 @@
 #include "server/SessionHandler.h"
 #include "server/handlers/HandleStream.h"
 #include "whisper/ModelCache.h"
+#include "whisper/InferenceStats.h"
 
 using namespace std::chrono_literals;
 namespace beast = boost::beast;
@@ -114,6 +115,7 @@ protected:
                std::chrono::milliseconds gap = 0ms, const std::string& extra_headers = "",
                const std::string& content_type = "audio/pcm;rate=16000;encoding=float32",
                size_t stop_after_parts = SIZE_MAX) {
+        // stop_after_parts <= parts.size(): send that many parts and never end the body.
         tcp::socket s(client_ioc_);
         s.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
         std::string head = "POST " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: " + content_type +
@@ -126,7 +128,7 @@ protected:
             net::write(s, net::buffer(c.str()), ec);
             std::this_thread::sleep_for(gap);
         }
-        if (stop_after_parts >= parts.size() && !ec) net::write(s, net::buffer(std::string("0\r\n\r\n")), ec);
+        if (stop_after_parts > parts.size() && !ec) net::write(s, net::buffer(std::string("0\r\n\r\n")), ec);
         Reply r;
         beast::flat_buffer buf;
         http::response<http::string_body> res;
@@ -220,6 +222,21 @@ TEST_F(HandleStreamTest, EndpointingAnswersAtTheFirstPause) {
     EXPECT_FALSE(r.body["text"].get<std::string>().empty());
 }
 
+// A real client keeps sending after the pause: it must still read the early answer
+// (the server closes with FIN and drains, never a reset that would drop the reply).
+TEST_F(HandleStreamTest, TheEarlyAnswerReachesAClientThatKeepsSending) {
+    needsModel();
+    auto port = serveOnce();
+    auto parts = split(concat({jfk_, silence(2.5)}), 8000);
+    auto more = split(silence(1.5), 1600);
+    parts.insert(parts.end(), more.begin(), more.end());
+    auto r = post(port, "/v1/audio/stream?language=en&endpointing_silence_ms=1500", parts, 30ms, "",
+                  "audio/pcm", parts.size());   // never ends the body
+    TearDownServer();
+    ASSERT_EQ(r.status, 200) << r.body.dump();
+    EXPECT_EQ(r.body["reason"], "endpointing");
+}
+
 TEST_F(HandleStreamTest, TheSilenceSafetyNetAnswersWithWhatWasSaid) {
     needsModel();
     HandleStream::timings().max_silence_ms = 2000;
@@ -249,7 +266,7 @@ TEST_F(HandleStreamTest, TheRouteIsOffWithTheHttpApi) {
     auto port = serveOnce();
     auto r = post(port, "/v1/audio/stream", {bytes(silence(0.1))});
     TearDownServer();
-    EXPECT_TRUE(r.closed_without_reply || r.status == 404) << r.status;
+    EXPECT_EQ(r.status, 404);
 }
 
 TEST_F(HandleStreamTest, AWrongContentTypeIs415) {
@@ -270,19 +287,117 @@ TEST_F(HandleStreamTest, InvalidQueryParametersAre400) {
     }
 }
 
-TEST_F(HandleStreamTest, TooManyBytesOrTooMuchAudioIs413) {
+TEST_F(HandleStreamTest, TooManyBytesOrTooMuchAudioIs413EvenWhileTheClientStillSends) {
     cfg_.max_upload_bytes = 16000 * 4;   // 1 s of audio
     auto port = serveOnce();
-    auto r = post(port, "/v1/audio/stream", split(silence(2.0)));
+    auto r = post(port, "/v1/audio/stream", split(silence(2.0), 1600), 20ms);
     TearDownServer();
-    EXPECT_TRUE(r.closed_without_reply || r.status == 413) << r.status;
+    EXPECT_EQ(r.status, 413);
+    EXPECT_EQ(r.body["error"]["code"], "TOO_LARGE");
 
     cfg_.max_upload_bytes = 25 * 1024 * 1024;
     cfg_.max_audio_duration_sec = 1;
     port = serveOnce();
-    r = post(port, "/v1/audio/stream", split(silence(2.0)));
+    r = post(port, "/v1/audio/stream", split(silence(2.0), 1600), 20ms);
     TearDownServer();
-    EXPECT_TRUE(r.closed_without_reply || r.status == 413) << r.status;
+    EXPECT_EQ(r.status, 413);
+    EXPECT_EQ(r.body["error"]["code"], "TOO_LONG");
+}
+
+TEST_F(HandleStreamTest, AContentLengthOverTheLimitIs413BeforeAnythingIsRead) {
+    cfg_.max_upload_bytes = 1000;
+    auto port = serveOnce();
+    tcp::socket s(client_ioc_);
+    s.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
+    net::write(s, net::buffer(std::string("POST /v1/audio/stream HTTP/1.1\r\nHost: x\r\nContent-Type: audio/pcm\r\n"
+                                          "Content-Length: 5000000\r\n\r\n")));
+    beast::flat_buffer buf;
+    http::response<http::string_body> res;
+    http::read(s, buf, res);
+    TearDownServer();
+    EXPECT_EQ(res.result_int(), 413);
+}
+
+TEST_F(HandleStreamTest, AContentLengthBodyWorksToo) {
+    needsModel();
+    auto port = serveOnce();
+    tcp::socket s(client_ioc_);
+    s.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
+    const std::string audio = bytes(jfk_);   // ~700 KB, sent as one Content-Length body
+    net::write(s, net::buffer("POST /v1/audio/stream?language=en HTTP/1.1\r\nHost: x\r\nContent-Type: audio/pcm\r\n"
+                              "Content-Length: " + std::to_string(audio.size()) + "\r\n\r\n" + audio));
+    beast::flat_buffer buf;
+    http::response<http::string_body> res;
+    http::read(s, buf, res);
+    TearDownServer();
+    ASSERT_EQ(res.result_int(), 200);
+    EXPECT_NE(res.body().find("country"), std::string::npos);
+}
+
+TEST_F(HandleStreamTest, AFullQueueIs503AndAFullCredentialIs429) {
+    InferenceStats::instance().addQueued(16000 * 600);
+    auto port = serveOnce();
+    auto r = post(port, "/v1/audio/stream", {bytes(silence(0.1))});
+    TearDownServer();
+    InferenceStats::instance().addQueued(-16000 * 600);
+    EXPECT_EQ(r.status, 503);
+    EXPECT_EQ(r.body["error"]["code"], "QUEUE_FULL");
+
+    port = serveOnce();
+    while (limiter_ == nullptr) std::this_thread::sleep_for(1ms);
+    for (int i = 0; i < 8; ++i) limiter_->tryAcquireSession("");   // every slot of the (no-auth) credential
+    r = post(port, "/v1/audio/stream", {bytes(silence(0.1))});
+    TearDownServer();
+    EXPECT_EQ(r.status, 429);
+}
+
+// C19: after reading the header first, a normal route still takes a large
+// Content-Length upload (Beast's default 1 MiB limit no longer applies)...
+TEST_F(HandleStreamTest, ANormalRouteStillTakesALargeContentLengthBody) {
+    router_.add(http::verb::post, "/echo-size",
+        [](const http::request<http::string_body>& req, SendFn send, const ServerConfig&,
+           const std::shared_ptr<AuthManager>&) {
+            http::response<http::string_body> res{http::status::ok, req.version()};
+            res.body() = std::to_string(req.body().size());
+            res.prepare_payload();
+            send(res);
+        });
+    auto port = serveOnce();
+    tcp::socket s(client_ioc_);
+    s.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
+    const std::string payload(2 * 1024 * 1024, 'x');
+    net::write(s, net::buffer("POST /echo-size HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+                              std::to_string(payload.size()) + "\r\n\r\n" + payload));
+    beast::flat_buffer buf;
+    http::response<http::string_body> res;
+    http::read(s, buf, res);
+    TearDownServer();
+    EXPECT_EQ(res.result_int(), 200);
+    EXPECT_EQ(res.body(), std::to_string(payload.size()));
+}
+
+// ...and its body read is still bounded by the handshake deadline (#81).
+TEST_F(HandleStreamTest, ANormalRouteWhoseBodyNeverArrivesIsCut) {
+    cfg_.handshake_timeout_sec = 1;
+    router_.add(http::verb::post, "/echo-size",
+        [](const http::request<http::string_body>& req, SendFn send, const ServerConfig&,
+           const std::shared_ptr<AuthManager>&) {
+            http::response<http::string_body> res{http::status::ok, req.version()};
+            res.prepare_payload();
+            send(res);
+        });
+    auto port = serveOnce();
+    tcp::socket s(client_ioc_);
+    s.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), port));
+    net::write(s, net::buffer(std::string("POST /echo-size HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc")));
+    const auto start = std::chrono::steady_clock::now();
+    beast::flat_buffer buf;
+    http::response<http::string_body> res;
+    boost::system::error_code ec;
+    http::read(s, buf, res, ec);
+    TearDownServer();
+    EXPECT_TRUE(ec);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 4s);
 }
 
 TEST_F(HandleStreamTest, AClientThatStopsSendingIsCut) {
