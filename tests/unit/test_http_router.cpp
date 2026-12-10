@@ -46,7 +46,7 @@ TEST(HttpRouterTest, DoesNotMatchWrongMethod) {
 namespace {
 // Status the server would answer: an unmatched route falls through to the 404 in SessionHandler.
 http::status statusFor(const ServerConfig& cfg, http::verb verb, const char* path) {
-    auto limiter = std::make_shared<ConnectionLimiter>(8, 2);
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2, 8);
     HttpRouter router = buildRouter(cfg, limiter);
     http::request<http::string_body> req{verb, path, 11};
     std::optional<http::status> got;
@@ -73,7 +73,8 @@ TEST(RoutesTest, SwitchesEnableHttpApiAndDisableMetrics) {
     EXPECT_EQ(statusFor(cfg, http::verb::post, "/v1/audio/transcriptions"), http::status::bad_request);
     EXPECT_EQ(statusFor(cfg, http::verb::get, "/metrics"), http::status::not_found);
     EXPECT_EQ(statusFor(cfg, http::verb::get, "/health"), http::status::ok);
-    EXPECT_EQ(enabledEndpoints(cfg), "WebSocket, GET /health, GET /ready, POST /v1/audio/transcriptions");
+    EXPECT_EQ(enabledEndpoints(cfg),
+              "WebSocket, GET /health, GET /ready, POST /v1/audio/transcriptions, POST /v1/audio/stream");
 }
 
 TEST(HttpRouterTest, MatchesFirstRegisteredRoute) {

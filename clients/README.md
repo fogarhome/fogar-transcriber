@@ -46,6 +46,8 @@ python test_client.py --generate sweep --duration 5
 
 - `--url`: server URL (default: `ws://localhost:9001`; the Docker deployment listens on `ws://HOST:8003`)
 - `--token`: authentication token (only needed if the server has auth enabled)
+- `--partials on|off`: ask for provisional `partial` messages (default: `on`, the server default)
+- `--endpointing-ms N`: let the server end an utterance after `N` ms of silence (200–10000; default: off)
 - `--duration`: duration in seconds for generated audio (default: 5.0)
 - `--freq`: tone frequency in Hz (default: 440.0)
 
@@ -70,40 +72,43 @@ ffmpeg -i video.mp4 -ar 16000 -ac 1 -sample_fmt s16 audio.wav
 
 ### Protocol
 
-The client implements the server's JSON protocol (full reference in [`API_GUIDE.md`](API_GUIDE.md)):
+The client speaks WebSocket protocol 2 (full reference in [`API_GUIDE.md`](API_GUIDE.md)):
 
-1. **Configuration** (required first message):
+1. **Start** (required first message):
 ```json
 {
-  "type": "config",
-  "language": "es",
+  "type": "start",
+  "protocol": 2,
   "token": "YOUR_TOKEN",
-  "vad_thold": 0.0
+  "language": "es",
+  "partials": true,
+  "endpointing": {"silence_ms": 1200}
 }
 ```
-`token` is only required if the server has auth enabled. `language` and `vad_thold` are optional.
+`protocol` is required. `token`, `language`, `partials`, `prompt` and `endpointing` are optional (`token` is only required if the server has auth enabled). The client sends `token`, `partials` and `endpointing` only when the matching option is given.
 
 2. **Audio** (binary WebSocket frames, NOT JSON):
 
 Audio data is sent as **binary WebSocket frames**: float32 little-endian, 16 kHz, mono. Recommended chunks of 100–500 ms (1,600–8,000 samples = 6,400–32,000 bytes).
 
-3. **End of stream**:
+3. **Commit** (ends the utterance):
 ```json
-{
-  "type": "end"
-}
+{"type": "commit"}
 ```
+The client then waits for the `final` and closes the WebSocket. There is no end-of-session message.
 
 ### Server responses
 
-- **`ready`**: configuration confirmed, with `session_id` and the active parameters
-- **`transcription`**: cumulative transcribed text (`is_final: false` for partials, `is_final: true` after `end`)
+- **`ready`**: session started, with `session_id` and the active `config`
+- **`segment`**: a confirmed chunk of text that never changes, with `utterance`, `index`, `start_ms` and `end_ms` (relative to the start of the utterance)
+- **`partial`**: a provisional guess for the open chunk only; the next `partial` or `segment` replaces it
+- **`final`**: the utterance is over; `text` is the concatenation of its segments. `reason` is absent for a client `commit`; `complete: false` means audio was lost (`gpu_timeout`, `decode_error`, `buffer_full`, `queue_full`)
 - **`status`**: `state: "busy"` / `"ok"` when inference capacity is saturated / recovers
-- **`flow_control`**: `action: "pause"` / `"resume"` around buffer saturation
-- **`warning`**: non-fatal notice, e.g. `"code": "buffer_full"` when the buffer reaches 20 s
+- **`flow_control`**: `action: "pause"` / `"resume"` around decode-queue saturation
+- **`warning`**: non-fatal notice, e.g. `"code": "buffer_full"` when audio is being dropped
 - **`error`**: session error with a `code` (see `clients/API_GUIDE.md` for the full list)
 
-The included Python client prints `transcription`, `warning` and `error` messages; it ignores `status` and `flow_control`.
+The included Python client prints `segment`, `partial`, `final`, `warning` and `error` messages; it ignores `status` and `flow_control`.
 
 ## Web client (coming soon)
 
@@ -111,20 +116,20 @@ HTML/JavaScript client that captures real-time microphone audio.
 
 ## Example output
 
-`⚪` marks a partial transcription and `🔴` the final one.
+`⚪` marks a partial, `🟢` a confirmed segment and `🔴` the final.
 
 ```
 🔌 Connecting to ws://localhost:9001...
 ✓ Connected
-⚙️  Sending configuration: {'type': 'config', 'language': 'es', ...}
-✓ Server ready: {'type': 'ready', 'session_id': 'session-1234567890-5678', ...}
+⚙️  Sending start: {'type': 'start', 'protocol': 2, 'language': 'es'}
+✓ Server ready: {'type': 'ready', 'protocol': 2, 'session_id': 'session-1234567890-5678', ...}
 📁 Loading audio: test.wav
    Format: 1 channel(s), 16000Hz, 16bits
 📤 Sending audio in 500ms chunks...
-⚪ Hello world
-⚪ Hello world, how are you
+⚪ Hello world, how
+🟢 [0-2100 ms] Hello world, how are you
 ✓ Sent 10 chunks
-🏁 End-of-stream message sent
+🏁 Commit sent
 ⏳ Waiting for the final transcription...
 🔴 Hello world, how are you
 👋 Disconnected

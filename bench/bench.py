@@ -195,16 +195,18 @@ def _split(pcm: array.array, chunk_samples: int) -> list[array.array]:
 
 
 async def run_fogar(url: str, pcm: array.array, speech_end: float, args) -> dict:
-    """One dictation against fogar-transcriber (protocol v1: config -> audio -> end -> final)."""
+    """One dictation against fogar-transcriber (protocol 2: start -> audio -> commit -> final)."""
     import websockets  # imported here so the pure functions above need no third-party module
 
     chunk_samples = SAMPLE_RATE * args.chunk_ms // 1000
     chunks = [to_float32_bytes(c) for c in _split(pcm, chunk_samples)]
     voice_chunk = min(len(chunks) - 1, int(speech_end * SAMPLE_RATE) // chunk_samples)
-    res = {"partials": 0, "busy": 0, "buffer_full": 0, "flow_pause": 0, "errors": []}
+    res = {"partials": 0, "segments": 0, "busy": 0, "buffer_full": 0, "flow_pause": 0, "errors": []}
 
     async with websockets.connect(url, max_size=2**22, close_timeout=2) as ws:
-        cfg = {"type": "config", "language": args.language}
+        cfg = {"type": "start", "protocol": 2, "language": args.language, "partials": args.partials == "on"}
+        if args.endpointing_ms:
+            cfg["endpointing"] = {"silence_ms": args.endpointing_ms}
         if os.environ.get("TRANSCRIBER_TOKEN"):
             cfg["token"] = os.environ["TRANSCRIBER_TOKEN"]
         await ws.send(json.dumps(cfg))
@@ -228,12 +230,13 @@ async def run_fogar(url: str, pcm: array.array, speech_end: float, args) -> dict
         try:
             t_voice = await _paced(chunks, args.chunk_ms / 1000,
                                    lambda _i, c: ws.send(c), voice_chunk)
-            await ws.send(json.dumps({"type": "end"}))
+            await ws.send(json.dumps({"type": "commit"}))
             t_end = time.monotonic()
             t_final, msg = await asyncio.wait_for(final, args.final_timeout_s)
         finally:
             rx.cancel()
 
+    res.pop("finals", None)  # transcripts: only the joined text is kept
     res.update(
         text=msg.get("text", ""),
         complete=msg.get("complete", True),
@@ -249,11 +252,19 @@ async def _receive_fogar(ws, final: asyncio.Future, res: dict) -> None:
             continue
         m = json.loads(raw)
         t = m.get("type")
-        if t == "transcription" and m.get("is_final"):
+        if t == "final":
+            # With endpointing, earlier finals may close the dictation in parts: join their text.
+            res.setdefault("finals", []).append(m)
+            if m.get("reason") in ("endpointing", "silence_timeout"):
+                continue
             if not final.done():
-                final.set_result((time.monotonic(), m))
-        elif t == "transcription":
+                text = "".join(f.get("text", "") for f in res["finals"])
+                complete = all(f.get("complete", True) for f in res["finals"])
+                final.set_result((time.monotonic(), {**m, "text": text, "complete": complete}))
+        elif t == "partial":
             res["partials"] += 1
+        elif t == "segment":
+            res["segments"] += 1
         elif t == "status" and m.get("state") == "busy":
             res["busy"] += 1
         elif t == "warning" and m.get("code") == "buffer_full":
@@ -262,6 +273,60 @@ async def _receive_fogar(ws, final: asyncio.Future, res: dict) -> None:
             res["flow_pause"] += 1
         elif t == "error":
             res["errors"].append(m.get("code"))
+
+
+async def run_fogar_http(url: str, pcm: array.array, speech_end: float, args) -> dict:
+    """One dictation through POST /v1/audio/stream: a chunked body at real-time pace,
+    the transcript in the response. `url` is the server's ws:// or http:// base."""
+    return await asyncio.to_thread(_fogar_http_blocking, url, pcm, speech_end, args)
+
+
+def _fogar_http_blocking(url: str, pcm: array.array, speech_end: float, args) -> dict:
+    import http.client
+
+    u = urllib.parse.urlsplit(url)
+    secure = u.scheme in ("https", "wss")
+    conn_cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+    conn = conn_cls(u.hostname, u.port, timeout=args.final_timeout_s)
+    query = {"language": args.language}
+    if args.endpointing_ms:
+        query["endpointing_silence_ms"] = str(args.endpointing_ms)
+    headers = {"Content-Type": "audio/pcm;rate=16000;encoding=float32"}
+    if os.environ.get("TRANSCRIBER_TOKEN"):
+        headers["Authorization"] = "Bearer " + os.environ["TRANSCRIBER_TOKEN"]
+
+    chunk_samples = SAMPLE_RATE * args.chunk_ms // 1000
+    chunks = [to_float32_bytes(c) for c in _split(pcm, chunk_samples)]
+    voice_chunk = min(len(chunks) - 1, int(speech_end * SAMPLE_RATE) // chunk_samples)
+    marks = {}
+
+    def body():
+        t0 = time.monotonic()
+        for i, c in enumerate(chunks):
+            time.sleep(max(0.0, t0 + (i + 1) * args.chunk_ms / 1000 - time.monotonic()))
+            yield c
+            if i == voice_chunk:
+                marks["voice"] = time.monotonic()
+        marks["end"] = time.monotonic()   # the last chunk is out: the body ends
+
+    conn.request("POST", "/v1/audio/stream?" + urllib.parse.urlencode(query), body=body(),
+                 headers=headers, encode_chunked=True)
+    resp = conn.getresponse()
+    data = resp.read()
+    t_final = time.monotonic()
+    conn.close()
+    if resp.status != 200:
+        raise RuntimeError(f"HTTP {resp.status}")
+    msg = json.loads(data)
+    return {
+        "partials": 0,
+        "segments": len(msg.get("segments", [])),
+        "busy": 0, "buffer_full": 0, "flow_pause": 0, "errors": [],
+        "text": msg.get("text", ""),
+        "complete": msg.get("complete", True),
+        "latency_voice_ms": (t_final - marks.get("voice", t_final)) * 1000,
+        "latency_end_ms": (t_final - marks.get("end", t_final)) * 1000,
+    }
 
 
 async def run_elevenlabs(url: str, pcm: array.array, speech_end: float, args) -> dict:
@@ -417,12 +482,17 @@ def main(argv: list[str] | None = None) -> int:
                     "ElevenLabs realtime URL with --provider elevenlabs")
     ap.add_argument("--dataset", required=True, type=Path, help="directory with manifest.jsonl")
     ap.add_argument("--out", type=Path, help="write the full results here (JSON)")
-    ap.add_argument("--provider", choices=["fogar", "elevenlabs"], default="fogar")
+    ap.add_argument("--provider", choices=["fogar", "fogar-http", "elevenlabs"], default="fogar",
+                    help="fogar: WebSocket; fogar-http: POST /v1/audio/stream (same --url ws://host:port)")
     ap.add_argument("--elevenlabs-model", default="scribe_v2_realtime")
     ap.add_argument("--language", default="es")
     ap.add_argument("--chunk-ms", type=int, default=100)
     ap.add_argument("--tail-silence-ms", type=int, default=0,
-                    help="silence sent after the audio before `end` (micro left open)")
+                    help="silence sent after the audio before `commit` (micro left open)")
+    ap.add_argument("--partials", choices=["on", "off"], default="on",
+                    help="ask fogar-transcriber for partials (its default is on)")
+    ap.add_argument("--endpointing-ms", type=int, default=0,
+                    help="ask fogar-transcriber to end utterances after this much silence")
     ap.add_argument("--limit", type=int, help="only the first N dictations (quick runs)")
     ap.add_argument("--final-timeout-s", type=float, default=60.0)
     ap.add_argument("--metrics-url", help="default: /metrics on the --url host (fogar only)")
@@ -432,9 +502,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     entries = load_manifest(args.dataset)[: args.limit]
-    run = run_fogar if args.provider == "fogar" else run_elevenlabs
+    run = {"fogar": run_fogar, "fogar-http": run_fogar_http, "elevenlabs": run_elevenlabs}[args.provider]
     metrics_url = None
-    if args.provider == "fogar":
+    if args.provider in ("fogar", "fogar-http"):
         metrics_url = args.metrics_url or metrics_url_for(args.url)
 
     rows = []

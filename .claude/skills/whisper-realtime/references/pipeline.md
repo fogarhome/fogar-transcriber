@@ -1,0 +1,57 @@
+# Transcription pipeline (protocol 2)
+
+Source of truth: `src/whisper/SpeechSegmenter.h`, `src/whisper/TranscriptionPipeline.h`, `src/server/StreamingSession.h`. If this file and the code disagree, the code wins.
+
+```
+read thread ──feed()──► SpeechSegmenter (Silero VAD) ──closed chunks──► queue ──► worker thread ──► ChunkDecoder (whisper)
+                                                                                        │
+                                                                         onSegment / onPartial / onFinal / onBusy
+```
+
+Each chunk is decoded **once**. A `segment` never changes; there is no sliding window and no re-decoding of old audio.
+
+## Segmentation rules (`SpeechSegmenter::Config` defaults)
+
+- Speech if VAD probability ≥ `threshold` (`--vad-threshold`, 0.5); silence below `neg_threshold` (0.35); in between keeps the state.
+- Cut a chunk after ≥ 1000 ms of speech (`min_chunk_speech_ms_to_cut`) followed by a pause ≥ 400 ms (`pause_ms`), or after any speech followed by a pause ≥ 1500 ms (`long_pause_ms`). The cut goes in the middle of the pause.
+- Forced cut at `max_chunk_ms`: 20 s, or 10 s when partials are on (a partial never decodes more than 10 s). Cut at the least speech-like frame of the last 3 s.
+- Chunks with < 250 ms of speech are dropped (clicks, coughs). Silence before the first speech is trimmed to a 300 ms pre-roll.
+- The VAD state (Silero LSTM, hysteresis) is never reset between utterances: the stream is continuous.
+- Only `--vad-model` and `--vad-threshold` come from the server config on this path. The other `--vad-*` flags affect only `POST /v1/audio/transcriptions` (`VadGate`).
+
+## Utterance end and the `final` contract
+
+An utterance ends in exactly one of three ways; each produces one `final`:
+
+| Cause | `reason` | `complete` |
+|---|---|---|
+| Client `commit` | absent | `true` |
+| Endpointing (`start.endpointing.silence_ms` > 0, default off) | `endpointing` | `true` |
+| Safety net: 60 s without speech (`MAX_SILENCE_SEC`) | `silence_timeout` | `true` |
+
+Silence is counted from the last speech frame, and only once the utterance has had ≥ 250 ms of speech. Audio loss overrides the cause:
+
+| Failure | `reason` | `complete` |
+|---|---|---|
+| A chunk got no inference slot within `chunk_slot_timeout` (10 s) | `gpu_timeout` | `false` |
+| Whisper threw on a chunk | `decode_error` | `false` |
+| The session dropped audio (back-pressure) | `buffer_full` | `false` |
+| The global decode queue was full (`MAX_QUEUED_AUDIO_SEC`) | `queue_full` | `false` |
+
+`final.text` is the concatenation of the utterance's segments. A commit with no new audio gives an empty `final` with `complete: true`. A chunk that decodes to blank text, or to a hallucination (`isHallucination`), produces no segment. The next utterance continues on the same connection; audio after the last commit is discarded when the client closes.
+
+## Partials
+
+Provisional guess for the **open chunk only**, replaced by the next `partial` or `segment`. At most one per `partial_interval` (1 s). They never delay a chunk: they run only when the queue is empty and an inference slot is free right away, and never take the last free slot (another session's chunk may need it). A guess that is stale when it finishes (a chunk or end arrived meanwhile) is dropped.
+
+## Thread model
+
+- **Read thread** (`StreamingSession::run`): parses messages, enforces the rate limit, the per-utterance audio cap (`MAX_SESSION_SEC`) and back-pressure, and calls `feed()` / `commit()`. `feed()` runs the VAD (CPU, fast) and queues closed chunks. It never waits for inference.
+- **Worker thread** (one per `TranscriptionPipeline`): decodes queued chunks in order. Callbacks (`onSegment`, `onPartial`, `onFinal`, `onBusy`) run on this thread, without the pipeline lock and without an inference slot; an exception from a callback is logged and dropped. Chunks wait for a slot in short slices (so `stop()` is not held up) and report `onBusy(true)` / `onBusy(false)`.
+- **Watchdog thread** (per session): idle deadline (`SESSION_TIMEOUT_SEC`), auth deadline (`AUTH_TIMEOUT_SEC`, a valid `start`) and a deadline on every write or close (10 s / 2 s). It never writes, so a client that stops reading cannot stall it. Asio ignores `SO_SNDTIMEO`/`SO_RCVTIMEO`, hence the forced `shutdown()`.
+- `stop()` / the destructor discard queued audio and return within ~100 ms plus any decode in progress; they may be called from a callback. The worker stops before the model is released.
+- The next chunk's prompt is the last 200 characters of the utterance text so far.
+
+## Back-pressure
+
+`queuedAudioSeconds()` = closed chunks waiting to be decoded. At ≥ 20 s the session drops incoming audio and sends `flow_control` `pause` plus `warning` `buffer_full` (every 10 dropped chunks); below 10 s the read thread sends `resume` with the next accepted frame, and the utterance that lost audio ends with `reason: "buffer_full"`.

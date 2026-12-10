@@ -8,14 +8,14 @@ struct ServerConfig {
     unsigned short port = 9001;
     std::string cert_path;
     std::string key_path;
-    size_t max_connections = 8;
-    size_t max_connections_per_ip = 2;
-    std::string trusted_proxy_hosts;    // CSV hostnames exempt from per-IP limit (empty = off)
-    int trusted_proxy_refresh_sec = 30; // DNS re-resolution interval for trusted hosts
+    size_t max_connections = 256;           // technical cap on open sockets (file descriptors)
+    size_t max_connections_per_ip = 32;     // connections per IP that have not authenticated yet (a gateway reconnect burst fits)
+    size_t max_sessions_per_token = 64;     // WebSocket sessions per credential (the gateway is one)
+    double max_queued_audio_sec = 120.0;    // audio waiting for the GPU, all sessions; beyond it new audio is dropped
     int session_timeout_sec = 30;       // seconds before disconnecting idle sessions
     int handshake_timeout_sec = 10;     // seconds to complete TLS/HTTP-upgrade handshake before forcing the socket closed
-    int auth_timeout_sec = 10;          // seconds after the WS upgrade to send a valid "config" (0 = off)
-    int max_session_sec = 1800;         // hard cap on a WS session's duration (0 = unlimited)
+    int auth_timeout_sec = 10;          // seconds after the WS upgrade to send a valid "start" (0 = off)
+    int max_session_sec = 1800;         // cap on one utterance's audio, start to end (0 = unlimited)
 
     // Auth
     std::string auth_token;             // static token; empty = auth disabled
@@ -32,7 +32,6 @@ struct ServerConfig {
     float whisper_temperature_inc = 0.0f;   // temperature increment on repetition (0.0 disables fallback)
     float whisper_no_speech_thold = 0.3f;   // probability threshold to reject non-speech segments
     float whisper_logprob_thold = -0.7f;    // log-prob threshold to reject low-confidence segments (-1.0=disabled)
-    int flush_min_new_audio_ms = 500;       // ms of new audio required before flushLoop re-runs inference (was hardcoded 250ms)
 
     // VAD silence gating (Silero, via whisper.cpp public API)
     std::string vad_model_path = "third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin";

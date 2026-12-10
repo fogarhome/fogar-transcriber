@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-fogar-transcriber: real-time audio transcription microservice in C++17 using OpenAI Whisper (`whisper.cpp`). Clients stream raw PCM float32 audio over WebSocket (WS or WSS), receiving partial and final transcription results as JSON. It can also serve an OpenAI-compatible file endpoint, `POST /v1/audio/transcriptions`, on the same port (off by default, `ENABLE_HTTP_API=true`).
+fogar-transcriber: real-time audio transcription microservice in C++17 using OpenAI Whisper (`whisper.cpp`). Clients stream raw PCM float32 audio over WebSocket (WS or WSS, protocol 2), receiving confirmed `segment`s, provisional `partial`s and one `final` per utterance as JSON. It can also serve, on the same port and off by default (`ENABLE_HTTP_API=true`), an OpenAI-compatible file endpoint, `POST /v1/audio/transcriptions`, and a streaming upload, `POST /v1/audio/stream` (`src/server/handlers/HandleStream.h`): the same pipeline fed from a chunked body, the whole text in the response. `SessionHandler` reads the request header first and only then decides between a WebSocket session, a streamed body or a normal route. `src/server/SessionOptions.h` holds the options and pipeline construction both entries share.
 
 ## Build Commands
 
@@ -28,13 +28,13 @@ cmake --build build -j$(nproc)
 ./build/tests/unit_tests
 
 # Run a single suite / test
-./build/tests/unit_tests --gtest_filter=StreamingWhisperEngineTest.*
+./build/tests/unit_tests --gtest_filter=PipelineTest.*
 ```
 
 Tests that load a real model look for it in `third_party/whisper.cpp/models/` and `GTEST_SKIP()` when it is missing (CI downloads no models, so it skips them):
-- `ggml-small.bin` — `test_model_cache.cpp`, `test_streaming_whisper_engine.cpp`, `test_handle_transcribe.cpp`
-- `ggml-base.bin` — two real-model tests in `test_streaming_session.cpp`
-- `ggml-silero-v5.1.2.bin` (Silero VAD) — `test_vad_gate.cpp`, `test_handle_transcribe.cpp` and the VAD tests in `test_streaming_whisper_engine.cpp`
+- `ggml-small.bin` — `test_model_cache.cpp`, `test_handle_transcribe.cpp`
+- `ggml-base.bin` — real-model tests in `test_streaming_session.cpp` and `test_transcription_pipeline.cpp`
+- `ggml-silero-v5.1.2.bin` (Silero VAD) — `test_vad_gate.cpp`, `test_handle_transcribe.cpp` and the real-VAD tests in `test_speech_segmenter.cpp`, `test_streaming_session.cpp` and `test_transcription_pipeline.cpp`
 
 ## Running the Server
 
@@ -51,7 +51,7 @@ Tests that load a real model look for it in `third_party/whisper.cpp/models/` an
     --whisper-beam-size 5 --whisper-threads 4 \
     --auth-token "$(openssl rand -hex 32)" \
     --cert server.crt --key server.key \
-    --max-connections 8 --max-connections-per-ip 2 \
+    --max-sessions-per-token 64 --max-queued-audio-sec 120 \
     --vad-model third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin
 
 # Generate self-signed certs
@@ -63,12 +63,16 @@ Auth is a single static `AUTH_TOKEN` / `--auth-token`; empty disables auth. Any 
 Secure defaults (v3.0.0), all enforced in code and covered by tests:
 - Binds to `127.0.0.1` by default. On a non-loopback bind the server refuses to start without `AUTH_TOKEN` unless `ALLOW_NO_AUTH=true` / `--allow-no-auth`. A token shorter than 32 characters is always refused (`AuthManager::startupError`).
 - HTTP routes come from `server/Routes.cpp`: `/health` and `/ready` always (fogar-gateway polls `/ready`), `/metrics` unless `ENABLE_METRICS=false`, `POST /v1/audio/transcriptions` only with `ENABLE_HTTP_API=true` (it feeds client files to FFmpeg).
-- WebSocket: messages over 1 MB are rejected by Beast while reading; a valid `config` must arrive within `AUTH_TIMEOUT_SEC` (10); sessions end after `MAX_SESSION_SEC` (1800) with `SESSION_TOO_LONG`.
+- WebSocket: messages over 1 MB are rejected by Beast while reading; a valid `start` must arrive within `AUTH_TIMEOUT_SEC` (10); one utterance holds at most `MAX_SESSION_SEC` (1800) of audio, then `UTTERANCE_TOO_LONG` closes the connection.
 - Never log client-controlled values (tokens, transcripts, the `type` field): log lengths, ids or fixed text.
 
-### VAD silence gating (Silero, always on)
+### Silero VAD (always on)
 
-Runs whisper.cpp's public Silero VAD API (`whisper_vad_*`) in front of Whisper decoding, trimming silences ≥ `--vad-min-silence-ms` before inference. Implemented in `src/whisper/VadGate.h`/`.cpp` (factory: `VadGate::create()`), wired through both `StreamingWhisperEngine::setVadConfig()` (WebSocket path) and `HandleTranscribe::handle()` (HTTP path) — same `--vad-*` config applies to both. No env-var override — configure via CLI flags only (see `--vad-*` in `--help`) or `docker-compose.yml`'s `command:`. This is distinct from the per-session `vad_thold` client config and `--whisper-no-speech-thold`, which only tune Whisper's internal no-speech heuristic and are not real silence detection.
+Two uses of whisper.cpp's public Silero VAD API (`whisper_vad_*`), both needing `--vad-model`. No env-var override — configure via CLI flags only (see `--vad-*` in `--help`) or `docker-compose.yml`'s `command:`.
+- **WebSocket:** `SpeechSegmenter` runs Silero frame by frame (`SileroFrameVad`) to cut chunks at pauses. Only `--vad-threshold` is configurable; the cutting rules are fixed in `SpeechSegmenter::Config`.
+- **HTTP (`POST /v1/audio/transcriptions`):** `VadGate` (`src/whisper/VadGate.h`/`.cpp`, factory `VadGate::create()`, called from `HandleTranscribe::handle()`) trims silences ≥ `--vad-min-silence-ms` before inference. `--vad-min-speech-ms`, `--vad-min-silence-ms`, `--vad-max-speech-s`, `--vad-speech-pad-ms` and `--vad-samples-overlap` affect **only** this path (and `--vad-threshold` also applies here).
+
+This is distinct from `--whisper-no-speech-thold`, which only tunes Whisper's internal no-speech heuristic and is not real silence detection.
 
 ## Docker
 
@@ -87,20 +91,21 @@ Model files must be placed in `./models/` before starting (mounted to `/app/mode
 ### Two-tier design
 
 **Tier 1 — Transcription Engine** (`src/whisper/`)
-- `StreamingWhisperEngine`: thread-safe wrapper around the whisper.cpp C API
-- Keeps a PCM float32 buffer at 16 kHz (hard cap 30 s; incoming chunks are dropped once it holds 20 s — the high-water mark)
-- Main entry points: `processAudioChunk(const std::vector<float>&)` (returns true when the chunk was dropped) and `transcribeSlidingWindow(bool force_commit)` (returns `committed_text` + `partial_text`)
-- `ModelCache` (shared model context with TTL unload), `InferenceLimiter` (concurrent decode cap), `VadGate` (Silero)
+Pipeline: `SpeechSegmenter` → `TranscriptionPipeline` → `ChunkDecoder`.
+- `SpeechSegmenter`: cuts the 16 kHz float32 stream into chunks with Silero VAD (`FrameVad`, `SileroFrameVad`). Cuts at a pause ≥ 400 ms after ≥ 1 s of speech (or ≥ 1.5 s after any speech), and forces a cut at 20 s (10 s with partials). Ends an utterance by itself on endpointing (opt-in) or after 60 s without speech. Not thread-safe; one per session.
+- `TranscriptionPipeline`: transport-independent. `feed()` runs the segmenter and queues closed chunks, `commit()` ends the utterance. One worker thread decodes each chunk once, in order, and calls back `onSegment` / `onPartial` / `onFinal` / `onBusy`. Partials only run with the queue empty and a free inference slot. `queuedAudioSeconds()` drives back-pressure (pause above 20 s, resume below 10 s).
+- `ChunkDecoder` / `WhisperChunkDecoder`: one `whisper_full_with_state()` call per chunk, with the tail of the utterance text as prompt.
+- `ModelCache` (shared model context with TTL unload), `InferenceLimiter` (concurrent decode cap), `VadGate` (Silero, HTTP path only)
 
 **Tier 2 — WebSocket / HTTP Server** (`src/server/`)
 - `server.cpp`: entry point, parses CLI/env, runs the ASIO accept loop, spawns one thread per connection
 - `StreamingSession<Stream>`: template class handling WebSocket framing and session lifecycle
-  - Validates the token in the JSON `config` message (when auth is enabled), then buffers incoming binary audio
-  - A per-session `flushLoop` thread runs inference once ≥ `FLUSH_MIN_NEW_AUDIO_MS` (default 500 ms) of new audio has accumulated and the buffer holds ≥ 2 s (or after 400 ms of silence with unprocessed audio); it skips the cycle when the GPU is saturated
-  - Sends `{"type":"transcription","text":"...","is_final":true/false}` responses, plus `status`, `warning` and `flow_control` messages
+  - Validates `protocol: 2` and the token in the JSON `start` message (when auth is enabled), builds the pipeline, then feeds incoming binary audio to it. A protocol 1 `config` message is rejected with `PROTOCOL_UNSUPPORTED`
+  - Threads: the read thread parses messages and feeds audio (never waits for inference); the pipeline's worker thread decodes and writes `segment` / `partial` / `final` / `status`; a watchdog thread enforces the idle and auth deadlines and a 10 s deadline on every write, and never writes (a client that stops reading cannot stall it); `flow_control` resume goes out from the read thread with the next accepted frame
+  - Sends `segment`, `partial` and `final` messages, plus `status`, `warning` and `flow_control`
 - `HttpRouter` + `Routes.cpp` + `handlers/`: `/health`, `/ready`, `/metrics` (switchable), `POST /v1/audio/transcriptions` (opt-in)
 - `AuthManager`: constant-time token comparison to resist timing attacks
-- `ConnectionLimiter` + `ConnectionGuard` (RAII): enforces global and per-IP connection caps
+- `ConnectionLimiter` + `ConnectionGuard` (RAII): open-socket cap, per-IP cap on connections that have not authenticated yet (plain HTTP requests give it back once read), and per-token session cap taken on a valid `start`. The GPU is protected by `MAX_QUEUED_AUDIO_SEC` (all sessions' queued audio, `InferenceStats::queuedAudioSeconds()`), not by connections
 - `ServerConfig`: plain struct aggregating all runtime configuration
 
 ### WebSocket Protocol
@@ -108,10 +113,10 @@ Model files must be placed in `./models/` before starting (mounted to `/app/mode
 Full reference: `clients/API_GUIDE.md`.
 
 1. Client connects (WS or WSS)
-2. Client sends JSON config: `{"type":"config","language":"en","token":"TOKEN"}` (`token` only when auth is enabled; server answers `ready`)
+2. Client sends `{"type":"start","protocol":2,"language":"en","token":"TOKEN"}` (`token` only when auth is enabled; optional `partials`, `prompt`, `endpointing`; server answers `ready`)
 3. Client streams binary frames: raw PCM float32 little-endian, 16 kHz, mono (int16 is not accepted)
-4. Server replies with partial transcriptions as audio accumulates
-5. Client sends `{"type":"end"}` to signal end-of-stream → final transcription returned, then the server closes
+4. Server sends `segment` (confirmed, never changes) and, while a chunk is open, `partial` (provisional, replaced by the next `partial` or `segment`)
+5. Client sends `{"type":"commit"}` to end the utterance → last `segment` and a `final` (`text` = concatenation of the segments; `reason` absent for a commit, else `endpointing`, `silence_timeout`, `gpu_timeout`, `decode_error`, `buffer_full` or `queue_full`; `complete:false` means audio was lost). The connection stays open for the next utterance; the client ends the session by closing the WebSocket, and audio after the last commit is discarded
 
 ### Linking — important
 
