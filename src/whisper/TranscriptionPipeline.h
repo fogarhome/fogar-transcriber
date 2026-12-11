@@ -1,0 +1,131 @@
+#pragma once
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "whisper/ChunkDecoder.h"
+#include "whisper/SpeechSegmenter.h"
+
+/**
+ * @brief The one transcription pipeline: segment by VAD, decode each chunk once.
+ *
+ * Independent of the transport (WebSocket or HTTP). The caller feeds audio and
+ * ends utterances with commit(); results come back through callbacks:
+ *
+ * - onSegment: a decoded chunk of the current utterance. Never changes later.
+ * - onPartial: a guess for the open chunk only (if partials are on). The next
+ *   partial or segment replaces it. Partials never delay a chunk: they run only
+ *   when no chunk is waiting, only if an inference slot is free right away, and
+ *   at most once per partial_interval.
+ * - onFinal: the utterance is over (commit, endpointing or the silence safety
+ *   net). Its text is the concatenation of its segments. complete:false with
+ *   reason "gpu_timeout" (a chunk got no inference slot in time) or
+ *   "decode_error" (Whisper failed on a chunk) when audio was lost.
+ *
+ * Partials never delay a chunk of their own session (they run only with the
+ * queue empty) and never take the last free inference slot (another session's
+ * chunk may need it). A chunk that closes during a partial still waits for that
+ * partial's decode, bounded by the open chunk (<= max_chunk_ms of audio).
+ * - onBusy: chunks are waiting for an inference slot (true), or not anymore.
+ *
+ * One worker thread per pipeline decodes in order; whoever feeds audio never
+ * waits for inference. Callbacks run on the worker thread, without the lock and
+ * without an inference slot; an exception from a callback is logged and dropped.
+ * stop() (or the destructor) discards queued audio and returns within ~100 ms
+ * plus any decode in progress; it may be called from a callback.
+ */
+class TranscriptionPipeline {
+public:
+    struct Config {
+        bool partials = true;
+        std::chrono::milliseconds partial_interval{1000};
+        std::chrono::milliseconds chunk_slot_timeout{10000};   // a chunk waits at most this for the GPU
+        size_t prompt_chars = 200;                             // tail of the utterance text used as prompt
+    };
+
+    /// Why an utterance ended, as sent in the `final` message.
+    enum class EndReason { Commit, Endpointing, SilenceTimeout };
+
+    struct Final {
+        int utterance = 0;
+        std::string text;
+        bool complete = true;
+        std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error"
+    };
+
+    struct Callbacks {
+        std::function<void(int utterance, int index, const std::string& text, int64_t start_ms, int64_t end_ms)> onSegment;
+        std::function<void(int utterance, const std::string& text)> onPartial;
+        std::function<void(const Final&)> onFinal;
+        std::function<void(bool busy)> onBusy;
+    };
+
+    TranscriptionPipeline(std::unique_ptr<SpeechSegmenter> segmenter,
+                          std::unique_ptr<ChunkDecoder> decoder,
+                          Config config,
+                          Callbacks callbacks);
+    ~TranscriptionPipeline();
+
+    TranscriptionPipeline(const TranscriptionPipeline&) = delete;
+    TranscriptionPipeline& operator=(const TranscriptionPipeline&) = delete;
+
+    /// Feed audio (16 kHz mono float). Runs the VAD (CPU, fast) and queues closed chunks.
+    void feed(const float* samples, size_t n);
+
+    /// The client ends the current utterance. A final always follows, possibly empty.
+    void commit();
+
+    /// Seconds of closed chunks waiting to be decoded (for back-pressure).
+    double queuedAudioSeconds() const;
+
+    /// Stops the worker after the jobs already queued; idempotent.
+    void stop();
+
+private:
+    struct Job {
+        bool is_end = false;
+        int utterance = 0;
+        SpeechSegmenter::Chunk chunk;   // when !is_end
+        EndReason reason = EndReason::Commit;
+    };
+
+    void enqueue(std::vector<SpeechSegmenter::Event> events, bool commit);   // holds mutex_
+    void workerLoop();
+    void decodeChunk(const Job& job);
+    void finish(const Job& job);
+    void maybePartial(std::unique_lock<std::mutex>& lock);
+    std::string promptFor() const;
+    bool stopping();
+
+    std::unique_ptr<SpeechSegmenter> segmenter_;
+    std::unique_ptr<ChunkDecoder> decoder_;
+    Config cfg_;
+    Callbacks cb_;
+
+    mutable std::mutex mutex_;          // segmenter, queue, counters below
+    std::condition_variable cv_;
+    std::deque<Job> queue_;
+    size_t queued_samples_ = 0;
+    int feeding_utterance_ = 1;         // utterance the next audio belongs to
+    bool stopping_ = false;
+    size_t open_samples_at_last_partial_ = 0;
+    std::chrono::steady_clock::time_point last_partial_{};
+
+    // Worker-only state.
+    std::string utterance_text_;
+    int utterance_index_ = 0;           // segments sent in the current utterance
+    bool gpu_timeout_ = false;
+    bool decode_error_ = false;
+    bool busy_ = false;
+
+    std::mutex join_mutex_;             // two threads calling stop() at once
+    std::thread worker_;
+};
