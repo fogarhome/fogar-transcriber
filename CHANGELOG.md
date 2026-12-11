@@ -1,3 +1,10 @@
+## [3.2.0](https://github.com/fogarhome/fogar-transcriber/compare/v3.1.1...v3.2.0) (2026-12-11)
+
+### Features
+
+* **whisper:** streaming speech segmenter on Silero VAD ([#105](https://github.com/fogarhome/fogar-transcriber/issues/105)) [skip ci] ([c2d89f0](https://github.com/fogarhome/fogar-transcriber/commit/c2d89f0f89d27d9a5ab70c76ad0c0cc9e14173e2))
+* **whisper:** transcription pipeline that decodes each chunk once ([#106](https://github.com/fogarhome/fogar-transcriber/issues/106)) ([866670f](https://github.com/fogarhome/fogar-transcriber/commit/866670f6f45bd99ebdc3b5065a785296cce87aca))
+
 ## [3.1.1](https://github.com/fogarhome/fogar-transcriber/compare/v3.1.0...v3.1.1) (2026-12-10)
 
 ### Bug Fixes
