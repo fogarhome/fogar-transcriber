@@ -1,3 +1,13 @@
+## [4.0.0](https://github.com/fogarhome/fogar-transcriber/compare/v3.2.0...v4.0.0) (2026-12-11)
+
+### ⚠ BREAKING CHANGES
+
+* WebSocket protocol 2 on the one transcription pipeline ([#107](https://github.com/fogarhome/fogar-transcriber/issues/107))
+
+### Features
+
+* WebSocket protocol 2 on the one transcription pipeline ([#107](https://github.com/fogarhome/fogar-transcriber/issues/107)) ([efe2435](https://github.com/fogarhome/fogar-transcriber/commit/efe2435d1594b33822bb82f777ddcfcc0ac345ec))
+
 ## [3.2.0](https://github.com/fogarhome/fogar-transcriber/compare/v3.1.1...v3.2.0) (2026-12-11)
 
 ### Features
