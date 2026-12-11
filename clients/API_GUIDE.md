@@ -2,6 +2,8 @@
 
 The server exposes a WebSocket endpoint that receives streaming audio and returns real-time transcriptions. The same port also serves HTTP (`/health`, `/ready`, `/metrics`, and the OpenAI-compatible `POST /v1/audio/transcriptions` when enabled; see the [README](../README.md#http-endpoints)). The server listens on `127.0.0.1` by default and is meant to sit behind fogar-gateway.
 
+This guide describes **WebSocket protocol 2**. Protocol 1 (`config` / `end` / `transcription`) is no longer supported.
+
 ---
 
 ## Connection
@@ -23,6 +25,14 @@ For TLS with a self-signed certificate, the client must either disable certifica
 
 ---
 
+## How it works
+
+Audio is cut into chunks at pauses by Silero VAD (a pause of ≥ 400 ms after ≥ 1 s of speech; a chunk is also forced at 20 s, or at 10 s when partials are on). Each chunk is decoded **once** with Whisper and sent as a `segment` that never changes. While a chunk is still open, the server may send a `partial`: a provisional guess for that open chunk only.
+
+An **utterance** is everything between two ends. It ends when the client sends `commit`, when endpointing fires (opt-in), or when the 60 s silence safety net fires. Every utterance ends with exactly one `final`. The connection stays open: the next audio starts a new utterance (numbered from 1 within the session).
+
+---
+
 ## Session flow
 
 ```
@@ -30,47 +40,61 @@ Client                           Server
   │                                 │
   │──── WebSocket connect ─────────►│
   │                                 │
-  │──── JSON: config ──────────────►│  (required before anything else)
+  │──── JSON: start ───────────────►│  (required before anything else)
   │◄─── JSON: ready ────────────────│
   │                                 │
   │──── Binary: audio chunk ───────►│
   │──── Binary: audio chunk ───────►│
-  │◄─── JSON: transcription ────────│  (partial, is_final: false)
+  │◄─── JSON: partial ──────────────│  (guess for the open chunk)
   │──── Binary: audio chunk ───────►│
+  │◄─── JSON: segment ──────────────│  (confirmed, never changes)
   │──── Binary: audio chunk ───────►│
-  │◄─── JSON: transcription ────────│  (partial, is_final: false)
+  │◄─── JSON: partial ──────────────│
   │                                 │
-  │──── JSON: end ─────────────────►│
-  │◄─── JSON: transcription ────────│  (final, is_final: true)
-  │◄─── WebSocket close ────────────│
+  │──── JSON: commit ──────────────►│  (end of utterance 1)
+  │◄─── JSON: segment ──────────────│  (the last chunk)
+  │◄─── JSON: final ────────────────│
+  │                                 │
+  │──── Binary: audio chunk ───────►│  (utterance 2 starts)
+  │            ...                  │
+  │──── WebSocket close ───────────►│  (audio after the last commit is discarded)
 ```
 
 ---
 
 ## Client → server messages
 
-### 1. `config` — initial configuration (required)
+### 1. `start` — open the session (required)
 
-Must be the **first message** of the session. The server does not accept audio until it has received it.
+Must be the **first message** of the session. The server does not accept audio until it has received it. A second `start` is rejected with `ALREADY_STARTED`.
 
 ```json
 {
-  "type": "config",
+  "type": "start",
+  "protocol": 2,
+  "token": "YOUR_TOKEN",
   "language": "es",
-  "token": "YOUR_TOKEN"
+  "partials": true,
+  "prompt": "Names: Sito, Fogar",
+  "endpointing": {"silence_ms": 1200}
 }
 ```
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `type` | string | yes | Always `"config"` |
-| `language` | string | no | ISO 639-1 language code. Default: `"es"`. Use `"auto"` for automatic detection |
+| `type` | string | yes | Always `"start"` |
+| `protocol` | integer | yes | Must be `2`. Anything else is rejected with `PROTOCOL_UNSUPPORTED` and the connection closes |
 | `token` | string | only if the server has auth enabled | Static authentication token (`AUTH_TOKEN`) |
-| `vad_thold` | number | no | Per-session override of Whisper's no-speech threshold `[0.0–1.0]`. `0.0` (default) keeps the server's `--whisper-no-speech-thold`. Silero VAD silence gating is separate and always on (server-side `--vad-*` flags) |
+| `language` | string | no | ISO 639-1 language code. Default: `"es"`. Use `"auto"` for automatic detection. An unknown code gives `INVALID_CONFIG` |
+| `partials` | bool | no | Default `true`. With `false` no `partial` messages are sent and chunks may grow up to 20 s |
+| `prompt` | string | no | At most 1000 bytes. Appended to the server's initial prompt (`--whisper-initial-prompt`) to guide vocabulary |
+| `endpointing` | object | no | `{"silence_ms": N}` with `N` an integer in `200`–`10000`. When set, the server ends the utterance by itself after `N` ms without speech (after the utterance had some speech). Off by default: only the client ends utterances |
 
 **Supported languages** (selection): `"es"`, `"en"`, `"fr"`, `"de"`, `"it"`, `"pt"`, `"zh"`, `"ja"`, `"ko"`, `"ru"`, `"auto"` (any code supported by Whisper).
 
-**Expected response:** a `ready` message (see the server messages section).
+**Expected response:** a `ready` message, or an `error` (see below).
+
+A protocol 1 client that sends `{"type":"config", ...}` gets `PROTOCOL_UNSUPPORTED` and the connection closes.
 
 ---
 
@@ -86,11 +110,16 @@ After receiving `ready`, send the audio data as **binary WebSocket frames** (not
 
 **Recommended chunk size:** 100–500 ms of audio (1,600–8,000 samples = 6,400–32,000 bytes).
 
-Limits: any message (binary or text) larger than **1 MB**, or sustained input above roughly **200 KB/s**, closes the connection. A valid `config` must arrive within **10 s** of connecting (`AUTH_TIMEOUT_SEC`), and a session lasts at most **30 min** (`MAX_SESSION_SEC`, error `SESSION_TOO_LONG`). A frame smaller than 4 bytes, or whose size is not a multiple of 4, is ignored.
+Limits:
+- Any message (binary or text) larger than **1 MB**, or sustained input above roughly **200 KB/s**, closes the connection.
+- A valid `start` must arrive within **10 s** of connecting (`AUTH_TIMEOUT_SEC`).
+- A connection with no message at all for **30 s** (`SESSION_TIMEOUT_SEC`) is closed.
+- One utterance may hold at most **30 min** of audio (`MAX_SESSION_SEC`, default 1800 s): beyond that the server sends `UTTERANCE_TOO_LONG` and closes. `commit` resets the count.
+- A frame smaller than 4 bytes, or whose size is not a multiple of 4, is ignored.
 
-The server keeps an audio buffer of at most **30 seconds**. A **high-water mark** at **20 seconds** protects it: once the buffer holds that much, new incoming chunks are dropped and the server sends a `flow_control` message with `action: "pause"` and `warning` messages with `code: "buffer_full"` (see below). Chunks are dropped whenever the buffer is at the high-water mark; a `flow_control` message with `action: "resume"` is sent once inference drains the buffer below 10 seconds.
+**Back-pressure.** Closed chunks wait in a decode queue. When it holds more than **20 s** of audio, new incoming audio is dropped and the server sends `flow_control` with `action: "pause"` and `warning` messages with `code: "buffer_full"`. Once the queue is below **10 s**, the next audio frame the client sends is accepted and the server sends `flow_control` with `action: "resume"`. The utterance that lost audio ends with `complete: false` and `reason: "buffer_full"`. The queue counts only chunks waiting for the GPU, not the chunk being decoded or the one still open. A client that stays near real time never gets there.
 
-Partial transcriptions are produced automatically once at least `--flush-min-new-audio-ms` (default **500 ms**) of new audio has accumulated, or after 400 ms of silence with unprocessed audio. No inference runs until the buffer holds 2 seconds.
+**Silence.** If an utterance has had speech and then 60 s pass without any (`MAX_SILENCE_SEC`), the server closes it on its own with `reason: "silence_timeout"`, keeping what was said. Keep sending audio while you wait: a silent connection is closed by the 30 s idle timeout above.
 
 **Converting from int16 (standard PCM):**
 ```python
@@ -110,15 +139,15 @@ const bytes = float32Array.buffer;
 
 ---
 
-### 3. `end` — end of stream
-
-Tells the server there is no more audio. The server returns the final transcription of the whole buffer and closes the connection.
+### 3. `commit` — end the current utterance
 
 ```json
-{
-  "type": "end"
-}
+{"type": "commit"}
 ```
+
+Closes the open chunk, decodes it, and sends its `segment` (if it holds speech) followed by the `final`. A commit with no new audio still gets a `final`, with empty `text` and `complete: true`. The connection stays open for the next utterance.
+
+There is no "end of session" message: the client ends the session by closing the WebSocket. Audio sent after the last `commit` is discarded, so always `commit` before closing and wait for the `final`.
 
 ---
 
@@ -126,51 +155,82 @@ Tells the server there is no more audio. The server returns the final transcript
 
 All server messages are JSON **text WebSocket frames**.
 
-### `ready` — session configured
-
-Response to the `config` message when everything is correct.
+### `ready` — session started
 
 ```json
 {
   "type": "ready",
-  "protocol_version": 1,
+  "protocol": 2,
   "session_id": "session-1709123456789-4821",
   "config": {
     "language": "es",
     "sample_rate": 16000,
-    "beam_size": 1
+    "partials": true,
+    "beam_size": 1,
+    "endpointing": {"silence_ms": 1200}
   }
 }
 ```
 
-`protocol_version` identifies the WebSocket protocol version. It will be incremented if incompatible changes are introduced; clients can use it to negotiate compatibility.
+`config` echoes the active settings; `endpointing` is `null` when it is off.
 
 ---
 
-### `transcription` — transcription result
+### `segment` — confirmed text
 
 ```json
-{
-  "type": "transcription",
-  "text": "Hello, this is a transcription test.",
-  "is_final": false
-}
+{"type": "segment", "utterance": 1, "index": 0, "text": " Hello, this is a test.", "start_ms": 0, "end_ms": 3200}
 ```
 
 | Field | Type | Description |
 |---|---|---|
-| `text` | string | Text transcribed so far (cumulative) |
-| `is_final` | bool | `false` = partial (more audio may follow). `true` = definitive result after `end` |
-| `complete` | bool | Only on a final message, and only when `false`: the final decode could not get an inference slot within 3 s, so `text` is whatever was already committed |
-| `reason` | string | Present with `complete: false`; currently `"gpu_saturated_timeout"` |
+| `utterance` | integer | Utterance number, from 1 |
+| `index` | integer | Position of this segment in the utterance, from 0 |
+| `text` | string | Decoded text of one chunk. **Never changes** afterwards. May start with a space |
+| `start_ms`, `end_ms` | integer | Position of the chunk, relative to the start of the utterance |
 
-The text of partial transcriptions **includes all the audio processed up to that point**, not just the latest chunk.
+A chunk that decodes to nothing (or to a recognised Whisper hallucination) produces no segment.
+
+---
+
+### `partial` — provisional guess
+
+```json
+{"type": "partial", "utterance": 1, "text": " Hello, this"}
+```
+
+A guess for the **open chunk only**, not for the whole utterance. The next `partial` or `segment` replaces it. Partials are sent at most about once per second, never delay a chunk, and are skipped when no inference slot is free. Not sent when `partials` is `false`.
+
+---
+
+### `final` — end of an utterance
+
+```json
+{"type": "final", "utterance": 1, "text": " Hello, this is a test. Goodbye.", "complete": true}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `text` | string | The concatenation of the utterance's segments |
+| `complete` | bool | `false` when audio was lost (see `reason`) |
+| `reason` | string | Why the utterance ended or failed. Absent for a client `commit` |
+
+`reason` values:
+
+| `reason` | `complete` | Meaning |
+|---|---|---|
+| *(absent)* | `true` | The client sent `commit` |
+| `endpointing` | `true` | Endpointing fired (`start.endpointing`) |
+| `silence_timeout` | `true` | 60 s without speech (`MAX_SILENCE_SEC`) |
+| `gpu_timeout` | `false` | A chunk got no inference slot within the wait limit and was dropped |
+| `decode_error` | `false` | Whisper failed on a chunk |
+| `buffer_full` | `false` | Audio was dropped by back-pressure (see `flow_control`) |
 
 ---
 
 ### `status` — inference capacity
 
-Sent when this session's inference cycles start or stop being skipped because every inference slot is busy.
+Sent when this session's chunks are waiting for a free inference slot.
 
 ```json
 {"type": "status", "state": "busy", "reason": "gpu_saturated"}
@@ -180,17 +240,17 @@ Sent when this session's inference cycles start or stop being skipped because ev
 {"type": "status", "state": "ok"}
 ```
 
-`busy` is sent once when the condition starts; `ok` once when it clears. While busy, audio keeps being buffered and partials are delayed.
+`busy` is sent once when the wait starts; `ok` once when a slot frees up. While busy, audio keeps being queued and segments are delayed.
 
 ---
 
-### `flow_control` — buffer back-pressure
+### `flow_control` — back-pressure
 
 ```json
 {"type": "flow_control", "action": "pause"}
 ```
 
-`pause` is sent when the buffer reaches the 20 s high-water mark and the server starts dropping incoming audio; `resume` is sent once the buffer drains below the 10 s low-water mark. It is informational — the server keeps dropping audio at the high-water mark whether or not the client honors it.
+`pause` is sent when more than 20 s of audio waits to be decoded and the server starts dropping incoming audio; `resume` is sent with the first audio frame accepted after the queue falls below 10 s. It is informational — the server keeps dropping audio while over the limit whether or not the client honors it.
 
 ---
 
@@ -201,13 +261,13 @@ Sent when this session's inference cycles start or stop being skipped because ev
   "type": "warning",
   "code": "buffer_full",
   "dropped_chunks": 10,
-  "message": "Audio buffer full, dropping incoming audio"
+  "message": "Decode queue full, dropping incoming audio"
 }
 ```
 
 | `code` | When it happens |
 |---|---|
-| `buffer_full` | The audio buffer is at the 20 s high-water mark and incoming chunks are being dropped. Sent every 10 dropped chunks while saturated, and once more when the episode ends if the last count was not a multiple of 10. `dropped_chunks` counts the current episode and resets afterwards |
+| `buffer_full` | The decode queue is over the 20 s limit and incoming chunks are being dropped. Sent every 10 dropped chunks while saturated, and once more when the episode ends if the last count was not a multiple of 10. `dropped_chunks` counts the current episode and resets afterwards |
 
 ---
 
@@ -221,19 +281,22 @@ Sent when this session's inference cycles start or stop being skipped because ev
 }
 ```
 
-| `code` | When it happens |
-|---|---|
-| `AUTH_REQUIRED` | A token is required but was missing or not a string |
-| `AUTH_FAILED` | The token is wrong |
-| `NOT_CONFIGURED` | Audio or `end` (or any other message) was sent before `config` |
-| `INVALID_MESSAGE` | JSON without a string `type` field |
-| `UNKNOWN_TYPE` | `type` field with an unknown value |
-| `PARSE_ERROR` | The text received is not valid JSON |
-| `AUDIO_ERROR` | Error while processing an audio frame |
-| `CONFIG_ERROR` | Error while initializing the engine (e.g. model not found) |
-| `SESSION_TOO_LONG` | The session reached `MAX_SESSION_SEC` (default 1800 s) |
+| `code` | Closes | When it happens |
+|---|---|---|
+| `PROTOCOL_UNSUPPORTED` | yes | `start` without `"protocol": 2`, or a protocol 1 `config` message |
+| `AUTH_REQUIRED` | yes | A token is required but was missing or not a string |
+| `AUTH_FAILED` | yes | The token is wrong |
+| `NOT_STARTED` | no | Audio, `commit` (or any other message) was sent before `start` |
+| `ALREADY_STARTED` | no | A second `start` |
+| `INVALID_CONFIG` | no | A `start` field has the wrong type or value (`language`, `partials`, `prompt`, `endpointing`). The client may send `start` again |
+| `INVALID_MESSAGE` | no | JSON without a string `type` field |
+| `UNKNOWN_TYPE` | no | `type` field with an unknown value |
+| `PARSE_ERROR` | no | The text received is not valid JSON |
+| `AUDIO_ERROR` | no | Error while processing an audio frame |
+| `CONFIG_ERROR` | yes | Error while initializing the engine (e.g. model not found) |
+| `UTTERANCE_TOO_LONG` | yes | One utterance reached `MAX_SESSION_SEC` (default 1800 s) of audio |
 
-After an authentication error (`AUTH_REQUIRED`, `AUTH_FAILED`) or `SESSION_TOO_LONG` the server closes the connection immediately.
+Exceeding the 1 MB message limit or the input rate limit closes the connection without an `error` message. So do 20 invalid messages before `start`, more than 256 pending utterances (commits whose finals the client never reads), and a client that stops reading: a message that cannot be written within 10 s ends the session.
 
 ---
 
@@ -247,11 +310,11 @@ import numpy as np
 
 async def transcribe(audio_float32: np.ndarray, server="ws://localhost:8003", token=None):
     async with websockets.connect(server) as ws:
-        # 1. Configure the session
-        config = {"type": "config", "language": "es"}
+        # 1. Start the session
+        start = {"type": "start", "protocol": 2, "language": "es"}
         if token:
-            config["token"] = token
-        await ws.send(json.dumps(config))
+            start["token"] = token
+        await ws.send(json.dumps(start))
 
         # 2. Wait for ready
         msg = json.loads(await ws.recv())
@@ -263,21 +326,23 @@ async def transcribe(audio_float32: np.ndarray, server="ws://localhost:8003", to
             chunk = audio_float32[i:i + chunk_size]
             await ws.send(chunk.tobytes())
 
-            # Collect partial transcriptions if any arrive
+            # Print segments and partials if any arrive
             try:
                 resp = await asyncio.wait_for(ws.recv(), timeout=0.01)
                 print(json.loads(resp))
             except asyncio.TimeoutError:
                 pass
 
-        # 4. Signal the end
-        await ws.send(json.dumps({"type": "end"}))
+        # 4. End the utterance
+        await ws.send(json.dumps({"type": "commit"}))
 
-        # 5. Receive the final transcription (skip any late partials/status)
+        # 5. Wait for the final (skip late segments, partials and status)
         while True:
-            final = json.loads(await ws.recv())
-            if final["type"] == "transcription" and final["is_final"]:
-                return final["text"]
+            msg = json.loads(await ws.recv())
+            if msg["type"] == "final":
+                return msg["text"]
+            if msg["type"] == "error":
+                raise RuntimeError(f"{msg['code']}: {msg['message']}")
 ```
 
 ---
@@ -292,33 +357,39 @@ async function transcribe(audioFloat32, serverUrl = 'ws://localhost:8003', token
     const ws = new WebSocket(serverUrl);
 
     ws.on('open', () => {
-      // 1. Configure the session
-      const config = { type: 'config', language: 'es' };
-      if (token) config.token = token;
-      ws.send(JSON.stringify(config));
+      // 1. Start the session
+      const start = { type: 'start', protocol: 2, language: 'es' };
+      if (token) start.token = token;
+      ws.send(JSON.stringify(start));
     });
 
-    let configured = false;
+    let started = false;
 
     ws.on('message', (data) => {
       const msg = JSON.parse(data);
 
-      if (msg.type === 'ready' && !configured) {
-        configured = true;
+      if (msg.type === 'ready' && !started) {
+        started = true;
 
-        // 3. Send audio in 500 ms chunks (8000 samples)
+        // 2. Send audio in 500 ms chunks (8000 samples)
         const chunkSize = 8000;
         for (let i = 0; i < audioFloat32.length; i += chunkSize) {
           const chunk = audioFloat32.slice(i, i + chunkSize);
           ws.send(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
         }
 
-        // 4. Signal the end
-        ws.send(JSON.stringify({ type: 'end' }));
+        // 3. End the utterance
+        ws.send(JSON.stringify({ type: 'commit' }));
 
-      } else if (msg.type === 'transcription') {
-        if (msg.is_final) resolve(msg.text);
-        else console.log('Partial:', msg.text);
+      } else if (msg.type === 'segment') {
+        console.log('Segment:', msg.text);
+
+      } else if (msg.type === 'partial') {
+        console.log('Partial:', msg.text);
+
+      } else if (msg.type === 'final') {
+        ws.close();
+        resolve(msg.text);
 
       } else if (msg.type === 'error') {
         reject(new Error(`${msg.code}: ${msg.message}`));
@@ -361,6 +432,9 @@ python clients/test_client.py --mic --url ws://localhost:8003
 
 # With authentication
 python clients/test_client.py --file audio.wav --token MY_TOKEN
+
+# Without partials, ending utterances after 1.2 s of silence
+python clients/test_client.py --file audio.wav --partials off --endpointing-ms 1200
 
 # Synthetic audio (to test without real audio)
 python clients/test_client.py --generate silence --duration 5

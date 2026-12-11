@@ -195,16 +195,18 @@ def _split(pcm: array.array, chunk_samples: int) -> list[array.array]:
 
 
 async def run_fogar(url: str, pcm: array.array, speech_end: float, args) -> dict:
-    """One dictation against fogar-transcriber (protocol v1: config -> audio -> end -> final)."""
+    """One dictation against fogar-transcriber (protocol 2: start -> audio -> commit -> final)."""
     import websockets  # imported here so the pure functions above need no third-party module
 
     chunk_samples = SAMPLE_RATE * args.chunk_ms // 1000
     chunks = [to_float32_bytes(c) for c in _split(pcm, chunk_samples)]
     voice_chunk = min(len(chunks) - 1, int(speech_end * SAMPLE_RATE) // chunk_samples)
-    res = {"partials": 0, "busy": 0, "buffer_full": 0, "flow_pause": 0, "errors": []}
+    res = {"partials": 0, "segments": 0, "busy": 0, "buffer_full": 0, "flow_pause": 0, "errors": []}
 
     async with websockets.connect(url, max_size=2**22, close_timeout=2) as ws:
-        cfg = {"type": "config", "language": args.language}
+        cfg = {"type": "start", "protocol": 2, "language": args.language, "partials": args.partials == "on"}
+        if args.endpointing_ms:
+            cfg["endpointing"] = {"silence_ms": args.endpointing_ms}
         if os.environ.get("TRANSCRIBER_TOKEN"):
             cfg["token"] = os.environ["TRANSCRIBER_TOKEN"]
         await ws.send(json.dumps(cfg))
@@ -228,12 +230,13 @@ async def run_fogar(url: str, pcm: array.array, speech_end: float, args) -> dict
         try:
             t_voice = await _paced(chunks, args.chunk_ms / 1000,
                                    lambda _i, c: ws.send(c), voice_chunk)
-            await ws.send(json.dumps({"type": "end"}))
+            await ws.send(json.dumps({"type": "commit"}))
             t_end = time.monotonic()
             t_final, msg = await asyncio.wait_for(final, args.final_timeout_s)
         finally:
             rx.cancel()
 
+    res.pop("finals", None)  # transcripts: only the joined text is kept
     res.update(
         text=msg.get("text", ""),
         complete=msg.get("complete", True),
@@ -249,11 +252,19 @@ async def _receive_fogar(ws, final: asyncio.Future, res: dict) -> None:
             continue
         m = json.loads(raw)
         t = m.get("type")
-        if t == "transcription" and m.get("is_final"):
+        if t == "final":
+            # With endpointing, earlier finals may close the dictation in parts: join their text.
+            res.setdefault("finals", []).append(m)
+            if m.get("reason") in ("endpointing", "silence_timeout"):
+                continue
             if not final.done():
-                final.set_result((time.monotonic(), m))
-        elif t == "transcription":
+                text = "".join(f.get("text", "") for f in res["finals"])
+                complete = all(f.get("complete", True) for f in res["finals"])
+                final.set_result((time.monotonic(), {**m, "text": text, "complete": complete}))
+        elif t == "partial":
             res["partials"] += 1
+        elif t == "segment":
+            res["segments"] += 1
         elif t == "status" and m.get("state") == "busy":
             res["busy"] += 1
         elif t == "warning" and m.get("code") == "buffer_full":
@@ -422,7 +433,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--language", default="es")
     ap.add_argument("--chunk-ms", type=int, default=100)
     ap.add_argument("--tail-silence-ms", type=int, default=0,
-                    help="silence sent after the audio before `end` (micro left open)")
+                    help="silence sent after the audio before `commit` (micro left open)")
+    ap.add_argument("--partials", choices=["on", "off"], default="on",
+                    help="ask fogar-transcriber for partials (its default is on)")
+    ap.add_argument("--endpointing-ms", type=int, default=0,
+                    help="ask fogar-transcriber to end utterances after this much silence")
     ap.add_argument("--limit", type=int, help="only the first N dictations (quick runs)")
     ap.add_argument("--final-timeout-s", type=float, default=60.0)
     ap.add_argument("--metrics-url", help="default: /metrics on the --url host (fogar only)")

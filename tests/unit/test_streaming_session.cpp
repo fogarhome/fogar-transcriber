@@ -6,22 +6,22 @@
 #include <nlohmann/json.hpp>
 #include "server/StreamingSession.h"
 #include "server/AuthManager.h"
+#include "server/ServerConfig.h"
 #include "server/SessionTracker.h"
 #include "whisper/ModelCache.h"
 #include "whisper/InferenceLimiter.h"
-#include <thread>
-#include <memory>
 #include <atomic>
+#include <chrono>
 #include <cstring>
-#include <future>
-#include <fstream>
 #include <filesystem>
+#include <fstream>
+#include <future>
+#include <iterator>
+#include <memory>
+#include <random>
+#include <thread>
 
-static std::vector<unsigned char> toBytes(const std::vector<float>& samples) {
-    std::vector<unsigned char> bytes(samples.size() * sizeof(float));
-    std::memcpy(bytes.data(), samples.data(), bytes.size());
-    return bytes;
-}
+using namespace std::chrono_literals;
 
 namespace beast = boost::beast;
 namespace http = beast::http;
@@ -30,456 +30,30 @@ namespace net = boost::asio;
 using tcp = boost::asio::ip::tcp;
 using json = nlohmann::json;
 
-class WsTestClient {
-public:
-    WsTestClient(net::io_context& ioc, uint16_t port)
-        : resolver_(ioc), ws_(ioc) 
-    {
-        auto const results = resolver_.resolve("127.0.0.1", std::to_string(port));
-        net::connect(ws_.next_layer(), results.begin(), results.end());
-        ws_.set_option(websocket::stream_base::decorator(
-            [](websocket::request_type& req)
-            {
-                req.set(http::field::user_agent, "WsTestClient");
-            }));
-        ws_.handshake("127.0.0.1:" + std::to_string(port), "/");
-    }
+namespace {
 
-    void sendJson(const json& msg) {
-        ws_.text(true);
-        ws_.write(net::buffer(msg.dump()));
-    }
+const std::string kModels = std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/models/";
+const std::string kStubModel = kModels + "for-tests-ggml-tiny.bin";   // zero tensors: protocol tests only
+const std::string kBaseModel = kModels + "ggml-base.bin";
+const std::string kVadModel = kModels + "ggml-silero-v5.1.2.bin";
+const std::string kJfk = std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/samples/jfk.wav";
 
-    void sendText(const std::string& raw) {
-        ws_.text(true);
-        ws_.write(net::buffer(raw));
-    }
-
-    void sendBinary(const std::vector<unsigned char>& data) {
-        ws_.binary(true);
-        ws_.write(net::buffer(data));
-    }
-
-    json recvJson() {
-        beast::flat_buffer buffer;
-        ws_.read(buffer);
-        std::string s(boost::asio::buffers_begin(buffer.data()), boost::asio::buffers_end(buffer.data()));
-        return json::parse(s);
-    }
-
-    void close() {
-        boost::system::error_code ec;
-        ws_.close(websocket::close_code::normal, ec);
-    }
-
-    ~WsTestClient() {
-        if (ws_.is_open()) {
-            close();
-        }
-    }
-
-private:
-    tcp::resolver resolver_;
-    websocket::stream<tcp::socket> ws_;
-};
-
-class StreamingSessionTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-        InferenceLimiter::instance().setMaxConcurrency(1);
-        ModelCache::instance().configure(60);
-    }
-
-    static void TearDownTestSuite() {
-        ModelCache::instance().forceUnload();
-    }
-
-
-    void TearDown() override {
-        // Stop acceptor and IO context
-        if (acceptor_ && acceptor_->is_open()) {
-            boost::system::error_code ec;
-            acceptor_->close(ec);
-        }
-        ioc_.stop();
-        if (server_thread_.joinable()) {
-            server_thread_.join();
-        }
-        for (auto& t : session_threads_) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-    // model_path_override: empty string (the default) uses the fast structural-only
-    // stub model (for-tests-ggml-tiny.bin, zero real tensors — fine for every test
-    // that only checks protocol/session behavior). Tests that need Whisper to
-    // actually produce non-empty segments (e.g. real buffer draining via committed
-    // text) must pass a real model path explicitly.
-    uint16_t startServer(bool require_auth = false, int session_timeout_sec = 30,
-                          const std::string& model_path_override = "") {
-        tcp::endpoint endpoint(net::ip::make_address("127.0.0.1"), 0);
-        acceptor_ = std::make_unique<tcp::acceptor>(ioc_, endpoint);
-        uint16_t port = acceptor_->local_endpoint().port();
-
-        auto auth_manager = std::make_shared<AuthManager>(require_auth ? "valid-token" : "");
-
-        doAccept(auth_manager, session_timeout_sec, model_path_override);
-
-        server_thread_ = std::thread([this]() { ioc_.run(); });
-        return port;
-    }
-
-    void doAccept(std::shared_ptr<AuthManager> auth_manager, int session_timeout_sec = 30,
-                  const std::string& model_path_override = "") {
-        acceptor_->async_accept(
-            [this, auth_manager, session_timeout_sec, model_path_override](boost::system::error_code ec, tcp::socket socket) {
-                if (!ec) {
-                    session_threads_.emplace_back(
-                        [this, s = std::move(socket), auth_manager, session_timeout_sec, model_path_override]() mutable {
-                            try {
-                                boost::beast::flat_buffer buffer;
-                                boost::beast::http::request<boost::beast::http::string_body> req;
-                                boost::beast::http::read(s, buffer, req);
-
-                                std::string model_path = !model_path_override.empty()
-                                    ? model_path_override
-                                    : std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/models/for-tests-ggml-tiny.bin";
-
-                                websocket::stream<tcp::socket> ws(std::move(s));
-                                auto session = std::make_shared<StreamingSession<websocket::stream<tcp::socket>>>(
-                                    std::move(ws),
-                                    model_path,
-                                    auth_manager,
-                                    5, 4, "", session_timeout_sec, 0.2f, 0.2f, 0.3f, -1.0f
-                                );
-                                session->setAuthTimeout(auth_timeout_sec_);
-                                session->setMaxSessionDuration(max_session_sec_);
-                                session->run(req);
-                            } catch (...) {}
-                        });
-                    doAccept(auth_manager, session_timeout_sec, model_path_override);
-                }
-            });
-    }
-
-    WsTestClient connect(uint16_t port) {
-        return WsTestClient(client_ioc_, port);
-    }
-
-    // WsTestClient is neither copyable nor movable (its destructor's
-    // is_open()/close() aren't safe to run against a moved-from Beast
-    // stream). Construct it in place inside the shared_ptr — no
-    // intermediate moved-from object is ever created — for tests that
-    // need to hand the client to a background thread.
-    std::shared_ptr<WsTestClient> connectShared(uint16_t port) {
-        return std::make_shared<WsTestClient>(client_ioc_, port);
-    }
-
-    // True if the server ends the connection within `limit` (any error/EOF on read).
-    static bool serverClosesWithin(const std::shared_ptr<WsTestClient>& client,
-                                   std::chrono::seconds limit) {
-        auto done = std::make_shared<std::promise<void>>();
-        auto done_future = done->get_future();
-        std::thread([client, done]() {
-            try { for (;;) client->recvJson(); } catch (...) {}
-            done->set_value();
-        }).detach();
-        return done_future.wait_for(limit) == std::future_status::ready;
-    }
-
-    int auth_timeout_sec_ = 0; // set before startServer(); 0 = off, as in the older tests
-    int max_session_sec_ = 0;  // same
-
-private:
-    net::io_context ioc_;
-    net::io_context client_ioc_;
-    std::unique_ptr<tcp::acceptor> acceptor_;
-    std::thread server_thread_;
-    std::vector<std::thread> session_threads_;
-};
-
-TEST_F(StreamingSessionTest, BinaryBeforeConfigReturnsError) {
-    auto port = startServer(false);
-    auto client = connect(port);
-    std::vector<unsigned char> someBytes = {1, 2, 3, 4, 1, 2, 3, 4}; // At least one float
-    client.sendBinary(someBytes);
-    auto msg = client.recvJson();
-    EXPECT_EQ(msg["type"], "error");
-    EXPECT_EQ(msg["code"], "NOT_CONFIGURED");
+std::vector<unsigned char> toBytes(const std::vector<float>& samples) {
+    std::vector<unsigned char> bytes(samples.size() * sizeof(float));
+    std::memcpy(bytes.data(), samples.data(), bytes.size());
+    return bytes;
 }
 
-TEST_F(StreamingSessionTest, ConfigWithoutTokenWhenAuthActive) {
-    auto port = startServer(true);
-    auto client = connect(port);
-    client.sendJson({{"type", "config"}, {"language", "es"}});
-    auto msg = client.recvJson();
-    EXPECT_EQ(msg["type"], "error");
-    EXPECT_EQ(msg["code"], "AUTH_REQUIRED");
-}
-
-TEST_F(StreamingSessionTest, ConfigWithInvalidToken) {
-    auto port = startServer(true);
-    auto client = connect(port);
-    client.sendJson({{"type", "config"}, {"token", "wrong-token"}});
-    auto msg = client.recvJson();
-    EXPECT_EQ(msg["type"], "error");
-    EXPECT_EQ(msg["code"], "AUTH_FAILED");
-}
-
-// Logs must never contain any part of a client token (accepted or rejected).
-// The fixture's accepted token is "valid-token"; the old maskKey() logged "valid-...".
-TEST_F(StreamingSessionTest, LogsNeverContainTokenFragments) {
-    auto port = startServer(true);
-    testing::internal::CaptureStdout();
-    testing::internal::CaptureStderr();
-    {
-        auto rejected = connect(port);
-        rejected.sendJson({{"type", "config"}, {"token", "zq9wrong-token"}});
-        EXPECT_EQ(rejected.recvJson()["code"], "AUTH_FAILED");
-    }
-    {
-        auto accepted = connect(port);
-        accepted.sendJson({{"type", "config"}, {"token", "valid-token"}});
-        EXPECT_EQ(accepted.recvJson()["type"], "ready");
-    }
-    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
-    EXPECT_NE(logs.find("Auth passed"), std::string::npos) << "capture did not see the session logs";
-    EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
-    EXPECT_EQ(logs.find("valid-"), std::string::npos) << logs;
-}
-
-// A malformed config must not leak the token through the JSON parser's error text,
-// which echoes the bytes it last read.
-TEST_F(StreamingSessionTest, ParseErrorLogDoesNotEchoInput) {
-    auto port = startServer(true);
-    testing::internal::CaptureStdout();
-    testing::internal::CaptureStderr();
-    {
-        auto client = connect(port);
-        client.sendText(std::string("{\"type\":\"config\",\"token\":\"zq9wleak") + '\x01');
-        EXPECT_EQ(client.recvJson()["code"], "PARSE_ERROR");
-    }
-    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
-    EXPECT_NE(logs.find("JSON parse error"), std::string::npos) << "capture did not see the session logs";
-    EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
-}
-
-TEST_F(StreamingSessionTest, ValidConfigReturnsReady) {
-    auto port = startServer(false);
-    auto client = connect(port);
-    client.sendJson({{"type", "config"}, {"language", "es"}});
-    auto msg = client.recvJson();
-    EXPECT_EQ(msg["type"], "ready");
-    EXPECT_TRUE(msg.contains("session_id"));
-    EXPECT_EQ(msg["config"]["language"], "es");
-}
-
-TEST_F(StreamingSessionTest, JsonWithoutType) {
-    auto port = startServer(false);
-    auto client = connect(port);
-    client.sendJson({{"foo", "bar"}});
-    auto msg = client.recvJson();
-    EXPECT_EQ(msg["type"], "error");
-    EXPECT_EQ(msg["code"], "INVALID_MESSAGE");
-}
-
-TEST_F(StreamingSessionTest, UnknownType) {
-    auto port = startServer(false);
-    auto client = connect(port);
-    
-    // Config first to be in configured state
-    client.sendJson({{"type", "config"}, {"language", "es"}});
-    auto msg = client.recvJson();
-    EXPECT_EQ(msg["type"], "ready");
-
-    client.sendJson({{"type", "unknown_foo"}});
-    auto msg2 = client.recvJson();
-    EXPECT_EQ(msg2["type"], "error");
-    EXPECT_EQ(msg2["code"], "UNKNOWN_TYPE");
-}
-
-TEST_F(StreamingSessionTest, BinaryFrameTooLarge) {
-    auto port = startServer(false);
-    auto client = connect(port);
-    // Config first so it doesn't fail on NOT_CONFIGURED
-    client.sendJson({{"type", "config"}, {"language", "es"}});
-    auto msg = client.recvJson();
-    EXPECT_EQ(msg["type"], "ready");
-
-    // Send 1MB + 4 bytes
-    std::vector<unsigned char> hugeData(1 * 1024 * 1024 + 4, 0);
-    client.sendBinary(hugeData);
-    
-    // Server should close the connection with policy_error
-    // Next read should throw an exception closing the WS
-    EXPECT_ANY_THROW(client.recvJson()); 
-}
-
-TEST_F(StreamingSessionTest, EndWithoutAudio) {
-    auto port = startServer(false);
-    auto client = connect(port);
-    
-    client.sendJson({{"type", "config"}, {"language", "es"}});
-    auto msg = client.recvJson();
-    EXPECT_EQ(msg["type"], "ready");
-
-    // send end
-    client.sendJson({{"type", "end"}});
-    
-    // We expect a final transcription msg
-    auto trans = client.recvJson();
-    EXPECT_EQ(trans["type"], "transcription");
-    EXPECT_TRUE(trans["is_final"]);
-    EXPECT_EQ(trans["text"], ""); // Empty since no audio
-}
-
-// Regression guard for Jota-project/jota-transcriber#27.
-// Verifies that exactly one is_final=true is emitted per session and that
-// it is the very last message — no messages arrive after the final one.
-// The race condition (flushLoop sending after handleEnd) would violate the
-// second assertion when there is enough audio to trigger flushLoop inference.
-TEST_F(StreamingSessionTest, ExactlyOneIsFinalAndIsLastMessage) {
-    auto port = startServer(false);
-    auto client = connect(port);
-
-    client.sendJson({{"type", "config"}, {"language", "es"}});
-    EXPECT_EQ(client.recvJson()["type"], "ready");
-
-    client.sendJson({{"type", "end"}});
-
-    // Drain all messages until the server closes the connection.
-    std::vector<json> msgs;
-    try {
-        while (true) msgs.push_back(client.recvJson());
-    } catch (...) {}
-
-    // Contract 1: exactly one is_final=true
-    int finals = 0;
-    for (const auto& m : msgs) {
-        if (m.contains("is_final") && m["is_final"].get<bool>()) ++finals;
-    }
-    EXPECT_EQ(finals, 1) << "Expected exactly one is_final=true message";
-
-    // Contract 2: is_final=true must be the LAST message (nothing arrives after it)
-    ASSERT_FALSE(msgs.empty());
-    EXPECT_TRUE(msgs.back().contains("is_final") && msgs.back()["is_final"].get<bool>())
-        << "Last message must be is_final=true, but got: " << msgs.back().dump();
-}
-
-TEST_F(StreamingSessionTest, HandleEndFallsBackWhenGpuSaturated) {
-    auto port = startServer(false);
-    auto client = connect(port);
-
-    client.sendJson({{"type", "config"}, {"language", "es"}});
-    EXPECT_EQ(client.recvJson()["type"], "ready");
-
-    // SetUp() fija max_concurrency=1. Ocupamos el único slot durante todo
-    // el test para forzar que el TryGuard acotado de handleEnd() (3s) expire.
-    InferenceLimiter::Guard occupied;
-
-    client.sendJson({{"type", "end"}});
-    auto trans = client.recvJson();
-
-    EXPECT_EQ(trans["type"], "transcription");
-    EXPECT_TRUE(trans["is_final"]);
-    EXPECT_EQ(trans["complete"], false);
-    EXPECT_EQ(trans["reason"], "gpu_saturated_timeout");
-}
-
-TEST_F(StreamingSessionTest, EmitsStatusBusyThenOkAroundGpuSaturation) {
-    auto port = startServer(false);
-    auto client = connect(port);
-
-    client.sendJson({{"type", "config"}, {"language", "es"}});
-    EXPECT_EQ(client.recvJson()["type"], "ready");
-
-    // Ocupamos el único slot (max_concurrency=1) para que el flushLoop de
-    // esta sesión no pueda adquirirlo.
-    auto occupied = std::make_unique<InferenceLimiter::Guard>();
-
-    // >2s de silencio @16kHz float32 — cruza MIN_BUFFER_SAMPLES (2s) y
-    // dispara el intento de inferencia en flushLoop.
-    std::vector<float> silence(33600, 0.0f);
-    std::vector<unsigned char> bytes(silence.size() * sizeof(float));
-    std::memcpy(bytes.data(), silence.data(), bytes.size());
-    client.sendBinary(bytes);
-
-    auto status1 = client.recvJson();
-    EXPECT_EQ(status1["type"], "status");
-    EXPECT_EQ(status1["state"], "busy");
-    EXPECT_EQ(status1["reason"], "gpu_saturated");
-
-    occupied.reset(); // libera el slot
-
-    auto status2 = client.recvJson();
-    EXPECT_EQ(status2["type"], "status");
-    EXPECT_EQ(status2["state"], "ok");
-}
-
-TEST_F(StreamingSessionTest, FlowControlPauseAndPeriodicWarningOnSustainedOverflow) {
-    auto port = startServer(false);
-    auto client = connect(port);
-
-    client.sendJson({{"type", "config"}, {"language", "es"}});
-    EXPECT_EQ(client.recvJson()["type"], "ready");
-
-    // Fill the buffer to exactly the 20s HWM using multiple sub-1MB frames (real
-    // clients never send 20s in one frame — README recommends 100-500ms chunks —
-    // and a single 1.28MB frame would collide with the 1MB MAX_MESSAGE_BYTES guard
-    // in handleBinaryMessage()). Each 5s/320000-byte chunk is well under that
-    // limit. The HWM check compares against the buffer size BEFORE each chunk
-    // (0s, 5s, 10s, 15s — all under 20s), so none of these fill chunks are
-    // dropped and the buffer lands exactly at HWM.
-    constexpr size_t HWM = 16000 * 20;
-    constexpr size_t FILL_CHUNK_SAMPLES = 16000 * 5; // 5s, 320000 bytes per frame — under the 1MB frame limit
-    for (size_t sent = 0; sent < HWM; sent += FILL_CHUNK_SAMPLES) {
-        client.sendBinary(toBytes(std::vector<float>(FILL_CHUNK_SAMPLES, 0.0f)));
-    }
-
-    // 25 filler chunks (0.2s each) sent while the buffer already sits at the HWM —
-    // every one of them gets dropped. Pure silence never gets committed by
-    // transcribeSlidingWindow() (whisper finds no segments), so the buffer stays
-    // flat at exactly HWM for the whole test: no race with flushLoop draining it.
-    std::vector<float> filler(3200, 0.0f); // 0.2s @16kHz
-    for (int i = 0; i < 25; ++i) {
-        client.sendBinary(toBytes(filler));
-    }
-
-    auto pause = client.recvJson();
-    EXPECT_EQ(pause["type"], "flow_control");
-    EXPECT_EQ(pause["action"], "pause");
-
-    auto warn1 = client.recvJson();
-    EXPECT_EQ(warn1["type"], "warning");
-    EXPECT_EQ(warn1["code"], "buffer_full");
-    EXPECT_EQ(warn1["dropped_chunks"], 10);
-
-    auto warn2 = client.recvJson();
-    EXPECT_EQ(warn2["type"], "warning");
-    EXPECT_EQ(warn2["dropped_chunks"], 20);
-}
-
-// Minimal PCM16 mono WAV loader (jfk.wav is 16 kHz mono 16-bit). Finds the
-// "data" chunk and converts int16 -> float32 in [-1, 1].
-static std::vector<float> loadWavMono16k(const std::string& path) {
+std::vector<float> loadWavMono16k(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
-    if (!f) return {};
-    std::vector<char> bytes((std::istreambuf_iterator<char>(f)),
-                             std::istreambuf_iterator<char>());
-    size_t i = 12;
-    while (i + 8 <= bytes.size()) {
-        uint32_t sz = static_cast<uint8_t>(bytes[i+4]) |
-                      (static_cast<uint8_t>(bytes[i+5]) << 8) |
-                      (static_cast<uint8_t>(bytes[i+6]) << 16) |
-                      (static_cast<uint8_t>(bytes[i+7]) << 24);
-        if (bytes[i]=='d' && bytes[i+1]=='a' && bytes[i+2]=='t' && bytes[i+3]=='a') {
+    std::vector<char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    for (size_t i = 12; i + 8 <= b.size();) {
+        uint32_t sz = static_cast<uint8_t>(b[i + 4]) | (static_cast<uint8_t>(b[i + 5]) << 8) |
+                      (static_cast<uint8_t>(b[i + 6]) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(b[i + 7])) << 24);
+        if (b[i] == 'd' && b[i + 1] == 'a' && b[i + 2] == 't' && b[i + 3] == 'a') {
             std::vector<float> out;
-            size_t start = i + 8;
-            size_t end = std::min(bytes.size(), start + sz);
-            for (size_t p = start; p + 1 < end; p += 2) {
-                int16_t s = static_cast<uint8_t>(bytes[p]) |
-                            (static_cast<int16_t>(bytes[p+1]) << 8);
-                out.push_back(s / 32768.0f);
+            for (size_t p = i + 8; p + 1 < std::min(b.size(), i + 8 + sz); p += 2) {
+                out.push_back(static_cast<int16_t>(static_cast<uint8_t>(b[p]) | (static_cast<uint8_t>(b[p + 1]) << 8)) / 32768.0f);
             }
             return out;
         }
@@ -488,241 +62,383 @@ static std::vector<float> loadWavMono16k(const std::string& path) {
     return {};
 }
 
-TEST_F(StreamingSessionTest, FlowControlResumeAfterRealDrainAndCounterResetsNextEpisode) {
-    const std::string wav = std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/samples/jfk.wav";
-    if (!std::filesystem::exists(wav)) {
-        GTEST_SKIP() << "jfk.wav not found";
-    }
-    // This test needs Whisper to actually commit real segments so the buffer
-    // drains — the fixture's default model (for-tests-ggml-tiny.bin) has zero
-    // real tensors and always returns 0 segments regardless of input (see
-    // CLAUDE.md: tests requiring real transcription need a real model file).
-    const std::string real_model = std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/models/ggml-base.bin";
-    if (!std::filesystem::exists(real_model)) {
-        GTEST_SKIP() << "Real model not found: " << real_model;
-    }
-    std::vector<float> speech = loadWavMono16k(wav);
-    ASSERT_FALSE(speech.empty());
+std::vector<float> silence(double s) { return std::vector<float>(static_cast<size_t>(s * 16000), 0.0f); }
 
-    auto port = startServer(false, 30, real_model);
-    auto client = connect(port);
-
-    client.sendJson({{"type", "config"}, {"language", "en"}});
-    EXPECT_EQ(client.recvJson()["type"], "ready");
-
-    // Two copies of jfk.wav (~22s) push the buffer past the 20s HWM without any
-    // individual chunk being dropped: each precheck compares against the buffer
-    // size BEFORE that chunk (0s, then ~11s — both under 20s).
-    client.sendBinary(toBytes(speech));
-    client.sendBinary(toBytes(speech));
-
-    // 12 filler chunks sent while the buffer already sits above HWM — all dropped.
-    std::vector<float> filler(3200, 0.0f); // 0.2s @16kHz
-    for (int i = 0; i < 12; ++i) {
-        client.sendBinary(toBytes(filler));
-    }
-
-    // Drain messages until flow_control:resume shows up. flushLoop's sliding window
-    // commits nearly the whole buffer (it keeps ~2s as overlap context), which lands
-    // comfortably below the 10s LWM on its first real pass over this ~22s buffer.
-    bool got_pause = false, got_resume = false;
-    int periodic_warning_dropped = -1;
-    int tail_warning_dropped = -1;
-    for (int i = 0; i < 200 && !got_resume; ++i) {
-        auto msg = client.recvJson();
-        if (msg["type"] == "flow_control" && msg["action"] == "pause") {
-            got_pause = true;
-        } else if (msg["type"] == "flow_control" && msg["action"] == "resume") {
-            got_resume = true;
-        } else if (msg["type"] == "warning" && msg["code"] == "buffer_full") {
-            int dropped = msg["dropped_chunks"].get<int>();
-            if (dropped % 10 == 0) periodic_warning_dropped = dropped;
-            else tail_warning_dropped = dropped;
-        }
-    }
-
-    ASSERT_TRUE(got_pause) << "Expected flow_control pause when buffer exceeded HWM";
-    ASSERT_TRUE(got_resume) << "Expected flow_control resume after buffer drained below LWM";
-    EXPECT_EQ(periodic_warning_dropped, 10);
-    EXPECT_EQ(tail_warning_dropped, 12);
-
-    // Second episode: push the buffer back over HWM with a few sub-1MB silence
-    // frames (each individually accepted since the precheck compares against the
-    // current, now-small, post-resume buffer — same reasoning as the initial HWM
-    // fill in Task 1's test, and same 1MB MAX_MESSAGE_BYTES constraint: a single
-    // 20s/1.28MB frame would be rejected outright by handleBinaryMessage()'s
-    // oversized-frame guard, so it must be split), then drop exactly 10 filler
-    // chunks. The periodic warning must report dropped_chunks == 10, not 22 —
-    // proving the counter reset.
-    constexpr size_t HWM = 16000 * 20;
-    constexpr size_t REFILL_CHUNK_SAMPLES = 16000 * 5; // 5s, 320000 bytes per frame — under the 1MB frame limit
-    for (size_t sent = 0; sent < HWM; sent += REFILL_CHUNK_SAMPLES) {
-        client.sendBinary(toBytes(std::vector<float>(REFILL_CHUNK_SAMPLES, 0.0f)));
-    }
-    for (int i = 0; i < 10; ++i) {
-        client.sendBinary(toBytes(filler));
-    }
-
-    json second_warning;
-    for (int i = 0; i < 50; ++i) {
-        auto msg = client.recvJson();
-        if (msg["type"] == "warning" && msg["code"] == "buffer_full") {
-            second_warning = msg;
-            break;
-        }
-    }
-    ASSERT_FALSE(second_warning.is_null()) << "Expected a warning in the second episode";
-    EXPECT_EQ(second_warning["dropped_chunks"], 10);
+std::vector<float> concat(std::initializer_list<std::vector<float>> parts) {
+    std::vector<float> out;
+    for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
+    return out;
 }
 
-// Transcripts are personal data: they reach the client but never the logs
-// (partials, commits and the final text are logged by length only).
-TEST_F(StreamingSessionTest, LogsNeverContainTranscriptText) {
-    const std::string wav = std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/samples/jfk.wav";
-    const std::string real_model = std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/models/ggml-base.bin";
-    if (!std::filesystem::exists(wav) || !std::filesystem::exists(real_model)) {
-        GTEST_SKIP() << "jfk.wav or real model not found";
-    }
-    std::vector<float> speech = loadWavMono16k(wav);
-    ASSERT_FALSE(speech.empty());
+}  // namespace
 
-    auto port = startServer(false, 30, real_model);
-    testing::internal::CaptureStdout();
-    testing::internal::CaptureStderr();
-    std::string final_text;
-    {
-        auto client = connect(port);
-        client.sendJson({{"type", "config"}, {"language", "en"}});
-        EXPECT_EQ(client.recvJson()["type"], "ready");
-        client.sendBinary(toBytes(speech));
-        client.sendJson({{"type", "end"}});
-        for (int i = 0; i < 50; ++i) {
-            auto msg = client.recvJson();
-            if (msg.contains("is_final") && msg["is_final"].get<bool>()) {
-                final_text = msg["text"];
-                break;
-            }
+class WsTestClient {
+public:
+    WsTestClient(net::io_context& ioc, uint16_t port) : resolver_(ioc), ws_(ioc) {
+        auto const results = resolver_.resolve("127.0.0.1", std::to_string(port));
+        net::connect(ws_.next_layer(), results.begin(), results.end());
+        ws_.handshake("127.0.0.1:" + std::to_string(port), "/");
+    }
+
+    void sendJson(const json& msg) { ws_.text(true); ws_.write(net::buffer(msg.dump())); }
+    void sendText(const std::string& raw) { ws_.text(true); ws_.write(net::buffer(raw)); }
+    void sendBinary(const std::vector<unsigned char>& data) { ws_.binary(true); ws_.write(net::buffer(data)); }
+
+    /// Audio in 0.5 s frames, as fast as possible.
+    void sendAudio(const std::vector<float>& audio) {
+        for (size_t i = 0; i < audio.size(); i += 8000) {
+            std::vector<float> part(audio.begin() + i, audio.begin() + std::min(audio.size(), i + 8000));
+            sendBinary(toBytes(part));
         }
     }
-    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
-    ASSERT_NE(final_text.find("country"), std::string::npos) << "expected a real transcript, got: " << final_text;
-    EXPECT_NE(logs.find("Final transcription (len="), std::string::npos) << "capture did not see the session logs";
-    EXPECT_EQ(logs.find("country"), std::string::npos) << logs;
-    EXPECT_EQ(logs.find("Americans"), std::string::npos) << logs;
+
+    json recvJson() {
+        beast::flat_buffer buffer;
+        ws_.read(buffer);
+        return json::parse(std::string(net::buffers_begin(buffer.data()), net::buffers_end(buffer.data())));
+    }
+
+    /// All messages up to and including the n-th final.
+    std::vector<json> recvUntilFinals(int n) {
+        std::vector<json> out;
+        int finals = 0;
+        while (finals < n) {
+            out.push_back(recvJson());
+            if (out.back()["type"] == "final") ++finals;
+        }
+        return out;
+    }
+
+    void start(json extra = json::object()) {
+        json msg = {{"type", "start"}, {"protocol", 2}, {"language", "es"}};
+        msg.update(extra);
+        sendJson(msg);
+        auto ready = recvJson();
+        ASSERT_EQ(ready["type"], "ready") << ready.dump();
+    }
+
+    void close() { boost::system::error_code ec; ws_.close(websocket::close_code::normal, ec); }
+    ~WsTestClient() { if (ws_.is_open()) close(); }
+
+private:
+    tcp::resolver resolver_;
+    websocket::stream<tcp::socket> ws_;
+};
+
+std::vector<json> ofType(const std::vector<json>& msgs, const std::string& type) {
+    std::vector<json> out;
+    for (const auto& m : msgs) if (m["type"] == type) out.push_back(m);
+    return out;
 }
 
-TEST_F(StreamingSessionTest, DoubleConfig) {
-    auto port = startServer(false);
-    auto client = connect(port);
-    
-    client.sendJson({{"type", "config"}, {"language", "es"}});
+class StreamingSessionTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        if (!std::filesystem::exists(kVadModel)) GTEST_SKIP() << "Silero model not found";
+        InferenceLimiter::instance().resetForTesting();
+        InferenceLimiter::instance().setMaxConcurrency(4);
+        ModelCache::instance().configure(60);
+        cfg_.model_path = kStubModel;
+        cfg_.vad_model_path = kVadModel;
+        cfg_.whisper_threads = 4;
+        cfg_.whisper_beam_size = 1;
+        cfg_.auth_timeout_sec = 0;
+        cfg_.max_session_sec = 0;
+        cfg_.session_timeout_sec = 30;
+    }
+    static void TearDownTestSuite() { ModelCache::instance().forceUnload(); }
+
+    void TearDown() override {
+        if (acceptor_ && acceptor_->is_open()) { boost::system::error_code ec; acceptor_->close(ec); }
+        ioc_.stop();
+        if (server_thread_.joinable()) server_thread_.join();
+        for (auto& t : session_threads_) if (t.joinable()) t.join();
+        InferenceLimiter::instance().resetForTesting();
+        InferenceLimiter::instance().setMaxConcurrency(4);
+    }
+
+    void useRealModel() {
+        if (!std::filesystem::exists(kBaseModel) || !std::filesystem::exists(kJfk)) {
+            GTEST_SKIP() << "ggml-base or jfk.wav not found";
+        }
+        cfg_.model_path = kBaseModel;
+        jfk_ = loadWavMono16k(kJfk);
+        ASSERT_FALSE(jfk_.empty());
+    }
+
+    uint16_t startServer(bool require_auth = false) {
+        acceptor_ = std::make_unique<tcp::acceptor>(ioc_, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+        auth_ = std::make_shared<AuthManager>(require_auth ? "valid-token" : "");
+        doAccept();
+        server_thread_ = std::thread([this] { ioc_.run(); });
+        startServerPortForTests_ = acceptor_->local_endpoint().port();
+        return startServerPortForTests_;
+    }
+
+    void doAccept() {
+        acceptor_->async_accept([this](boost::system::error_code ec, tcp::socket socket) {
+            if (ec) return;
+            session_threads_.emplace_back([this, s = std::move(socket)]() mutable {
+                try {
+                    beast::flat_buffer buffer;
+                    http::request<http::string_body> req;
+                    http::read(s, buffer, req);
+                    websocket::stream<tcp::socket> ws(std::move(s));
+                    auto session = std::make_shared<StreamingSession<websocket::stream<tcp::socket>>>(std::move(ws), cfg_, auth_);
+                    session->setTimingsForTesting(max_silence_ms_, chunk_slot_timeout_);
+                    session->run(req);
+                } catch (...) {}
+            });
+            doAccept();
+        });
+    }
+
+    WsTestClient connect(uint16_t port) { return WsTestClient(client_ioc_, port); }
+    std::shared_ptr<WsTestClient> connectShared(uint16_t port) { return std::make_shared<WsTestClient>(client_ioc_, port); }
+
+    // True if the server ends the connection within `limit` (any error/EOF on read).
+    static bool serverClosesWithin(const std::shared_ptr<WsTestClient>& client, std::chrono::seconds limit) {
+        auto done = std::make_shared<std::promise<void>>();
+        auto f = done->get_future();
+        std::thread([client, done] { try { for (;;) client->recvJson(); } catch (...) {} done->set_value(); }).detach();
+        return f.wait_for(limit) == std::future_status::ready;
+    }
+
+    ServerConfig cfg_;
+    uint16_t startServerPortForTests_ = 0;   // the running server's port
+    int max_silence_ms_ = 60000;
+    std::chrono::milliseconds chunk_slot_timeout_{10000};
+    std::vector<float> jfk_;
+
+private:
+    std::shared_ptr<AuthManager> auth_;
+    net::io_context ioc_;
+    net::io_context client_ioc_;
+    std::unique_ptr<tcp::acceptor> acceptor_;
+    std::thread server_thread_;
+    std::vector<std::thread> session_threads_;
+};
+
+// ── Handshake (C2, C28) ─────────────────────────────────────────────────────
+
+TEST_F(StreamingSessionTest, ValidStartReturnsReadyWithTheSessionOptions) {
+    auto client = connect(startServer());
+    client.sendJson({{"type", "start"}, {"protocol", 2}, {"language", "es"}});
     auto msg = client.recvJson();
     EXPECT_EQ(msg["type"], "ready");
-
-    // send config again
-    client.sendJson({{"type", "config"}, {"language", "en"}});
-    auto msg2 = client.recvJson();
-    EXPECT_EQ(msg2["type"], "ready");
-    EXPECT_EQ(msg2["config"]["language"], "en");
+    EXPECT_EQ(msg["protocol"], 2);
+    EXPECT_TRUE(msg.contains("session_id"));
+    EXPECT_EQ(msg["config"]["language"], "es");
+    EXPECT_EQ(msg["config"]["partials"], true);   // partials are on by default
+    EXPECT_TRUE(msg["config"]["endpointing"].is_null());
 }
 
-// jota-transcriber#68: a client that goes idle without ever sending a WS
-// close frame (network partition, crash, or simply abandoning the
-// connection — not necessarily a client bug) must not hang the session's
-// ws_.read() forever, since that leaks its ConnectionLimiter slot
-// indefinitely. Before the fix, SO_RCVTIMEO alone does not reliably
-// interrupt a synchronous Boost.Asio/Beast read, so this reproduces the
-// incident directly: configure a short session_timeout_sec, complete the
-// handshake, then go silent — the server must force-close the socket
-// within session_timeout_sec + a small margin.
-TEST_F(StreamingSessionTest, IdleSessionForceClosedWithinTimeout) {
-    auto port = startServer(false, /*session_timeout_sec=*/1);
-    auto client = connectShared(port);
-
-    client->sendJson({{"type", "config"}, {"language", "es"}});
-    auto ready = client->recvJson();
-    ASSERT_EQ(ready["type"], "ready");
-
-    // From here on the client goes idle and never closes cleanly. The
-    // read below blocks until the server does *something* — either a
-    // graceful close (not expected here) or the underlying socket being
-    // shut down out from under it, which surfaces as an error/EOF.
-    // Captured by shared_ptr and detached: if the fix is broken this
-    // thread blocks forever, but it must not dangle a reference into a
-    // destroyed test fixture or hang the test function itself.
-    auto done = std::make_shared<std::promise<void>>();
-    auto done_future = done->get_future();
-    std::thread([client, done]() {
-        try {
-            client->recvJson();
-        } catch (...) {
-            // Any error/EOF counts: we're proving the client's read
-            // unblocked, not asserting which specific error Beast
-            // surfaces for a peer that vanished without a close frame.
-        }
-        done->set_value();
-    }).detach();
-
-    auto status = done_future.wait_for(std::chrono::seconds(5));
-    EXPECT_EQ(std::future_status::ready, status)
-        << "server never force-closed the idle session — the ConnectionLimiter "
-           "slot would leak forever, exactly as in the jota-transcriber#68 incident";
-}
-
-// A message over 1 MB must be rejected by Beast while reading, even before
-// "config": without read_message_max() it was buffered (up to Beast's 16 MB
-// default) and parsed, and the client got PARSE_ERROR back instead.
-TEST_F(StreamingSessionTest, OversizedTextBeforeConfigClosesConnection) {
-    auto port = startServer(true);
-    auto client = connect(port);
-    // The server may reset the connection mid-write, so the send can throw too.
-    EXPECT_ANY_THROW({
-        client.sendText(std::string(1 * 1024 * 1024 + 1, 'a'));
-        client.recvJson();
-    });
-}
-
-// A client that never authenticates must not hold a connection slot for the
-// whole idle timeout (30 s by default).
-TEST_F(StreamingSessionTest, UnauthenticatedSessionClosedAfterAuthTimeout) {
-    auth_timeout_sec_ = 1;
-    auto port = startServer(true, /*session_timeout_sec=*/30);
-    auto client = connectShared(port);
-    EXPECT_TRUE(serverClosesWithin(client, std::chrono::seconds(4)))
-        << "unauthenticated session outlived the 1 s auth timeout";
-}
-
-TEST_F(StreamingSessionTest, AuthenticatedSessionOutlivesAuthTimeout) {
-    auth_timeout_sec_ = 1;
-    auto port = startServer(true, /*session_timeout_sec=*/30);
-    auto client = connect(port);
-    client.sendJson({{"type", "config"}, {"token", "valid-token"}});
-    ASSERT_EQ(client.recvJson()["type"], "ready");
-    std::this_thread::sleep_for(std::chrono::milliseconds(1800));
-    client.sendJson({{"type", "end"}});
+TEST_F(StreamingSessionTest, EndpointingAndPartialsAreEchoedInReady) {
+    auto client = connect(startServer());
+    client.sendJson({{"type", "start"}, {"protocol", 2}, {"partials", false}, {"endpointing", {{"silence_ms", 1000}}}});
     auto msg = client.recvJson();
-    EXPECT_EQ(msg["type"], "transcription");
-    EXPECT_TRUE(msg["is_final"].get<bool>());
+    ASSERT_EQ(msg["type"], "ready");
+    EXPECT_EQ(msg["config"]["partials"], false);
+    EXPECT_EQ(msg["config"]["endpointing"]["silence_ms"], 1000);
 }
 
-// `type` is client-controlled: it must never reach the logs (line injection),
-// and a non-string `type` is an INVALID_MESSAGE, not a dead session.
+TEST_F(StreamingSessionTest, ProtocolV1ConfigIsRejectedAndClosed) {
+    auto client = connectShared(startServer());
+    client->sendJson({{"type", "config"}, {"language", "es"}});
+    auto msg = client->recvJson();
+    EXPECT_EQ(msg["code"], "PROTOCOL_UNSUPPORTED");
+    EXPECT_TRUE(serverClosesWithin(client, 3s));
+}
+
+TEST_F(StreamingSessionTest, StartWithoutProtocol2IsRejectedAndClosed) {
+    const auto port = startServer();
+    for (json protocol : {json(nullptr), json(1), json("2"), json(3)}) {
+        auto client = connectShared(port);
+        json msg = {{"type", "start"}};
+        if (!protocol.is_null()) msg["protocol"] = protocol;
+        client->sendJson(msg);
+        EXPECT_EQ(client->recvJson()["code"], "PROTOCOL_UNSUPPORTED") << protocol.dump();
+        EXPECT_TRUE(serverClosesWithin(client, 3s));
+    }
+}
+
+TEST_F(StreamingSessionTest, InvalidStartOptionsAreRejectedWithoutReady) {
+    auto client = connect(startServer());
+    const std::vector<json> bad = {
+        {{"endpointing", {{"silence_ms", 100}}}},
+        {{"endpointing", {{"silence_ms", 20000}}}},
+        {{"endpointing", {{"silence_ms", "800"}}}},
+        {{"endpointing", {{"silence_ms", 800.5}}}},
+        {{"endpointing", json::object()}},
+        {{"endpointing", 800}},
+        {{"language", "xx"}},
+        {{"language", 7}},
+        {{"partials", "yes"}},
+        {{"prompt", std::string(1001, 'a')}},
+        {{"endpointing", {{"silence_ms", 10001}}}},
+        {{"language", "english"}},
+        {{"language", "EN"}},
+    };
+    for (const auto& extra : bad) {
+        json msg = {{"type", "start"}, {"protocol", 2}};
+        msg.update(extra);
+        client.sendJson(msg);
+        auto reply = client.recvJson();
+        EXPECT_EQ(reply["type"], "error") << extra.dump();
+        EXPECT_EQ(reply["code"], "INVALID_CONFIG") << extra.dump();
+    }
+    client.start({{"endpointing", {{"silence_ms", 200}}}});  // the lower edge is valid; the session is alive
+    auto other = connect(startServerPortForTests_);
+    other.start({{"endpointing", {{"silence_ms", 10000}}}, {"language", "auto"}});  // the upper edge too
+}
+
+TEST_F(StreamingSessionTest, ProtocolAsAFloatIsRejected) {
+    auto client = connectShared(startServer());
+    client->sendJson({{"type", "start"}, {"protocol", 2.0}});
+    EXPECT_EQ(client->recvJson()["code"], "PROTOCOL_UNSUPPORTED");
+}
+
+// An unknown language must be rejected without reaching the logs (whisper.cpp logs
+// unknown codes itself, so the server must not ask it).
+TEST_F(StreamingSessionTest, UnknownLanguageNeverReachesTheLogs) {
+    auto port = startServer();
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    {
+        auto client = connect(port);
+        client.sendJson({{"type", "start"}, {"protocol", 2}, {"language", "zq\n"}});
+        EXPECT_EQ(client.recvJson()["code"], "INVALID_CONFIG");
+        client.sendJson({{"type", "start"}, {"protocol", 2}, {"language", "zq"}});
+        EXPECT_EQ(client.recvJson()["code"], "INVALID_CONFIG");
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("Invalid start message"), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("zq"), std::string::npos) << logs;
+}
+
+TEST_F(StreamingSessionTest, ConfigErrorClosesTheConnectionAndReleasesTheModel) {
+    cfg_.vad_model_path = "";   // the server cannot build the pipeline
+    auto client = connectShared(startServer());
+    client->sendJson({{"type", "start"}, {"protocol", 2}});
+    EXPECT_EQ(client->recvJson()["code"], "CONFIG_ERROR");
+    EXPECT_TRUE(serverClosesWithin(client, 3s));
+    for (int i = 0; i < 50 && ModelCache::instance().refCount() != 0; ++i) std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(ModelCache::instance().refCount(), 0);
+}
+
+TEST_F(StreamingSessionTest, AFloodOfInvalidMessagesBeforeStartIsCut) {
+    auto client = connectShared(startServer());
+    try {
+        for (int i = 0; i < 50; ++i) client->sendJson({{"type", "commit"}});
+    } catch (...) {}
+    EXPECT_TRUE(serverClosesWithin(client, 3s));
+}
+
+TEST_F(StreamingSessionTest, SecondStartIsRejectedAndEveryModelReferenceIsReleased) {
+    auto port = startServer();
+    {
+        auto client = connect(port);
+        client.start();
+        client.sendJson({{"type", "start"}, {"protocol", 2}});
+        EXPECT_EQ(client.recvJson()["code"], "ALREADY_STARTED");
+        client.sendJson({{"type", "commit"}});
+        EXPECT_EQ(client.recvJson()["type"], "final");
+    }
+    for (int i = 0; i < 50 && ModelCache::instance().refCount() != 0; ++i) std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(ModelCache::instance().refCount(), 0);
+}
+
+TEST_F(StreamingSessionTest, AudioOrCommitBeforeStartIsRejected) {
+    auto client = connect(startServer());
+    client.sendBinary({1, 2, 3, 4, 1, 2, 3, 4});
+    EXPECT_EQ(client.recvJson()["code"], "NOT_STARTED");
+    client.sendJson({{"type", "commit"}});
+    EXPECT_EQ(client.recvJson()["code"], "NOT_STARTED");
+}
+
+TEST_F(StreamingSessionTest, JsonWithoutTypeAndUnknownType) {
+    auto client = connect(startServer());
+    client.sendJson({{"foo", "bar"}});
+    EXPECT_EQ(client.recvJson()["code"], "INVALID_MESSAGE");
+    client.start();
+    client.sendJson({{"type", "unknown_foo"}});
+    EXPECT_EQ(client.recvJson()["code"], "UNKNOWN_TYPE");
+}
+
+// ── Auth ────────────────────────────────────────────────────────────────────
+
+TEST_F(StreamingSessionTest, StartWithoutOrWithAWrongTokenWhenAuthIsOn) {
+    auto port = startServer(true);
+    {
+        auto client = connect(port);
+        client.sendJson({{"type", "start"}, {"protocol", 2}});
+        EXPECT_EQ(client.recvJson()["code"], "AUTH_REQUIRED");
+    }
+    {
+        auto client = connect(port);
+        client.sendJson({{"type", "start"}, {"protocol", 2}, {"token", "wrong-token"}});
+        EXPECT_EQ(client.recvJson()["code"], "AUTH_FAILED");
+    }
+    {
+        auto client = connect(port);
+        client.start({{"token", "valid-token"}});
+    }
+}
+
+// Logs must never contain any part of a client token, accepted or rejected.
+TEST_F(StreamingSessionTest, LogsNeverContainTokenFragments) {
+    auto port = startServer(true);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    {
+        auto rejected = connect(port);
+        rejected.sendJson({{"type", "start"}, {"protocol", 2}, {"token", "zq9wrong-token"}});
+        EXPECT_EQ(rejected.recvJson()["code"], "AUTH_FAILED");
+    }
+    {
+        auto accepted = connect(port);
+        accepted.start({{"token", "valid-token"}});
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("Session ready"), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("valid-"), std::string::npos) << logs;
+}
+
+// A malformed start must not leak the token through the JSON parser's error text.
+TEST_F(StreamingSessionTest, ParseErrorNeverEchoesTheInput) {
+    auto port = startServer(true);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    {
+        auto client = connect(port);
+        client.sendText(std::string("{\"type\":\"start\",\"token\":\"zq9wleak") + '\x01');
+        auto reply = client.recvJson();
+        EXPECT_EQ(reply["code"], "PARSE_ERROR");
+        EXPECT_EQ(reply.dump().find("zq9w"), std::string::npos);
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("JSON parse error"), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
+}
+
+// `type` is client-controlled: it must never reach the logs, and a non-string
+// `type` is an INVALID_MESSAGE, not a dead session.
 TEST_F(StreamingSessionTest, MessageTypeNeverLoggedAndNonStringTypeRejected) {
-    auto port = startServer(false);
+    auto port = startServer();
     testing::internal::CaptureStdout();
     testing::internal::CaptureStderr();
     {
         auto client = connect(port);
         client.sendJson({{"type", "zq9w\n[ERROR] forged"}});
-        EXPECT_EQ(client.recvJson()["code"], "NOT_CONFIGURED");
-        client.sendJson({{"type", "config"}, {"language", "es"}});
-        EXPECT_EQ(client.recvJson()["type"], "ready");
+        EXPECT_EQ(client.recvJson()["code"], "NOT_STARTED");
+        client.start();
         client.sendJson({{"type", "zq9w-unknown"}});
         EXPECT_EQ(client.recvJson()["code"], "UNKNOWN_TYPE");
         client.sendJson({{"type", 42}});
         EXPECT_EQ(client.recvJson()["code"], "INVALID_MESSAGE");
-        client.sendJson({{"type", "end"}}); // session still alive
-        EXPECT_TRUE(client.recvJson()["is_final"].get<bool>());
+        client.sendJson({{"type", "commit"}});
+        EXPECT_EQ(client.recvJson()["type"], "final");
     }
     std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
     EXPECT_NE(logs.find("Unknown message type"), std::string::npos) << "capture did not see the session logs";
@@ -730,52 +446,284 @@ TEST_F(StreamingSessionTest, MessageTypeNeverLoggedAndNonStringTypeRejected) {
     EXPECT_EQ(logs.find("forged"), std::string::npos) << logs;
 }
 
-// Before the fix a second "config" took another model reference and only one
-// was released on close, so the model could never be unloaded.
-TEST_F(StreamingSessionTest, DoubleConfigReleasesEveryModelReference) {
-    auto port = startServer(false);
+// ── Limits and deadlines ────────────────────────────────────────────────────
+
+TEST_F(StreamingSessionTest, BinaryFrameTooLargeClosesTheConnection) {
+    auto client = connect(startServer());
+    client.start();
+    client.sendBinary(std::vector<unsigned char>(1 * 1024 * 1024 + 4, 0));
+    EXPECT_ANY_THROW(client.recvJson());
+}
+
+TEST_F(StreamingSessionTest, OversizedTextBeforeStartClosesTheConnection) {
+    auto client = connect(startServer(true));
+    EXPECT_ANY_THROW({
+        client.sendText(std::string(1 * 1024 * 1024 + 1, 'a'));
+        client.recvJson();
+    });
+}
+
+// jota-transcriber#68: a client that goes quiet without closing must not hold the connection.
+TEST_F(StreamingSessionTest, IdleSessionForceClosedWithinTimeout) {
+    cfg_.session_timeout_sec = 1;
+    auto client = connectShared(startServer());
+    client->start();
+    EXPECT_TRUE(serverClosesWithin(client, 5s));
+}
+
+TEST_F(StreamingSessionTest, UnauthenticatedSessionClosedAfterAuthTimeout) {
+    cfg_.auth_timeout_sec = 1;
+    auto client = connectShared(startServer(true));
+    EXPECT_TRUE(serverClosesWithin(client, 4s)) << "unauthenticated session outlived the 1 s auth timeout";
+}
+
+TEST_F(StreamingSessionTest, AuthenticatedSessionOutlivesAuthTimeout) {
+    cfg_.auth_timeout_sec = 1;
+    auto client = connect(startServer(true));
+    client.start({{"token", "valid-token"}});
+    std::this_thread::sleep_for(1800ms);
+    client.sendJson({{"type", "commit"}});
+    EXPECT_EQ(client.recvJson()["type"], "final");
+}
+
+// MAX_SESSION_SEC caps one utterance's audio, not the connection (D-M15).
+TEST_F(StreamingSessionTest, AnUtteranceLongerThanTheCapIsRejected) {
+    cfg_.max_session_sec = 1;
+    auto client = connectShared(startServer());
+    client->start();
+    client->sendAudio(silence(0.8));
+    client->sendJson({{"type", "commit"}});      // the count restarts at each utterance
+    EXPECT_EQ(client->recvJson()["type"], "final");
+    client->sendAudio(silence(0.8));
+    client->sendJson({{"type", "commit"}});
+    EXPECT_EQ(client->recvJson()["type"], "final");
+    client->sendAudio(silence(1.5));
+    std::string code;
+    try { for (;;) { auto m = client->recvJson(); if (m["type"] == "error") code = m["code"]; } } catch (...) {}
+    EXPECT_EQ(code, "UTTERANCE_TOO_LONG");
+}
+
+// ── Utterances (C3, C9, C29) ────────────────────────────────────────────────
+
+TEST_F(StreamingSessionTest, CommitWithoutAudioGivesEmptyCompleteFinalsAndKeepsTheConnection) {
+    auto client = connect(startServer());
+    client.start();
+    for (int u = 1; u <= 2; ++u) {
+        client.sendJson({{"type", "commit"}});
+        auto f = client.recvJson();
+        EXPECT_EQ(f["type"], "final");
+        EXPECT_EQ(f["utterance"], u);
+        EXPECT_EQ(f["text"], "");
+        EXPECT_EQ(f["complete"], true);
+        EXPECT_FALSE(f.contains("reason"));
+    }
+}
+
+TEST_F(StreamingSessionTest, SilenceAndNoiseProduceNothing) {
+    std::mt19937 rng(7);
+    std::normal_distribution<float> noise(0.0f, 0.005f);
+    std::vector<float> hiss(16000 * 6);
+    for (auto& s : hiss) s = noise(rng);
+    auto client = connect(startServer());
+    client.start();
+    client.sendAudio(concat({silence(6.0), hiss}));
+    client.sendJson({{"type", "commit"}});
+    auto msgs = client.recvUntilFinals(1);
+    EXPECT_TRUE(ofType(msgs, "segment").empty());
+    EXPECT_TRUE(ofType(msgs, "partial").empty());
+    EXPECT_EQ(msgs.back()["text"], "");
+}
+
+TEST_F(StreamingSessionTest, TwoUtterancesOnOneConnectionEachAreTheirSegments) {
+    useRealModel();
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false}});
+    for (int u = 1; u <= 2; ++u) {
+        client.sendAudio(jfk_);
+        client.sendJson({{"type", "commit"}});
+        auto msgs = client.recvUntilFinals(1);
+        std::string joined;
+        int index = 0;
+        for (const auto& s : ofType(msgs, "segment")) {
+            EXPECT_EQ(s["utterance"], u);
+            EXPECT_EQ(s["index"], index++);
+            EXPECT_LT(s["start_ms"].get<int64_t>(), s["end_ms"].get<int64_t>());
+            joined += s["text"].get<std::string>();
+        }
+        const auto& f = msgs.back();
+        EXPECT_EQ(f["utterance"], u);
+        EXPECT_EQ(f["complete"], true);
+        EXPECT_EQ(f["text"], joined);
+        const std::string text = f["text"];
+        EXPECT_NE(text.find("country"), std::string::npos) << f.dump();
+        // Said once, transcribed once: a cut encoder context made Whisper repeat chunks.
+        EXPECT_EQ(text.find("Americans"), text.rfind("Americans")) << f.dump();
+        EXPECT_NE(text.find("fellow"), std::string::npos) << f.dump();   // and the first words are there
+        EXPECT_TRUE(ofType(msgs, "partial").empty());
+    }
+}
+
+TEST_F(StreamingSessionTest, PartialsArriveWhileSpeakingAndNeverAfterTheFinal) {
+    useRealModel();
+    auto client = connect(startServer());
+    client.start({{"language", "en"}});
+    for (size_t i = 0; i < 16000 * 5; i += 1600) {   // 5 s at real-time pace
+        std::vector<float> part(jfk_.begin() + i, jfk_.begin() + i + 1600);
+        client.sendBinary(toBytes(part));
+        std::this_thread::sleep_for(100ms);
+    }
+    client.sendJson({{"type", "commit"}});
+    auto msgs = client.recvUntilFinals(1);
+    EXPECT_FALSE(ofType(msgs, "partial").empty());
+    for (const auto& p : ofType(msgs, "partial")) EXPECT_EQ(p["utterance"], 1);
+    EXPECT_EQ(msgs.back()["type"], "final");
+}
+
+// ── Server-decided ends (C25, C26) ──────────────────────────────────────────
+
+TEST_F(StreamingSessionTest, EndpointingEndsUtterancesWithoutACommit) {
+    useRealModel();
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false}, {"endpointing", {{"silence_ms", 1500}}}});
+    client.sendAudio(concat({jfk_, silence(2.5), jfk_, silence(2.5)}));
+    std::vector<json> finals;
+    std::string text;
+    while (text.find("country") == std::string::npos || finals.size() < 2) {
+        auto msgs = client.recvUntilFinals(1);
+        finals.push_back(msgs.back());
+        text += msgs.back()["text"].get<std::string>();
+        ASSERT_LT(finals.size(), 8u);
+    }
+    for (size_t i = 0; i < finals.size(); ++i) {
+        EXPECT_EQ(finals[i]["reason"], "endpointing");
+        EXPECT_EQ(finals[i]["complete"], true);
+        EXPECT_EQ(finals[i]["utterance"], static_cast<int>(i) + 1);
+    }
+    client.sendJson({{"type", "commit"}});   // racing the last endpoint: empty, complete, no error
+    auto last = client.recvJson();
+    EXPECT_EQ(last["type"], "final");
+    EXPECT_EQ(last["complete"], true);
+}
+
+TEST_F(StreamingSessionTest, SilenceSafetyNetClosesTheUtteranceAndKeepsItsText) {
+    useRealModel();
+    max_silence_ms_ = 2000;   // MAX_SILENCE_SEC, shortened for the test
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false}});
+    client.sendAudio(concat({jfk_, silence(3.0)}));
+    auto msgs = client.recvUntilFinals(1);
+    const auto& f = msgs.back();
+    EXPECT_EQ(f["reason"], "silence_timeout");
+    EXPECT_EQ(f["complete"], true);
+    EXPECT_NE(f["text"].get<std::string>().find("country"), std::string::npos) << f.dump();
+    client.sendJson({{"type", "commit"}});   // the connection is still open
+    EXPECT_EQ(client.recvJson()["utterance"], 2);
+}
+
+// ── GPU pressure (C11, C12) ─────────────────────────────────────────────────
+
+TEST_F(StreamingSessionTest, ReadingNeverWaitsForInferenceAndBusyIsReported) {
+    useRealModel();
+    InferenceLimiter::instance().setMaxConcurrency(1);
+    auto held = std::make_unique<InferenceLimiter::Guard>();   // the GPU is taken
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false}});
+    client.sendAudio(jfk_);
+    const auto t0 = std::chrono::steady_clock::now();
+    client.sendJson({{"type", "zq-unknown"}});
+    std::vector<json> msgs;
+    for (;;) {
+        msgs.push_back(client.recvJson());
+        if (msgs.back()["type"] == "error") break;
+    }
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1s) << "the read loop waited for inference";
+    EXPECT_EQ(msgs.back()["code"], "UNKNOWN_TYPE");
+    held.reset();
+    client.sendJson({{"type", "commit"}});
+    auto rest = client.recvUntilFinals(1);
+    msgs.insert(msgs.end(), rest.begin(), rest.end());
+    auto status = ofType(msgs, "status");
+    ASSERT_GE(status.size(), 2u);
+    EXPECT_EQ(status.front()["state"], "busy");
+    EXPECT_EQ(status.back()["state"], "ok");
+    EXPECT_EQ(msgs.back()["complete"], true);
+}
+
+TEST_F(StreamingSessionTest, NoGpuInTimeGivesAnIncompleteFinal) {
+    useRealModel();
+    chunk_slot_timeout_ = 300ms;
+    InferenceLimiter::instance().setMaxConcurrency(1);
+    InferenceLimiter::Guard held;
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false}});
+    client.sendAudio(jfk_);
+    client.sendJson({{"type", "commit"}});
+    auto f = client.recvUntilFinals(1).back();
+    EXPECT_EQ(f["complete"], false);
+    EXPECT_EQ(f["reason"], "gpu_timeout");
+}
+
+TEST_F(StreamingSessionTest, BackPressurePausesThenResumesWhenTheQueueDrains) {
+    useRealModel();
+    InferenceLimiter::instance().setMaxConcurrency(1);
+    auto held = std::make_unique<InferenceLimiter::Guard>();
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false}});
+    client.sendAudio(concat({jfk_, jfk_, jfk_}));   // ~33 s of speech, nothing decoded yet
+    std::vector<json> msgs;
+    while (ofType(msgs, "flow_control").empty()) msgs.push_back(client.recvJson());
+    EXPECT_EQ(ofType(msgs, "flow_control").front()["action"], "pause");
+    held.reset();                                          // the GPU frees up
+    // resume comes with the next audio frame once the queue has drained below 10 s.
+    std::atomic<bool> resumed{false};
+    std::thread keep_sending([&] {
+        for (int i = 0; i < 300 && !resumed; ++i) {
+            client.sendAudio(silence(0.1));
+            std::this_thread::sleep_for(100ms);
+        }
+    });
+    while (ofType(msgs, "flow_control").size() < 2) msgs.push_back(client.recvJson());
+    resumed = true;
+    keep_sending.join();
+    EXPECT_EQ(ofType(msgs, "flow_control").back()["action"], "resume");
+    EXPECT_FALSE(ofType(msgs, "warning").empty());
+    EXPECT_EQ(ofType(msgs, "warning").back()["code"], "buffer_full");
+    client.sendJson({{"type", "commit"}});
+    auto rest = client.recvUntilFinals(1);
+    EXPECT_EQ(rest.back()["complete"], false);          // dropped audio is reported as lost
+    EXPECT_EQ(rest.back()["reason"], "buffer_full");
+}
+
+TEST_F(StreamingSessionTest, FloodingCommitsWhileTheGpuIsBusyClosesTheConnection) {
+    useRealModel();
+    InferenceLimiter::instance().setMaxConcurrency(1);
+    InferenceLimiter::Guard held;                          // the worker waits on the first chunk
+    auto client = connectShared(startServer());
+    client->start({{"language", "en"}, {"partials", false}});
+    client->sendAudio(jfk_);
+    try {
+        for (int i = 0; i < 400; ++i) client->sendJson({{"type", "commit"}});
+    } catch (...) {}   // the server may cut the connection mid-flood
+    EXPECT_TRUE(serverClosesWithin(client, 5s)) << "pending finals grew without bound";
+}
+
+// Transcripts are personal data: they reach the client but never the logs.
+TEST_F(StreamingSessionTest, LogsNeverContainTranscriptText) {
+    useRealModel();
+    auto port = startServer();
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    std::string final_text;
     {
         auto client = connect(port);
-        client.sendJson({{"type", "config"}, {"language", "es"}});
-        ASSERT_EQ(client.recvJson()["type"], "ready");
-        client.sendJson({{"type", "config"}, {"language", "en"}});
-        ASSERT_EQ(client.recvJson()["type"], "ready");
-        client.sendJson({{"type", "end"}});
-        EXPECT_TRUE(client.recvJson()["is_final"].get<bool>());
+        client.start({{"language", "en"}});
+        client.sendAudio(jfk_);
+        client.sendJson({{"type", "commit"}});
+        final_text = client.recvUntilFinals(1).back()["text"];
     }
-    for (int i = 0; i < 50 && ModelCache::instance().refCount() != 0; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    EXPECT_EQ(ModelCache::instance().refCount(), 0);
-}
-
-TEST_F(StreamingSessionTest, SessionClosedAfterMaxDurationWithError) {
-    max_session_sec_ = 1;
-    auto port = startServer(false, /*session_timeout_sec=*/30);
-    auto client = connectShared(port);
-    client->sendJson({{"type", "config"}, {"language", "es"}});
-    ASSERT_EQ(client->recvJson()["type"], "ready");
-
-    auto code = std::make_shared<std::promise<std::string>>();
-    auto code_future = code->get_future();
-    std::thread([client, code]() {
-        std::string last;
-        try {
-            for (;;) {
-                auto msg = client->recvJson();
-                if (msg["type"] == "error") last = msg["code"];
-            }
-        } catch (...) {}
-        code->set_value(last);
-    }).detach();
-
-    ASSERT_EQ(code_future.wait_for(std::chrono::seconds(4)), std::future_status::ready)
-        << "session outlived the 1 s max duration";
-    EXPECT_EQ(code_future.get(), "SESSION_TOO_LONG");
-}
-
-TEST(MsToSamples16kHzTest, ConvertsMillisecondsToSampleCount) {
-    EXPECT_EQ(msToSamples16kHz(500), 8000u);
-    EXPECT_EQ(msToSamples16kHz(250), 4000u);   // valor por defecto anterior
-    EXPECT_EQ(msToSamples16kHz(1000), 16000u);
-    EXPECT_EQ(msToSamples16kHz(0), 0u);
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    ASSERT_NE(final_text.find("country"), std::string::npos) << final_text;
+    EXPECT_NE(logs.find("Final (utterance="), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("country"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("Americans"), std::string::npos) << logs;
 }
