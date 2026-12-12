@@ -359,6 +359,18 @@ TEST_F(PipelineTest, StopReturnsQuicklyWhileAChunkWaitsForTheGpu) {
     EXPECT_TRUE(log_->chunkSizes().empty());   // queued audio discarded, nothing decoded
 }
 
+TEST_F(PipelineTest, TheGlobalQueueCounterReturnsToItsStartWhenAPipelineStops) {
+    const double before = InferenceStats::instance().queuedAudioSeconds();
+    InferenceLimiter::instance().setMaxConcurrency(1);
+    InferenceLimiter::Guard held;
+    auto p = make({}, noPartials());
+    for (int i = 0; i < 3; ++i) { feedLive(*p, tone(1.5)); p->commit(); }
+    std::this_thread::sleep_for(150ms);
+    EXPECT_GT(InferenceStats::instance().queuedAudioSeconds(), before);   // chunks waiting
+    p->stop();
+    EXPECT_NEAR(InferenceStats::instance().queuedAudioSeconds(), before, 1e-9);
+}
+
 TEST_F(PipelineTest, ACallbackThatThrowsOrStopsThePipelineIsSafe) {
     TranscriptionPipeline* self = nullptr;
     TranscriptionPipeline::Callbacks cb = sink_.callbacks();

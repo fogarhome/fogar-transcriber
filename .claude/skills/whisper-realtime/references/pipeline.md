@@ -36,6 +36,7 @@ Silence is counted from the last speech frame, and only once the utterance has h
 | A chunk got no inference slot within `chunk_slot_timeout` (10 s) | `gpu_timeout` | `false` |
 | Whisper threw on a chunk | `decode_error` | `false` |
 | The session dropped audio (back-pressure) | `buffer_full` | `false` |
+| The global decode queue was full (`MAX_QUEUED_AUDIO_SEC`) | `queue_full` | `false` |
 
 `final.text` is the concatenation of the utterance's segments. A commit with no new audio gives an empty `final` with `complete: true`. A chunk that decodes to blank text, or to a hallucination (`isHallucination`), produces no segment. The next utterance continues on the same connection; audio after the last commit is discarded when the client closes.
 

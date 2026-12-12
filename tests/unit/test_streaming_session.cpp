@@ -10,6 +10,7 @@
 #include "server/SessionTracker.h"
 #include "whisper/ModelCache.h"
 #include "whisper/InferenceLimiter.h"
+#include "whisper/InferenceStats.h"
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -705,6 +706,31 @@ TEST_F(StreamingSessionTest, FloodingCommitsWhileTheGpuIsBusyClosesTheConnection
         for (int i = 0; i < 400; ++i) client->sendJson({{"type", "commit"}});
     } catch (...) {}   // the server may cut the connection mid-flood
     EXPECT_TRUE(serverClosesWithin(client, 5s)) << "pending finals grew without bound";
+}
+
+// C22: the decode queue of every session together protects the GPU.
+TEST_F(StreamingSessionTest, AFullGlobalQueueRejectsStartsAndDropsAudioExplicitly) {
+    useRealModel();
+    cfg_.max_queued_audio_sec = 30;
+    auto port = startServer();
+    auto started = connect(port);
+    started.start({{"language", "en"}, {"partials", false}});
+
+    InferenceStats::instance().addQueued(16000 * 60);      // other sessions fill the queue
+    struct Drain { ~Drain() { InferenceStats::instance().addQueued(-16000 * 60); } } drain;
+
+    auto late = connect(port);
+    late.sendJson({{"type", "start"}, {"protocol", 2}});
+    EXPECT_EQ(late.recvJson()["code"], "QUEUE_FULL");
+
+    started.sendAudio(jfk_);
+    started.sendJson({{"type", "commit"}});
+    auto msgs = started.recvUntilFinals(1);
+    EXPECT_EQ(ofType(msgs, "flow_control").front()["action"], "pause");
+    EXPECT_EQ(msgs.back()["complete"], false);
+    EXPECT_EQ(msgs.back()["reason"], "queue_full");
+    const std::string m = InferenceStats::instance().getMetrics();
+    EXPECT_NE(m.find("transcription_rejected_total{reason=\"queue_full\"}"), std::string::npos) << m;
 }
 
 // Transcripts are personal data: they reach the client but never the logs.

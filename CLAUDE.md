@@ -51,7 +51,7 @@ Tests that load a real model look for it in `third_party/whisper.cpp/models/` an
     --whisper-beam-size 5 --whisper-threads 4 \
     --auth-token "$(openssl rand -hex 32)" \
     --cert server.crt --key server.key \
-    --max-connections 8 --max-connections-per-ip 2 \
+    --max-sessions-per-token 64 --max-queued-audio-sec 120 \
     --vad-model third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin
 
 # Generate self-signed certs
@@ -105,7 +105,7 @@ Pipeline: `SpeechSegmenter` → `TranscriptionPipeline` → `ChunkDecoder`.
   - Sends `segment`, `partial` and `final` messages, plus `status`, `warning` and `flow_control`
 - `HttpRouter` + `Routes.cpp` + `handlers/`: `/health`, `/ready`, `/metrics` (switchable), `POST /v1/audio/transcriptions` (opt-in)
 - `AuthManager`: constant-time token comparison to resist timing attacks
-- `ConnectionLimiter` + `ConnectionGuard` (RAII): enforces global and per-IP connection caps
+- `ConnectionLimiter` + `ConnectionGuard` (RAII): open-socket cap, per-IP cap on connections that have not authenticated yet (plain HTTP requests give it back once read), and per-token session cap taken on a valid `start`. The GPU is protected by `MAX_QUEUED_AUDIO_SEC` (all sessions' queued audio, `InferenceStats::queuedAudioSeconds()`), not by connections
 - `ServerConfig`: plain struct aggregating all runtime configuration
 
 ### WebSocket Protocol
@@ -116,7 +116,7 @@ Full reference: `clients/API_GUIDE.md`.
 2. Client sends `{"type":"start","protocol":2,"language":"en","token":"TOKEN"}` (`token` only when auth is enabled; optional `partials`, `prompt`, `endpointing`; server answers `ready`)
 3. Client streams binary frames: raw PCM float32 little-endian, 16 kHz, mono (int16 is not accepted)
 4. Server sends `segment` (confirmed, never changes) and, while a chunk is open, `partial` (provisional, replaced by the next `partial` or `segment`)
-5. Client sends `{"type":"commit"}` to end the utterance → last `segment` and a `final` (`text` = concatenation of the segments; `reason` absent for a commit, else `endpointing`, `silence_timeout`, `gpu_timeout`, `decode_error` or `buffer_full`; `complete:false` means audio was lost). The connection stays open for the next utterance; the client ends the session by closing the WebSocket, and audio after the last commit is discarded
+5. Client sends `{"type":"commit"}` to end the utterance → last `segment` and a `final` (`text` = concatenation of the segments; `reason` absent for a commit, else `endpointing`, `silence_timeout`, `gpu_timeout`, `decode_error`, `buffer_full` or `queue_full`; `complete:false` means audio was lost). The connection stays open for the next utterance; the client ends the session by closing the WebSocket, and audio after the last commit is discarded
 
 ### Linking — important
 

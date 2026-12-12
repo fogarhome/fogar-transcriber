@@ -4,7 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <set>
+#include <map>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -29,8 +29,8 @@
  * - onFinal: the utterance is over (commit, endpointing or the silence safety
  *   net). Its text is the concatenation of its segments. complete:false with
  *   reason "gpu_timeout" (a chunk got no inference slot in time),
- *   "decode_error" (Whisper failed on a chunk) or "buffer_full" (the caller
- *   dropped audio, see markAudioLost) when audio was lost.
+ *   "decode_error" (Whisper failed on a chunk) or the reason the caller gave
+ *   to markAudioLost ("buffer_full", "queue_full") when audio was lost.
  *
  * Partials never delay a chunk of their own session (they run only with the
  * queue empty) and never take the last free inference slot (another session's
@@ -60,7 +60,7 @@ public:
         int utterance = 0;
         std::string text;
         bool complete = true;
-        std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error", "buffer_full"
+        std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error", "buffer_full", "queue_full"
     };
 
     struct Callbacks {
@@ -96,8 +96,9 @@ public:
     int currentUtterance() const;
 
     /// The caller dropped audio of the current utterance (back-pressure): its final
-    /// will be complete:false with reason "buffer_full".
-    void markAudioLost();
+    /// will be complete:false with this reason ("buffer_full", "queue_full").
+    /// True the first time for this utterance.
+    bool markAudioLost(const std::string& reason);
 
     /// Stops the worker after the jobs already queued; idempotent.
     void stop();
@@ -131,7 +132,7 @@ private:
     bool stopping_ = false;
     size_t open_samples_at_last_partial_ = 0;
     std::chrono::steady_clock::time_point last_partial_{};
-    std::set<int> lost_utterances_;     // utterances with audio dropped by the caller
+    std::map<int, std::string> lost_utterances_;   // utterance -> why its audio was dropped
 
     // Worker-only state.
     std::string utterance_text_;
