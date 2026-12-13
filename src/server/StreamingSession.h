@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -61,6 +62,10 @@ public:
         SessionTracker::instance().remove(this);
         releasePipeline();
     }
+
+    /// Called once a start passes the token check, with a key for the credential
+    /// ("" when auth is off). False = no session slot left for it. Set before run().
+    void setOnAuthenticated(std::function<bool(const std::string&)> f) { on_authenticated_ = std::move(f); }
 
     /// Test-only: shorter safety net and GPU wait than in production.
     void setTimingsForTesting(int max_silence_ms, std::chrono::milliseconds chunk_slot_timeout) {
@@ -261,6 +266,28 @@ private:
         // Stops the auth deadline now: loading the model below can take longer than it.
         authenticated_ = true;
 
+        // One key per token, never the token itself (the limiter keeps it in a map).
+        const std::string credential = auth_manager_->isAuthEnabled()
+            ? std::to_string(std::hash<std::string>{}(msg["token"].get<std::string>()))
+            : std::string();
+        if (on_authenticated_ && !on_authenticated_(credential)) {
+            Log::warn("Session limit reached for this credential", session_id_);
+            sendError("Too many sessions for this credential", "TOO_MANY_SESSIONS");
+            closeWith(websocket::close_code::try_again_later, "Too many sessions");
+            return;
+        }
+        on_authenticated_ = nullptr;   // the slot is held until the connection closes
+
+        // The GPU is the shared resource: no new sessions while its queue is full.
+        if (InferenceStats::instance().queuedAudioSeconds() >= cfg_.max_queued_audio_sec) {
+            InferenceStats::instance().addRejected("queue_full");
+            Log::warn("Decode queue full, start rejected", session_id_);
+            sendError("The server is busy, try again later", "QUEUE_FULL");
+            // Close: an idle connection must not keep one of the credential's session slots.
+            closeWith(websocket::close_code::try_again_later, "Queue full");
+            return;
+        }
+
         std::string language = "es";
         bool partials = true;
         std::string prompt;
@@ -385,9 +412,10 @@ private:
         net::buffer_copy(net::buffer(pcm.data(), size), buffer.data());
         InferenceStats::instance().addReceived(pcm.size());
 
-        // Back-pressure: the GPU is behind by more than the high-water mark of queued audio.
+        // Back-pressure: this session's queue, or every session's, is behind the GPU.
         const double queued = pipeline_->queuedAudioSeconds();
-        if (flow_paused_ && queued < LOW_WATER_SEC) {
+        const bool global_full = InferenceStats::instance().queuedAudioSeconds() >= cfg_.max_queued_audio_sec;
+        if (flow_paused_ && queued < LOW_WATER_SEC && !global_full) {
             // Sent with the next frame after the queue drains (the watchdog never writes).
             const size_t dropped = dropped_chunks_;
             dropped_chunks_ = 0;
@@ -399,8 +427,10 @@ private:
             }
             sendMessage({{"type", "flow_control"}, {"action", "resume"}});
         }
-        if (queued >= HIGH_WATER_SEC) {
-            pipeline_->markAudioLost();
+        if (queued >= HIGH_WATER_SEC || global_full) {
+            const char* why = global_full ? "queue_full" : "buffer_full";
+            // One count per utterance that lost audio, not per dropped frame.
+            if (pipeline_->markAudioLost(why)) InferenceStats::instance().addRejected(std::string(why) + "_audio");
             const size_t dropped = ++dropped_chunks_;
             if (!flow_paused_) {
                 flow_paused_ = true;
@@ -554,6 +584,7 @@ private:
     std::atomic<bool> flow_paused_{false};
     std::atomic<size_t> dropped_chunks_{0};
 
+    std::function<bool(const std::string&)> on_authenticated_;   // read thread only
     int max_silence_ms_ = MAX_SILENCE_SEC * 1000;
     std::chrono::milliseconds chunk_slot_timeout_{10000};
 

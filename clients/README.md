@@ -102,7 +102,7 @@ The client then waits for the `final` and closes the WebSocket. There is no end-
 - **`ready`**: session started, with `session_id` and the active `config`
 - **`segment`**: a confirmed chunk of text that never changes, with `utterance`, `index`, `start_ms` and `end_ms` (relative to the start of the utterance)
 - **`partial`**: a provisional guess for the open chunk only; the next `partial` or `segment` replaces it
-- **`final`**: the utterance is over; `text` is the concatenation of its segments. `reason` is absent for a client `commit`; `complete: false` means audio was lost (`gpu_timeout`, `decode_error`, `buffer_full`)
+- **`final`**: the utterance is over; `text` is the concatenation of its segments. `reason` is absent for a client `commit`; `complete: false` means audio was lost (`gpu_timeout`, `decode_error`, `buffer_full`, `queue_full`)
 - **`status`**: `state: "busy"` / `"ok"` when inference capacity is saturated / recovers
 - **`flow_control`**: `action: "pause"` / `"resume"` around decode-queue saturation
 - **`warning`**: non-fatal notice, e.g. `"code": "buffer_full"` when audio is being dropped

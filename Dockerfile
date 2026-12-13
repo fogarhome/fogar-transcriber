@@ -66,7 +66,6 @@ RUN mkdir -p src/whisper src/server src/server/handlers src/audio && \
           src/server/StreamingSession.cpp \
           src/server/AuthManager.cpp \
           src/server/ConnectionLimiter.cpp \
-          src/server/TrustedProxyResolver.cpp \
           src/server/ConnectionGuard.cpp \
           src/audio/AudioDecoder.cpp \
           src/server/MultipartParser.cpp \
