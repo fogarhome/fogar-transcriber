@@ -1,3 +1,13 @@
+## [5.0.0](https://github.com/fogarhome/fogar-transcriber/compare/v4.0.0...v5.0.0) (2026-12-13)
+
+### ⚠ BREAKING CHANGES
+
+* limits per credential and a global decode queue ([#108](https://github.com/fogarhome/fogar-transcriber/issues/108))
+
+### Features
+
+* limits per credential and a global decode queue ([#108](https://github.com/fogarhome/fogar-transcriber/issues/108)) ([86b7505](https://github.com/fogarhome/fogar-transcriber/commit/86b7505e80b9c281b6f4eaae28db99632593414b))
+
 ## [4.0.0](https://github.com/fogarhome/fogar-transcriber/compare/v3.2.0...v4.0.0) (2026-12-11)
 
 ### ⚠ BREAKING CHANGES
