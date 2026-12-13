@@ -1,3 +1,9 @@
+## [5.1.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.0.0...v5.1.0) (2026-12-13)
+
+### Features
+
+* POST /v1/audio/stream, a streaming upload on the same pipeline ([#109](https://github.com/fogarhome/fogar-transcriber/issues/109)) ([b3a7d86](https://github.com/fogarhome/fogar-transcriber/commit/b3a7d86dac9c1f54ecfed54cc2836d394349f38f))
+
 ## [5.0.0](https://github.com/fogarhome/fogar-transcriber/compare/v4.0.0...v5.0.0) (2026-12-13)
 
 ### ⚠ BREAKING CHANGES
