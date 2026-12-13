@@ -73,7 +73,8 @@ TEST(RoutesTest, SwitchesEnableHttpApiAndDisableMetrics) {
     EXPECT_EQ(statusFor(cfg, http::verb::post, "/v1/audio/transcriptions"), http::status::bad_request);
     EXPECT_EQ(statusFor(cfg, http::verb::get, "/metrics"), http::status::not_found);
     EXPECT_EQ(statusFor(cfg, http::verb::get, "/health"), http::status::ok);
-    EXPECT_EQ(enabledEndpoints(cfg), "WebSocket, GET /health, GET /ready, POST /v1/audio/transcriptions");
+    EXPECT_EQ(enabledEndpoints(cfg),
+              "WebSocket, GET /health, GET /ready, POST /v1/audio/transcriptions, POST /v1/audio/stream");
 }
 
 TEST(HttpRouterTest, MatchesFirstRegisteredRoute) {

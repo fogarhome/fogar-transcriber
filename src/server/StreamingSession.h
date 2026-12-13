@@ -23,6 +23,7 @@
 #include "whisper/InferenceStats.h"
 #include "server/SessionTracker.h"
 #include "server/ServerConfig.h"
+#include "server/SessionOptions.h"
 #include "AuthManager.h"
 #include "log/Log.h"
 #include "server/SocketUtil.h"
@@ -46,9 +47,6 @@ template <class StreamType>
 class StreamingSession : public std::enable_shared_from_this<StreamingSession<StreamType>>, public SessionTracker::SessionBase {
 public:
     static constexpr int kProtocol = 2;
-    /// The silence safety net: an utterance with speech and then this long without
-    /// any closes on its own (reason "silence_timeout"), keeping what was said.
-    static constexpr int MAX_SILENCE_SEC = 60;
 
     StreamingSession(StreamType&& ws, const ServerConfig& config, std::shared_ptr<AuthManager> auth_manager)
         : ws_(std::move(ws)), cfg_(config), auth_manager_(std::move(auth_manager)) {
@@ -208,22 +206,19 @@ private:
         }
     }
 
-    // Returns an error message, or "" if the start message is valid. Fills the outputs.
-    std::string validateStart(const json& msg, std::string& language, bool& partials,
-                              std::string& prompt, int& endpoint_ms) {
+    // Returns an error message, or "" if the start message is valid. Fills `opts`.
+    static std::string parseStart(const json& msg, SessionOptions& opts) {
         if (msg.contains("language")) {
             if (!msg["language"].is_string()) return "'language' must be a string";
-            language = msg["language"];
-            if (!isKnownLanguage(language)) return "Unknown 'language'";
+            opts.language = msg["language"];
         }
         if (msg.contains("partials")) {
             if (!msg["partials"].is_boolean()) return "'partials' must be true or false";
-            partials = msg["partials"];
+            opts.partials = msg["partials"];
         }
         if (msg.contains("prompt")) {
             if (!msg["prompt"].is_string()) return "'prompt' must be a string";
-            prompt = msg["prompt"];
-            if (prompt.size() > MAX_PROMPT_BYTES) return "'prompt' is longer than 1000 bytes";
+            opts.prompt = msg["prompt"];
         }
         if (msg.contains("endpointing") && !msg["endpointing"].is_null()) {
             const json& e = msg["endpointing"];
@@ -231,10 +226,12 @@ private:
                 return "'endpointing' must be {\"silence_ms\": integer}";
             }
             const int64_t v = e["silence_ms"];
-            if (v < MIN_ENDPOINT_MS || v > MAX_ENDPOINT_MS) return "'endpointing.silence_ms' must be 200-10000";
-            endpoint_ms = static_cast<int>(v);
+            if (v < SessionOptions::MIN_ENDPOINT_MS || v > SessionOptions::MAX_ENDPOINT_MS) {
+                return "'endpointing.silence_ms' must be 200-10000";
+            }
+            opts.endpoint_ms = static_cast<int>(v);
         }
-        return "";
+        return opts.check();
     }
 
     void handleStart(const json& msg) {
@@ -288,11 +285,8 @@ private:
             return;
         }
 
-        std::string language = "es";
-        bool partials = true;
-        std::string prompt;
-        int endpoint_ms = 0;
-        if (const std::string err = validateStart(msg, language, partials, prompt, endpoint_ms); !err.empty()) {
+        SessionOptions opts;
+        if (const std::string err = parseStart(msg, opts); !err.empty()) {
             Log::warn("Invalid start message", session_id_);
             sendError(err, "INVALID_CONFIG");
             return;
@@ -302,35 +296,7 @@ private:
             if (cfg_.vad_model_path.empty()) throw std::runtime_error("no VAD model configured (--vad-model)");
             whisper_context* ctx = ModelCache::instance().acquire(cfg_.model_path);
             model_acquired_ = true;
-
-            WhisperChunkDecoder::Params dp;
-            dp.language = language;
-            dp.n_threads = cfg_.whisper_threads;
-            dp.beam_size = cfg_.whisper_beam_size;
-            dp.temperature = cfg_.whisper_temperature;
-            dp.temperature_inc = cfg_.whisper_temperature_inc;
-            dp.no_speech_thold = cfg_.whisper_no_speech_thold;
-            dp.logprob_thold = cfg_.whisper_logprob_thold;
-            dp.initial_prompt = cfg_.whisper_initial_prompt;
-            if (!prompt.empty()) {
-                if (!dp.initial_prompt.empty()) dp.initial_prompt += ' ';
-                dp.initial_prompt += prompt;
-            }
-
-            SpeechSegmenter::Config sc;
-            sc.threshold = cfg_.vad_threshold;
-            sc.max_chunk_ms = partials ? 10000 : 20000;   // a partial never decodes more than 10 s
-            sc.endpoint_silence_ms = endpoint_ms;
-            sc.max_silence_ms = max_silence_ms_;
-
-            TranscriptionPipeline::Config pc;
-            pc.partials = partials;
-            pc.chunk_slot_timeout = chunk_slot_timeout_;
-
-            auto pipeline = std::make_unique<TranscriptionPipeline>(
-                std::make_unique<SpeechSegmenter>(
-                    std::make_unique<SileroFrameVad>(cfg_.vad_model_path, cfg_.whisper_threads), sc),
-                std::make_unique<WhisperChunkDecoder>(ctx, dp), pc, pipelineCallbacks());
+            auto pipeline = makePipeline(cfg_, ctx, opts, pipelineCallbacks(), max_silence_ms_, chunk_slot_timeout_);
             {
                 std::lock_guard<std::mutex> lock(pipeline_mutex_);
                 pipeline_ = std::move(pipeline);
@@ -346,13 +312,13 @@ private:
 
         // language is client-controlled: not logged (the client gets it back in "ready").
         Log::info("Session ready (beam=" + std::to_string(cfg_.whisper_beam_size) +
-                  ", partials=" + (partials ? "on" : "off") +
-                  ", endpointing_ms=" + std::to_string(endpoint_ms) + ")", session_id_);
-        json config = {{"language", language},
+                  ", partials=" + (opts.partials ? "on" : "off") +
+                  ", endpointing_ms=" + std::to_string(opts.endpoint_ms) + ")", session_id_);
+        json config = {{"language", opts.language},
                        {"sample_rate", 16000},
-                       {"partials", partials},
+                       {"partials", opts.partials},
                        {"beam_size", cfg_.whisper_beam_size},
-                       {"endpointing", endpoint_ms > 0 ? json{{"silence_ms", endpoint_ms}} : json(nullptr)}};
+                       {"endpointing", opts.endpoint_ms > 0 ? json{{"silence_ms", opts.endpoint_ms}} : json(nullptr)}};
         sendMessage({{"type", "ready"}, {"protocol", kProtocol}, {"session_id", session_id_}, {"config", config}});
     }
 
@@ -500,18 +466,6 @@ private:
         }
     }
 
-    // ISO 639-1 code known to Whisper, or "auto". Checked without whisper_lang_id(),
-    // which logs unknown codes: client text must not reach the logs.
-    static bool isKnownLanguage(const std::string& lang) {
-        if (lang == "auto") return true;
-        if (lang.size() < 2 || lang.size() > 3) return false;
-        for (char c : lang) if (c < 'a' || c > 'z') return false;
-        for (int i = 0; i <= whisper_lang_max_id(); ++i) {
-            if (lang == whisper_lang_str(i)) return true;
-        }
-        return false;
-    }
-
     void stopWatchdog() {
         {
             std::lock_guard<std::mutex> lk(watchdog_mutex_);
@@ -547,9 +501,6 @@ private:
     // 1 MB = ~16 s of float32 audio @ 16 kHz, far beyond any legitimate chunk or JSON message.
     static constexpr size_t MAX_MESSAGE_BYTES = 1 * 1024 * 1024;
     static constexpr size_t MAX_BYTES_PER_WINDOW = 200 * 1024 * 3;
-    static constexpr size_t MAX_PROMPT_BYTES = 1000;
-    static constexpr int MIN_ENDPOINT_MS = 200;
-    static constexpr int MAX_ENDPOINT_MS = 10000;
     static constexpr double HIGH_WATER_SEC = 20.0;   // queued audio before dropping
     static constexpr double LOW_WATER_SEC = 10.0;    // queued audio to resume
     static constexpr size_t WARNING_INTERVAL_CHUNKS = 10;
@@ -585,7 +536,7 @@ private:
     std::atomic<size_t> dropped_chunks_{0};
 
     std::function<bool(const std::string&)> on_authenticated_;   // read thread only
-    int max_silence_ms_ = MAX_SILENCE_SEC * 1000;
+    int max_silence_ms_ = SessionOptions::MAX_SILENCE_SEC * 1000;
     std::chrono::milliseconds chunk_slot_timeout_{10000};
 
     std::thread watchdog_;

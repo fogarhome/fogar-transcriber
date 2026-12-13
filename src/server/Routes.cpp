@@ -39,6 +39,6 @@ HttpRouter buildRouter(const ServerConfig& config,
 std::string enabledEndpoints(const ServerConfig& config) {
     std::string s = "WebSocket, GET /health, GET /ready";
     if (config.enable_metrics)  s += ", GET /metrics";
-    if (config.enable_http_api) s += ", POST /v1/audio/transcriptions";
+    if (config.enable_http_api) s += ", POST /v1/audio/transcriptions, POST /v1/audio/stream";
     return s;
 }
