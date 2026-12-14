@@ -290,6 +290,7 @@ TEST_F(PipelineTest, PartialsOffNeverDecodesTheOpenChunk) {
     ASSERT_TRUE(sink_.waitFinals(1));
     EXPECT_EQ(log_->partials(), 0);
     EXPECT_EQ(sink_.partialCount(), 0u);
+    EXPECT_EQ(sink_.segments.size(), 2u);                          // the pause cut two chunks
     EXPECT_EQ(log_->chunkSizes().size(), sink_.segments.size());   // only chunk decodes
 }
 
