@@ -365,7 +365,7 @@ private:
         const auto now = std::chrono::steady_clock::now();
         bytes_received_in_window_ += size;
         if (now - rate_limit_start_ >= std::chrono::seconds(3)) {
-            if (bytes_received_in_window_ > MAX_BYTES_PER_WINDOW) {
+            if (bytes_received_in_window_ > cfg_.max_input_bytes_per_window) {
                 Log::warn("Rate limit exceeded (" + std::to_string(bytes_received_in_window_) + " bytes)", session_id_);
                 closeWith(websocket::close_code::policy_error, "Rate limit exceeded");
                 return;
@@ -500,7 +500,6 @@ private:
 
     // 1 MB = ~16 s of float32 audio @ 16 kHz, far beyond any legitimate chunk or JSON message.
     static constexpr size_t MAX_MESSAGE_BYTES = 1 * 1024 * 1024;
-    static constexpr size_t MAX_BYTES_PER_WINDOW = 200 * 1024 * 3;
     static constexpr double HIGH_WATER_SEC = 20.0;   // queued audio before dropping
     static constexpr double LOW_WATER_SEC = 10.0;    // queued audio to resume
     static constexpr size_t WARNING_INTERVAL_CHUNKS = 10;
