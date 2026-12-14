@@ -277,6 +277,22 @@ TEST_F(PipelineTest, PartialsCoverOnlyTheOpenChunkAndNeverDelayAChunk) {
     EXPECT_LE(sink_.partials.size(), 14u);
 }
 
+// partials:false is the cheap session: not one decode of the open chunk, even with the
+// same live audio that gives partials above.
+TEST_F(PipelineTest, PartialsOffNeverDecodesTheOpenChunk) {
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.partial_interval = 100ms;
+    auto p = make({}, cfg);
+    auto audio = tone(2.0); auto s = tone(0.6, 0.0f); auto b = tone(1.5);
+    audio.insert(audio.end(), s.begin(), s.end()); audio.insert(audio.end(), b.begin(), b.end());
+    feedLive(*p, audio, /*real_time=*/true);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(log_->partials(), 0);
+    EXPECT_EQ(sink_.partialCount(), 0u);
+    EXPECT_EQ(log_->chunkSizes().size(), sink_.segments.size());   // only chunk decodes
+}
+
 TEST_F(PipelineTest, NoPartialWhenTheGpuIsBusyAndSegmentsKeepTheirOrder) {
     InferenceLimiter::instance().setMaxConcurrency(1);
     auto held = std::make_unique<InferenceLimiter::Guard>();
