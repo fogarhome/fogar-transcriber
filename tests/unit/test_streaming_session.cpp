@@ -756,26 +756,18 @@ TEST_F(StreamingSessionTest, LogsNeverContainTranscriptText) {
 
 // ── Segmenter configuration ─────────────────────────────────────────────────
 
-// Partials must not shorten the forced cut: 10 s chunks made Whisper drop the words
-// at the extra chunk edges (FLEURS long dictations).
-TEST(SegmenterConfig, ForcedCutIs20sWithPartials) {
-    ServerConfig cfg;
-    cfg.vad_threshold = 0.6f;
-    SessionOptions opts;
-    opts.partials = true;
-    opts.endpoint_ms = 1000;
-    const auto sc = segmenterConfig(cfg, opts, 60000);
-    EXPECT_EQ(sc.max_chunk_ms, 20000);
-    EXPECT_FLOAT_EQ(sc.threshold, 0.6f);
-    EXPECT_EQ(sc.endpoint_silence_ms, 1000);
-    EXPECT_EQ(sc.max_silence_ms, 60000);
-}
-
-TEST(SegmenterConfig, ForcedCutIs20sWithoutPartials) {
-    ServerConfig cfg;
-    SessionOptions opts;
-    opts.partials = false;
-    const auto sc = segmenterConfig(cfg, opts, 60000);
-    EXPECT_EQ(sc.max_chunk_ms, 20000);
-    EXPECT_EQ(sc.endpoint_silence_ms, 0);
+// Partials must not shorten the forced cut (10 s chunks lost words at their edges).
+TEST(SegmenterConfig, ForcedCutIs20sWithOrWithoutPartials) {
+    for (bool partials : {true, false}) {
+        ServerConfig cfg;
+        cfg.vad_threshold = 0.6f;
+        SessionOptions opts;
+        opts.partials = partials;
+        opts.endpoint_ms = 1000;
+        const auto sc = segmenterConfig(cfg, opts, 45000);   // not the Config defaults
+        EXPECT_EQ(sc.max_chunk_ms, 20000) << "partials=" << partials;
+        EXPECT_FLOAT_EQ(sc.threshold, 0.6f);
+        EXPECT_EQ(sc.endpoint_silence_ms, 1000);
+        EXPECT_EQ(sc.max_silence_ms, 45000);
+    }
 }

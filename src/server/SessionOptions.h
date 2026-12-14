@@ -50,9 +50,7 @@ struct SessionOptions {
 };
 
 /// How the session's audio is cut. The forced cut is 20 s with or without partials:
-/// Whisper drops words at the edges of chunks that start or end mid-sentence, and
-/// 10 s chunks doubled those edges. The encoder always runs its full 30 s context,
-/// so a shorter open chunk would not make a partial much cheaper.
+/// shorter chunks make Whisper drop words at their edges (see whisper-realtime/pipeline.md).
 inline SpeechSegmenter::Config segmenterConfig(const ServerConfig& cfg, const SessionOptions& opts,
                                                int max_silence_ms) {
     SpeechSegmenter::Config sc;
