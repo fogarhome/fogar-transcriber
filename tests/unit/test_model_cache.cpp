@@ -103,6 +103,22 @@ TEST_F(ModelCacheTest, GuardReleasesOnExceptionPath) {
     EXPECT_EQ(ModelCache::instance().refCount(), 0);
 }
 
+// Regression: exiting the process with the model still cached used to kill CUDA builds.
+// The cache's static destructor freed the GPU buffers after the CUDA runtime had started
+// shutting down ("CUDA error: driver shutting down" -> ggml_abort; exit 139 on `docker stop`).
+// A CPU build exited cleanly even before the fix, so this only guards CUDA builds.
+using ModelCacheDeathTest = ModelCacheTest;
+
+TEST_F(ModelCacheDeathTest, ProcessExitWithModelLoadedIsClean) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            ModelCache::instance().acquire(MODEL_PATH);  // GPU when the build has it
+            std::exit(0);                                // runs the static destructors
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
 // Standalone test — runs even when the model file is absent.
 // Verifies that a failed Guard construction (acquire throws) does not call
 // release(), keeping the ref count unchanged. This documents the C++ rule
