@@ -7,8 +7,11 @@ name: PR title
 #   - a breaking marker ('!' in the title or in a commit header, or a
 #     BREAKING CHANGE note in the body or a commit) needs the 'breaking-change'
 #     label, so a major release is never an accident (v5.0.0 was one).
+# Only PRs into main drive a release; a PR into a feature branch is checked
+# again when that branch is proposed to main.
 on:
   pull_request:
+    branches: [main]
     types: [opened, edited, synchronize, reopened, labeled, unlabeled]
 
 permissions:

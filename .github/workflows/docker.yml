@@ -11,6 +11,7 @@ on:
       - CMakeLists.txt
       - src/**
       - third_party/**
+      - .gitmodules
       - scripts/generate_certs.sh
       - .github/workflows/docker.yml
   push:
@@ -21,6 +22,7 @@ on:
       - CMakeLists.txt
       - src/**
       - third_party/**
+      - .gitmodules
       - scripts/generate_certs.sh
       - .github/workflows/docker.yml
 
@@ -54,7 +56,9 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       # mode=max also caches the whisper.cpp/CUDA stage, so only PRs that touch
-      # third_party/ or CMakeLists.txt pay for the CUDA kernels again.
+      # third_party/ or CMakeLists.txt pay for the CUDA kernels again. Only main
+      # writes the cache: PR scopes would fill the 10 GB repo limit and evict it.
+      # ignore-error keeps a cache-service hiccup from failing the build.
       - name: Build image (no push)
         uses: docker/build-push-action@v7
         with:
@@ -62,4 +66,4 @@ jobs:
           push: false
           tags: fogar-transcriber:ci
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,ignore-error=true' || '' }}
