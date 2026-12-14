@@ -349,7 +349,9 @@ ServerConfig parseArgs(int argc, char* argv[]) {
 int main(int argc, char* argv[]) {
     try {
         loadDotEnv(extractEnvFile(argc, argv));
-        installWhisperLogFilter(env("LOG_LEVEL") == "debug");
+        const std::string log_level = env("LOG_LEVEL");
+        installWhisperLogFilter(log_level == "debug");
+        if (!log_level.empty() && log_level != "debug") Log::warn("LOG_LEVEL only accepts 'debug'; ignored");
 
         ServerConfig config = parseArgs(argc, argv);
 

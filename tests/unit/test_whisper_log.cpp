@@ -12,6 +12,7 @@ TEST(WhisperLog, OnlyWarningsAndErrorsPassByDefault) {
 
 TEST(WhisperLog, ContinuationFollowsThePreviousFragment) {
     bool last = false;
+    EXPECT_FALSE(whisperLogPasses(GGML_LOG_LEVEL_CONT, false, last));   // nothing to continue yet
     whisperLogPasses(GGML_LOG_LEVEL_INFO, false, last);
     EXPECT_FALSE(whisperLogPasses(GGML_LOG_LEVEL_CONT, false, last));
     whisperLogPasses(GGML_LOG_LEVEL_ERROR, false, last);
