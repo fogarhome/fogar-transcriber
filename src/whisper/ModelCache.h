@@ -176,11 +176,8 @@ public:
         cv_.notify_all();
         if (unload_future_.valid())
             unload_future_.get();
-        // ctx_ is safe to access now: timer task has exited
-        if (ctx_) {
-            whisper_free(ctx_);
-            ctx_ = nullptr;
-        }
+        // Do not free ctx_ here: at static-destruction time the CUDA runtime may be shutting
+        // down and cudaFree aborts. The OS reclaims the memory at exit.
     }
 
 private:

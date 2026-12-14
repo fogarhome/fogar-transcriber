@@ -508,15 +508,19 @@ int main(int argc, char* argv[]) {
         Log::info("Waiting up to " + std::to_string(config.shutdown_timeout_sec) +
                   "s for " + std::to_string(session_threads.size()) + " session(s) to finish...");
 
-        std::atomic<bool> all_joined{false};
-        std::thread watchdog([&all_joined, timeout = config.shutdown_timeout_sec]() {
+        // static: the detached watchdog may still read it for up to 100 ms after main returns.
+        static std::atomic<bool> all_joined{false};
+        std::thread watchdog([ timeout = config.shutdown_timeout_sec]() {
             auto deadline = std::chrono::steady_clock::now() +
                             std::chrono::seconds(timeout);
             while (!all_joined) {
                 if (std::chrono::steady_clock::now() >= deadline) {
                     Log::warn("Shutdown timeout (" + std::to_string(timeout) +
                               "s) exceeded, forcing exit");
-                    std::exit(0);
+                    // _Exit, not exit: session threads are still running, and running the
+                    // static destructors under them crashes the process (SIGSEGV, exit 139).
+                    // Log lines are already flushed (std::endl); the OS reclaims the rest.
+                    std::_Exit(0);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(100)); // poll every 100 ms
             }
