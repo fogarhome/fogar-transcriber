@@ -508,8 +508,9 @@ int main(int argc, char* argv[]) {
         Log::info("Waiting up to " + std::to_string(config.shutdown_timeout_sec) +
                   "s for " + std::to_string(session_threads.size()) + " session(s) to finish...");
 
-        std::atomic<bool> all_joined{false};
-        std::thread watchdog([&all_joined, timeout = config.shutdown_timeout_sec]() {
+        // static: the detached watchdog may still read it for up to 100 ms after main returns.
+        static std::atomic<bool> all_joined{false};
+        std::thread watchdog([ timeout = config.shutdown_timeout_sec]() {
             auto deadline = std::chrono::steady_clock::now() +
                             std::chrono::seconds(timeout);
             while (!all_joined) {

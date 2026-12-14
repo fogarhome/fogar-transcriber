@@ -106,7 +106,7 @@ TEST_F(ModelCacheTest, GuardReleasesOnExceptionPath) {
 // Regression: exiting the process with the model still cached used to kill CUDA builds.
 // The cache's static destructor freed the GPU buffers after the CUDA runtime had started
 // shutting down ("CUDA error: driver shutting down" -> ggml_abort; exit 139 on `docker stop`).
-// A CPU build exited cleanly even before the fix, so this only guards CUDA builds.
+// shortcut: CUDA-only guard, not run in CI (CPU build, no model): run it by hand on a GPU host.
 using ModelCacheDeathTest = ModelCacheTest;
 
 TEST_F(ModelCacheDeathTest, ProcessExitWithModelLoadedIsClean) {

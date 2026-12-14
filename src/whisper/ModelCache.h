@@ -176,11 +176,8 @@ public:
         cv_.notify_all();
         if (unload_future_.valid())
             unload_future_.get();
-        // The model is deliberately not freed here. This destructor only runs during static
-        // destruction at process exit, when the CUDA runtime may already be shutting down:
-        // cudaFree then fails and ggml aborts ("CUDA error: driver shutting down", exit 139
-        // on `docker stop`). The OS reclaims host and GPU memory at exit; call forceUnload()
-        // first to free it earlier.
+        // Do not free ctx_ here: at static-destruction time the CUDA runtime may be shutting
+        // down and cudaFree aborts. The OS reclaims the memory at exit.
     }
 
 private:
