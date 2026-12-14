@@ -516,7 +516,10 @@ int main(int argc, char* argv[]) {
                 if (std::chrono::steady_clock::now() >= deadline) {
                     Log::warn("Shutdown timeout (" + std::to_string(timeout) +
                               "s) exceeded, forcing exit");
-                    std::exit(0);
+                    // _Exit, not exit: session threads are still running, and running the
+                    // static destructors under them crashes the process (SIGSEGV, exit 139).
+                    // Log lines are already flushed (std::endl); the OS reclaims the rest.
+                    std::_Exit(0);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(100)); // poll every 100 ms
             }
