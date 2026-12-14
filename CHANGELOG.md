@@ -1,3 +1,12 @@
+## [5.1.2](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.1...v5.1.2) (2026-12-14)
+
+### Bug Fixes
+
+* log which device the model loaded on ([61dd762](https://github.com/fogarhome/fogar-transcriber/commit/61dd762a3df960f2b40dddcba80287187d6233a1)), references [#116](https://github.com/fogarhome/fogar-transcriber/issues/116)
+* print only warnings and errors from whisper.cpp and ggml ([df1c703](https://github.com/fogarhome/fogar-transcriber/commit/df1c703c4580fd1dee537e6adda63876b97aa9ca)), references [#116](https://github.com/fogarhome/fogar-transcriber/issues/116)
+* print only warnings and errors from whisper.cpp/ggml and rotate container logs ([#117](https://github.com/fogarhome/fogar-transcriber/issues/117)) ([eebbaa1](https://github.com/fogarhome/fogar-transcriber/commit/eebbaa18a1fd693512a81793acca91f52df92c48)), closes [#116](https://github.com/fogarhome/fogar-transcriber/issues/116)
+* quiet whisper.cpp/ggml logs and rotate Docker logs ([#118](https://github.com/fogarhome/fogar-transcriber/issues/118)) ([9eb5a67](https://github.com/fogarhome/fogar-transcriber/commit/9eb5a679146deac166194c6cb9fa2c8ccd1a1e8f)), closes [#116](https://github.com/fogarhome/fogar-transcriber/issues/116) [#117](https://github.com/fogarhome/fogar-transcriber/issues/117), references [#117](https://github.com/fogarhome/fogar-transcriber/issues/117)
+
 ## [5.1.1](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.0...v5.1.1) (2026-12-14)
 
 ### Bug Fixes
