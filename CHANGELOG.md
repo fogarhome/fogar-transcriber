@@ -1,3 +1,12 @@
+## [5.1.1](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.0...v5.1.1) (2026-12-14)
+
+### Bug Fixes
+
+* do not free the cached model at process exit ([067d594](https://github.com/fogarhome/fogar-transcriber/commit/067d594c2a128dd97c5fdf29f2b584539c6c70d3))
+* exit cleanly on shutdown instead of SIGSEGV after a session ([#114](https://github.com/fogarhome/fogar-transcriber/issues/114)) ([d1f5144](https://github.com/fogarhome/fogar-transcriber/commit/d1f514433cdd28e00c7aa41eda2e39abb49ea4cb)), closes [#113](https://github.com/fogarhome/fogar-transcriber/issues/113) [#112](https://github.com/fogarhome/fogar-transcriber/issues/112)
+* force-exit with _Exit when the shutdown timeout fires ([812fb02](https://github.com/fogarhome/fogar-transcriber/commit/812fb02a1b91639240d166150ccad07014401b80))
+* no SIGSEGV on shutdown after a session (CUDA freed during static destruction) ([#112](https://github.com/fogarhome/fogar-transcriber/issues/112)) ([b6dc0fb](https://github.com/fogarhome/fogar-transcriber/commit/b6dc0fb60feaeb0c9c2d93bdea9396f094d02329))
+
 ## [5.1.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.0.0...v5.1.0) (2026-12-13)
 
 ### Features
