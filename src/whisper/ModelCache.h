@@ -6,6 +6,7 @@
 #include <chrono>
 #include <functional>
 #include <whisper.h>
+#include <ggml-backend.h>
 #include "log/Log.h"
 
 /**
@@ -81,8 +82,24 @@ public:
 
         loaded_path_ = model_path;
         ref_count_ = 1;
-        Log::info("ModelCache: model loaded successfully");
+        logDevice(use_gpu);
         return ctx_;
+    }
+
+    /// whisper.cpp reports its device at INFO, which the log filter drops: say it here,
+    /// so a container that lost its GPU and fell back to the CPU shows up in the logs.
+    static void logDevice(bool use_gpu) {
+        std::string gpu;
+        for (size_t i = 0; i < ggml_backend_dev_count() && gpu.empty(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(d);
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                gpu = ggml_backend_dev_description(d);
+            }
+        }
+        if (!use_gpu) Log::info("ModelCache: model loaded on CPU");
+        else if (gpu.empty()) Log::warn("ModelCache: no GPU found, model loaded on CPU");
+        else Log::info("ModelCache: model loaded on GPU (" + gpu + ")");
     }
 
     /**
