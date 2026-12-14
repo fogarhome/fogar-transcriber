@@ -699,6 +699,7 @@ TEST_F(StreamingSessionTest, BackPressurePausesThenResumesWhenTheQueueDrains) {
     } join_on_exit{keep_sending, resumed};
     while (ofType(msgs, "flow_control").size() < 2) msgs.push_back(client.recvJson());
     resumed = true;
+    keep_sending.join();   // before sendJson below: never two writers on one stream
     EXPECT_EQ(ofType(msgs, "flow_control").back()["action"], "resume");
     EXPECT_FALSE(ofType(msgs, "warning").empty());
     EXPECT_EQ(ofType(msgs, "warning").back()["code"], "buffer_full");
