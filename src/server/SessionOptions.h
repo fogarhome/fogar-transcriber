@@ -1,12 +1,15 @@
 #pragma once
 #include <whisper.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "server/ServerConfig.h"
+#include "text/TextRules.h"
 #include "whisper/ChunkDecoder.h"
 #include "whisper/SpeechSegmenter.h"
 #include "whisper/TranscriptionPipeline.h"
@@ -20,11 +23,19 @@ struct SessionOptions {
     static constexpr size_t MAX_PROMPT_BYTES = 1000;
     static constexpr int MIN_ENDPOINT_MS = 200;
     static constexpr int MAX_ENDPOINT_MS = 10000;
+    static constexpr size_t MAX_VOCABULARY_TERMS = 100;
+    static constexpr size_t MAX_TERM_BYTES = 40;
+    static constexpr size_t MAX_REPLACEMENTS = 200;
+    static constexpr size_t MAX_REPLACEMENT_BYTES = 60;
+    static constexpr size_t MAX_REPLACEMENT_ID_BYTES = 64;
+    static constexpr int VOCAB_MAX_TOKENS = 150;   // of Whisper's 224 prompt tokens
 
     std::string language = "es";
     bool partials = true;
     std::string prompt;
     int endpoint_ms = 0;   // 0 = the client ends utterances
+    std::vector<std::string> vocabulary;            // most important first; personal data, never logged
+    std::vector<text::Replacement> replacements;    // personal data, never logged
 
     /// ISO 639-1 code known to Whisper, or "auto". Checked without whisper_lang_id(),
     /// which logs unknown codes: client text must not reach the logs.
@@ -38,12 +49,34 @@ struct SessionOptions {
         return false;
     }
 
+    /// Replacement ids are echoed back to the client: keep them to a plain charset.
+    static bool isValidId(const std::string& id) {
+        if (id.empty() || id.size() > MAX_REPLACEMENT_ID_BYTES) return false;
+        return std::all_of(id.begin(), id.end(), [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        });
+    }
+
     /// "" if valid, else an error message safe to send back (no client text in it).
     std::string check() const {
         if (!isKnownLanguage(language)) return "Unknown 'language'";
         if (prompt.size() > MAX_PROMPT_BYTES) return "'prompt' is longer than 1000 bytes";
         if (endpoint_ms != 0 && (endpoint_ms < MIN_ENDPOINT_MS || endpoint_ms > MAX_ENDPOINT_MS)) {
             return "endpointing silence must be 200-10000 ms";
+        }
+        if (vocabulary.size() > MAX_VOCABULARY_TERMS) return "'vocabulary' holds more than 100 terms";
+        for (const auto& t : vocabulary) {
+            if (t.empty() || t.size() > MAX_TERM_BYTES || text::hasControlChar(t)) {
+                return "'vocabulary' terms must be 1-40 bytes without control characters";
+            }
+        }
+        if (replacements.size() > MAX_REPLACEMENTS) return "'replacements' holds more than 200 rules";
+        for (const auto& r : replacements) {
+            if (r.from.empty() || r.from.size() > MAX_REPLACEMENT_BYTES || text::hasControlChar(r.from) ||
+                r.to.empty() || r.to.size() > MAX_REPLACEMENT_BYTES || text::hasControlChar(r.to)) {
+                return "'replacements' from/to must be 1-60 bytes without control characters";
+            }
+            if (!isValidId(r.id)) return "'replacements' ids must be 1-64 characters of A-Z a-z 0-9 _ -";
         }
         return "";
     }
@@ -55,8 +88,19 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
                                                            const SessionOptions& opts,
                                                            TranscriptionPipeline::Callbacks callbacks,
                                                            int max_silence_ms,
-                                                           std::chrono::milliseconds chunk_slot_timeout) {
+                                                           std::chrono::milliseconds chunk_slot_timeout,
+                                                           int* vocabulary_used = nullptr) {
     if (cfg.vad_model_path.empty()) throw std::runtime_error("no VAD model configured (--vad-model)");
+
+    // Counted with the model's own tokenizer: whisper.cpp keeps only the last 224
+    // prompt tokens and drops the start silently.
+    const text::VocabularyPrompt vocab = text::buildVocabularyPrompt(
+        opts.vocabulary, SessionOptions::VOCAB_MAX_TOKENS, [ctx](const std::string& s) {
+            std::vector<whisper_token> tokens(512);
+            const int n = whisper_tokenize(ctx, s.c_str(), tokens.data(), static_cast<int>(tokens.size()));
+            return n < 0 ? -n : n;   // negative: the buffer was too small, -n tokens needed
+        });
+    if (vocabulary_used) *vocabulary_used = vocab.used;
 
     WhisperChunkDecoder::Params dp;
     dp.language = opts.language;
@@ -66,10 +110,12 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
     dp.temperature_inc = cfg.whisper_temperature_inc;
     dp.no_speech_thold = cfg.whisper_no_speech_thold;
     dp.logprob_thold = cfg.whisper_logprob_thold;
+    // Server prompt, then the session's vocabulary, then the client's prompt.
     dp.initial_prompt = cfg.whisper_initial_prompt;
-    if (!opts.prompt.empty()) {
+    for (const std::string* part : {&vocab.prompt, &opts.prompt}) {
+        if (part->empty()) continue;
         if (!dp.initial_prompt.empty()) dp.initial_prompt += ' ';
-        dp.initial_prompt += opts.prompt;
+        dp.initial_prompt += *part;
     }
 
     SpeechSegmenter::Config sc;
@@ -81,6 +127,7 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
     TranscriptionPipeline::Config pc;
     pc.partials = opts.partials;
     pc.chunk_slot_timeout = chunk_slot_timeout;
+    pc.replacements = text::Replacements(opts.replacements);
 
     return std::make_unique<TranscriptionPipeline>(
         std::make_unique<SpeechSegmenter>(std::make_unique<SileroFrameVad>(cfg.vad_model_path, cfg.whisper_threads), sc),

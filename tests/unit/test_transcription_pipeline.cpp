@@ -307,6 +307,30 @@ TEST_F(PipelineTest, PartialsNeverTakeTheLastFreeSlot) {
     EXPECT_EQ(sink_.segmentTexts().size(), 1u);  // chunks still get it
 }
 
+// Segments show their own text with the rules applied; the final applies them once
+// over the whole raw utterance, so a rule spanning two segments still applies; the
+// prompt keeps Whisper's raw text.
+TEST_F(PipelineTest, ReplacementsApplyToSegmentsAndOnceToTheWholeFinal) {
+    log_->respond = [](size_t samples, int) {
+        return samples > 2 * kRate ? std::string(" sobre Mine pul") : std::string(" request hecho");
+    };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.replacements = text::Replacements({{"r1", "mine", "main"}, {"r2", "pul request", "pull request"},
+                                           {"r3", "nunca", "jamás"}});
+    auto p = make({}, cfg);
+    auto audio = tone(2.2); auto s = tone(0.6, 0.0f); auto b = tone(1.5);
+    audio.insert(audio.end(), s.begin(), s.end()); audio.insert(audio.end(), b.begin(), b.end());
+    feedLive(*p, audio);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.segmentTexts(), (std::vector<std::string>{" sobre main pul", " request hecho"}));
+    EXPECT_EQ(sink_.finals[0].text, " sobre main pull request hecho");
+    EXPECT_EQ(sink_.finals[0].applied_replacements, (std::vector<std::string>{"r1", "r2"}));
+    std::lock_guard<std::mutex> l(log_->m);
+    ASSERT_EQ(log_->prompts.size(), 2u);
+    EXPECT_EQ(log_->prompts[1], " sobre Mine pul");   // raw, as Whisper wrote it
+}
+
 TEST_F(PipelineTest, AHallucinatedLastChunkIsDroppedAndTheFinalStaysComplete) {
     log_->respond = [](size_t samples, int) {
         return samples < 2 * kRate ? std::string(" la la la la la la") : std::string(" hola");

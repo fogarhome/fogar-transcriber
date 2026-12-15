@@ -193,8 +193,10 @@ void TranscriptionPipeline::decodeChunk(const Job& job) {
         Log::warn("Dropping hallucinated chunk (len=" + std::to_string(text.size()) + ")");
         return;
     }
+    // The raw text feeds the prompt and the final; the client sees it with its rules applied.
     utterance_text_ += text;
-    safeCall("onSegment", cb_.onSegment, job.utterance, utterance_index_, text,
+    const std::string shown = cfg_.replacements.apply(text).text;
+    safeCall("onSegment", cb_.onSegment, job.utterance, utterance_index_, shown,
              job.chunk.start_sample / 16, job.chunk.end_sample / 16);
     ++utterance_index_;
 }
@@ -210,7 +212,11 @@ void TranscriptionPipeline::finish(const Job& job) {
     }
     Final f;
     f.utterance = job.utterance;
-    f.text = std::move(utterance_text_);
+    // Rules run once over the whole raw utterance, so one that spans two segments
+    // applies here even though each segment showed it unchanged.
+    auto replaced = cfg_.replacements.apply(utterance_text_);
+    f.text = std::move(replaced.text);
+    f.applied_replacements = std::move(replaced.applied);
     f.complete = !gpu_timeout_ && !decode_error_ && lost.empty();
     if (gpu_timeout_) f.reason = "gpu_timeout";
     else if (decode_error_) f.reason = "decode_error";
@@ -256,7 +262,7 @@ void TranscriptionPipeline::maybePartial(std::unique_lock<std::mutex>& lock) {
     // A chunk or an end arrived meanwhile: this guess is already stale.
     if (!queue_.empty() || stopping_ || blank(text) || isHallucination(text)) return;
     lock.unlock();
-    safeCall("onPartial", cb_.onPartial, utterance, text);
+    safeCall("onPartial", cb_.onPartial, utterance, cfg_.replacements.apply(text).text);
     lock.lock();
 }
 

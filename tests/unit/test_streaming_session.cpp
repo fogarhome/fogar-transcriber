@@ -248,6 +248,52 @@ TEST_F(StreamingSessionTest, EndpointingAndPartialsAreEchoedInReady) {
     EXPECT_EQ(msg["config"]["endpointing"]["silence_ms"], 1000);
 }
 
+TEST_F(StreamingSessionTest, VocabularyAndReplacementsAreCountedInReady) {
+    auto client = connect(startServer());
+    client.sendJson({{"type", "start"}, {"protocol", 2},
+                     {"vocabulary", {"Docker", "rebase", "worktree"}},
+                     {"replacements", {{{"id", "r1"}, {"from", "mine"}, {"to", "main"}}}}});
+    auto msg = client.recvJson();
+    ASSERT_EQ(msg["type"], "ready") << msg.dump();
+    EXPECT_EQ(msg["config"]["vocabulary_used"], 3);
+    EXPECT_EQ(msg["config"]["replacements_used"], 1);
+
+    auto plain = connect(startServerPortForTests_);
+    plain.sendJson({{"type", "start"}, {"protocol", 2}});
+    auto ready = plain.recvJson();
+    EXPECT_EQ(ready["config"]["vocabulary_used"], 0);   // present even when unused: the client can rely on it
+    EXPECT_EQ(ready["config"]["replacements_used"], 0);
+}
+
+TEST_F(StreamingSessionTest, InvalidVocabularyAndReplacementsAreRejected) {
+    auto client = connect(startServer());
+    json too_many_terms = json::array();
+    for (int i = 0; i < 101; ++i) too_many_terms.push_back("t" + std::to_string(i));
+    json too_many_rules = json::array();
+    for (int i = 0; i < 201; ++i) too_many_rules.push_back({{"id", "r" + std::to_string(i)}, {"from", "a"}, {"to", "b"}});
+    const std::vector<json> bad = {
+        {{"vocabulary", "Docker"}},
+        {{"vocabulary", {"Docker", 7}}},
+        {{"vocabulary", too_many_terms}},
+        {{"vocabulary", {std::string(41, 'a')}}},
+        {{"vocabulary", {""}}},
+        {{"vocabulary", {"line\nbreak"}}},
+        {{"replacements", {{{"from", "a"}, {"to", "b"}}}}},
+        {{"replacements", {{{"id", "r 1"}, {"from", "a"}, {"to", "b"}}}}},
+        {{"replacements", {{{"id", "r1"}, {"from", ""}, {"to", "b"}}}}},
+        {{"replacements", {{{"id", "r1"}, {"from", std::string(61, 'a')}, {"to", "b"}}}}},
+        {{"replacements", too_many_rules}},
+    };
+    for (const auto& extra : bad) {
+        json msg = {{"type", "start"}, {"protocol", 2}};
+        msg.update(extra);
+        client.sendJson(msg);
+        auto reply = client.recvJson();
+        EXPECT_EQ(reply["code"], "INVALID_CONFIG") << extra.dump().substr(0, 120);
+    }
+    client.start({{"vocabulary", {std::string(40, 'a')}}});   // the edge is valid
+}
+
 TEST_F(StreamingSessionTest, ProtocolV1ConfigIsRejectedAndClosed) {
     auto client = connectShared(startServer());
     client->sendJson({{"type", "config"}, {"language", "es"}});
@@ -757,6 +803,44 @@ TEST_F(StreamingSessionTest, AFullGlobalQueueRejectsStartsAndDropsAudioExplicitl
     EXPECT_EQ(msgs.back()["reason"], "queue_full");
     const std::string m = InferenceStats::instance().getMetrics();
     EXPECT_NE(m.find("transcription_rejected_total{reason=\"queue_full\"}"), std::string::npos) << m;
+}
+
+TEST_F(StreamingSessionTest, ReplacementsChangeSegmentsAndFinalAndAreReported) {
+    useRealModel();
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false},
+                  {"replacements", {{{"id", "r-country"}, {"from", "country"}, {"to", "patria"}}}}});
+    client.sendAudio(jfk_);
+    client.sendJson({{"type", "commit"}});
+    auto msgs = client.recvUntilFinals(1);
+    const auto& f = msgs.back();
+    const std::string text = f["text"];
+    EXPECT_NE(text.find("patria"), std::string::npos) << text;
+    EXPECT_EQ(text.find("country"), std::string::npos) << text;
+    EXPECT_EQ(f["applied_replacements"], json({"r-country"}));
+    for (const auto& s : ofType(msgs, "segment")) {
+        EXPECT_EQ(s["text"].get<std::string>().find("country"), std::string::npos) << s.dump();
+    }
+}
+
+// Vocabulary and replacements are personal data: never in the logs.
+TEST_F(StreamingSessionTest, LogsNeverContainVocabularyOrReplacements) {
+    useRealModel();
+    auto port = startServer();
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    {
+        auto client = connect(port);
+        client.start({{"language", "en"}, {"partials", false}, {"vocabulary", {"Zqxvocabterm"}},
+                      {"replacements", {{{"id", "r1"}, {"from", "country"}, {"to", "Zqxreplaced"}}}}});
+        client.sendAudio(jfk_);
+        client.sendJson({{"type", "commit"}});
+        client.recvUntilFinals(1);
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("vocabulary=1, replacements=1"), std::string::npos) << "capture did not see the session logs";
+    EXPECT_EQ(logs.find("Zqxvocabterm"), std::string::npos);
+    EXPECT_EQ(logs.find("Zqxreplaced"), std::string::npos);
 }
 
 // Transcripts are personal data: they reach the client but never the logs.

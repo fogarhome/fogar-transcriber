@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "text/TextRules.h"
 #include "whisper/ChunkDecoder.h"
 #include "whisper/SpeechSegmenter.h"
 
@@ -51,6 +52,7 @@ public:
         std::chrono::milliseconds partial_interval{1000};
         std::chrono::milliseconds chunk_slot_timeout{10000};   // a chunk waits at most this for the GPU
         size_t prompt_chars = 200;                             // tail of the utterance text used as prompt
+        text::Replacements replacements;                       // applied to segments, partials and finals
     };
 
     /// Why an utterance ended, as sent in the `final` message.
@@ -61,6 +63,7 @@ public:
         std::string text;
         bool complete = true;
         std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error", "buffer_full", "queue_full"
+        std::vector<std::string> applied_replacements;   // ids of the rules that changed `text`
     };
 
     struct Callbacks {
