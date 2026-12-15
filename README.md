@@ -287,6 +287,7 @@ The same port serves both WebSocket and HTTP (see [Secure defaults](#secure-defa
 | `GET /health` | Returns `{"status": "ok"}` — always 200 if the process is alive |
 | `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503) based on inference capacity |
 | `GET /metrics` | Prometheus text format — active inferences, connections, model load state. On by default; `ENABLE_METRICS=false` turns it off |
+| `POST /v1/vocabulary/candidates` | Vocabulary and replacement candidates from a user's corrections (text only, no GPU, stateless). Off unless `ENABLE_VOCABULARY_API=true`; see `clients/API_GUIDE.md` |
 | `POST /v1/audio/transcriptions` | OpenAI-compatible file transcription (`multipart/form-data`). Off by default; `ENABLE_HTTP_API=true` turns it on |
 | `POST /v1/audio/stream` | Streaming upload of raw float32 audio (chunked), transcribed while it arrives by the same pipeline as the WebSocket; the whole text comes back at the end. Off by default, same switch. See [clients/API_GUIDE.md](clients/API_GUIDE.md#http-alternative-post-v1audiostream) |
 

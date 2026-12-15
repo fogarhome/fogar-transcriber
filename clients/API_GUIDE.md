@@ -347,6 +347,36 @@ A client that sends nothing for `SESSION_TIMEOUT_SEC` (30 s) has its connection 
 
 ---
 
+## Learning from corrections: `POST /v1/vocabulary/candidates`
+
+Off by default (`ENABLE_VOCABULARY_API=true` / `--enable-vocabulary-api`). Stateless and CPU only: no model, no GPU queue. It never stores anything; the caller (the gateway) counts how often each candidate repeats and decides what to learn.
+
+**Request** (same token as the rest of the API, `Authorization: Bearer <token>`):
+
+```json
+{"dictated": "haz un rebase sobre Mine", "edited": "haz un rebase sobre main",
+ "applied": [{"id": "r1", "from": "mina", "to": "main"}]}
+```
+
+| Field | Rules |
+|---|---|
+| `dictated` | What the user saw (the `final` text), at most 2048 bytes. Send the changed fragments with a few words of context, not whole documents |
+| `edited` | What the user finally sent, at most 2048 bytes |
+| `applied` | Optional. The rules behind `final.applied_replacements`, at most 10 |
+
+**Response `200`:**
+
+```json
+{"candidates": [{"kind": "vocabulary", "heard": "Mine", "term": "main", "confidence": 0.5}], "undone": []}
+```
+
+- A candidate is a change of 1–3 words into 1–3 words (at most 40 bytes) that **sounds like** what was transcribed. A changed word (`martes` → `jueves`), a change of only case, accents or punctuation, an insertion or a deletion gives nothing. If more than 30 % of the words changed, it is a rewrite and gives nothing.
+- `kind` is `vocabulary` (a term for `start.vocabulary`) or `replacement` (a rule for `start.replacements`). Replacements are only proposed when the server has a common-word list (`COMMON_WORDS_PATH`, one lowercase word per line) and the heard word is not in it: a rule on a normal word would rewrite correct text. Without the list, only `vocabulary`.
+- `undone` lists the `applied` rules the user reverted (wrote `from` back where the rule had written `to`).
+- At most 10 candidates. `confidence` is the sound similarity, 0–1.
+
+Errors: `401` (token), `400` (not a JSON object, wrong types, too many `applied`), `413` (a text over 2048 bytes). Error messages never echo the client's text, and the server never logs it.
+
 ## Minimal Python example
 
 ```python
