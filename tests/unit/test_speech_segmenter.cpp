@@ -147,7 +147,7 @@ TEST(SpeechSegmenter, ForcesACutAtTheLeastSpeechLikeFrameWhenNobodyPauses) {
 
 TEST(SpeechSegmenter, ForcedCutNeverExceedsMaxChunkWithFlatSpeech) {
     SpeechSegmenter::Config cfg;
-    cfg.max_chunk_ms = 10000;  // the limit when partials are on
+    cfg.max_chunk_ms = 10000;  // a shorter limit, so the test needs less audio
     auto seg = makeScripted(cfg);
     auto ev = feedLive(seg, tone(35.0));
     auto rest = seg.flush();

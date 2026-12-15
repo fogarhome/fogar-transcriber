@@ -49,6 +49,18 @@ struct SessionOptions {
     }
 };
 
+/// How the session's audio is cut. The forced cut is 20 s with or without partials:
+/// shorter chunks make Whisper drop words at their edges (see whisper-realtime/pipeline.md).
+inline SpeechSegmenter::Config segmenterConfig(const ServerConfig& cfg, const SessionOptions& opts,
+                                               int max_silence_ms) {
+    SpeechSegmenter::Config sc;
+    sc.threshold = cfg.vad_threshold;
+    sc.max_chunk_ms = 20000;
+    sc.endpoint_silence_ms = opts.endpoint_ms;
+    sc.max_silence_ms = max_silence_ms;
+    return sc;
+}
+
 /// The pipeline for one session: Silero segmenter, Whisper decoder with the server's
 /// parameters plus the client's prompt. `ctx` is the shared model (ModelCache).
 inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& cfg, whisper_context* ctx,
@@ -72,17 +84,12 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
         dp.initial_prompt += opts.prompt;
     }
 
-    SpeechSegmenter::Config sc;
-    sc.threshold = cfg.vad_threshold;
-    sc.max_chunk_ms = opts.partials ? 10000 : 20000;   // a partial never decodes more than 10 s
-    sc.endpoint_silence_ms = opts.endpoint_ms;
-    sc.max_silence_ms = max_silence_ms;
-
     TranscriptionPipeline::Config pc;
     pc.partials = opts.partials;
     pc.chunk_slot_timeout = chunk_slot_timeout;
 
     return std::make_unique<TranscriptionPipeline>(
-        std::make_unique<SpeechSegmenter>(std::make_unique<SileroFrameVad>(cfg.vad_model_path, cfg.whisper_threads), sc),
+        std::make_unique<SpeechSegmenter>(std::make_unique<SileroFrameVad>(cfg.vad_model_path, cfg.whisper_threads),
+                                          segmenterConfig(cfg, opts, max_silence_ms)),
         std::make_unique<WhisperChunkDecoder>(ctx, dp), pc, std::move(callbacks));
 }
