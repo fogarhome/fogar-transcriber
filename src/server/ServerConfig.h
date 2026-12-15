@@ -56,4 +56,6 @@ struct ServerConfig {
     // client files to FFmpeg, so it is off unless asked for.
     bool enable_http_api = false; // POST /v1/audio/transcriptions
     bool enable_metrics  = true;  // GET /metrics (aggregate counters only)
+    bool enable_vocabulary_api = false;   // POST /v1/vocabulary/candidates (text only, no GPU)
+    std::string common_words_path;        // one lowercase word per line; empty = no replacement candidates
 };

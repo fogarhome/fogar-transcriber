@@ -57,7 +57,9 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
 
     // Every other route takes a small body, read whole. Only the opt-in OpenAI-style
     // endpoint takes an upload; otherwise no unauthenticated client makes us buffer 25 MB.
-    const size_t limit = config.enable_http_api ? config.max_upload_bytes : kMaxBodyWithoutHttpApi;
+    const size_t limit = config.enable_http_api         ? config.max_upload_bytes
+                         : config.enable_vocabulary_api ? kMaxBodyWithVocabularyApi
+                                                        : kMaxBodyWithoutHttpApi;
     // Beast checks body_limit against a Content-Length only while parsing the header,
     // which used a parser without this limit: check it here, before reading the body.
     if (auto len = header.content_length(); len && *len > limit) {
