@@ -86,7 +86,7 @@ Must be the **first message** of the session. The server does not accept audio u
 | `protocol` | integer | yes | Must be `2`. Anything else is rejected with `PROTOCOL_UNSUPPORTED` and the connection closes |
 | `token` | string | only if the server has auth enabled | Static authentication token (`AUTH_TOKEN`) |
 | `language` | string | no | ISO 639-1 language code. Default: `"es"`. Use `"auto"` for automatic detection. An unknown code gives `INVALID_CONFIG` |
-| `partials` | bool | no | Default `true`. With `false` no `partial` messages are sent and chunks may grow up to 20 s |
+| `partials` | bool | no | Default `true`. With `false` no `partial` messages are sent and the open chunk is never decoded: each chunk costs one GPU pass, which makes the session cheaper and the end of an utterance slightly faster (bench, turbo q8_0 beam 5: 0.11 against 0.89 GPU s per audio s). Use it when nobody watches the text while speaking. `POST /v1/audio/stream` always runs this way |
 | `prompt` | string | no | At most 1000 bytes. Appended to the server's initial prompt (`--whisper-initial-prompt`) to guide vocabulary |
 | `endpointing` | object | no | `{"silence_ms": N}` with `N` an integer in `200`–`10000`. When set, the server ends the utterance by itself after `N` ms without speech (after the utterance had some speech). Off by default: only the client ends utterances |
 
