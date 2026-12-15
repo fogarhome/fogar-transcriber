@@ -12,7 +12,7 @@
 #   forward compatibility was attempted on non supported HW
 # That error means the host driver is too old for this image.
 #
-FROM nvidia/cuda:12.9.1-devel-ubuntu22.04 AS builder
+FROM nvidia/cuda:12.9.2-devel-ubuntu22.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -89,7 +89,7 @@ RUN cmake --build build --target fogar-transcriber -j2
 
 # Runtime Stage
 # Same CUDA version as the build stage (see the note there).
-FROM nvidia/cuda:12.9.1-runtime-ubuntu22.04 AS runtime
+FROM nvidia/cuda:12.9.2-runtime-ubuntu22.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
