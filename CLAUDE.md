@@ -92,7 +92,7 @@ Model files must be placed in `./models/` before starting (mounted to `/app/mode
 
 **Tier 1 — Transcription Engine** (`src/whisper/`)
 Pipeline: `SpeechSegmenter` → `TranscriptionPipeline` → `ChunkDecoder`.
-- `SpeechSegmenter`: cuts the 16 kHz float32 stream into chunks with Silero VAD (`FrameVad`, `SileroFrameVad`). Cuts at a pause ≥ 400 ms after ≥ 1 s of speech (or ≥ 1.5 s after any speech), and forces a cut at 20 s (10 s with partials). Ends an utterance by itself on endpointing (opt-in) or after 60 s without speech. Not thread-safe; one per session.
+- `SpeechSegmenter`: cuts the 16 kHz float32 stream into chunks with Silero VAD (`FrameVad`, `SileroFrameVad`). Cuts at a pause ≥ 400 ms after ≥ 1 s of speech (or ≥ 1.5 s after any speech), and forces a cut at 20 s, with or without partials (shorter chunks made Whisper drop words at their edges). Ends an utterance by itself on endpointing (opt-in) or after 60 s without speech. Not thread-safe; one per session.
 - `TranscriptionPipeline`: transport-independent. `feed()` runs the segmenter and queues closed chunks, `commit()` ends the utterance. One worker thread decodes each chunk once, in order, and calls back `onSegment` / `onPartial` / `onFinal` / `onBusy`. Partials only run with the queue empty and a free inference slot. `queuedAudioSeconds()` drives back-pressure (pause above 20 s, resume below 10 s).
 - `ChunkDecoder` / `WhisperChunkDecoder`: one `whisper_full_with_state()` call per chunk, with the tail of the utterance text as prompt.
 - `ModelCache` (shared model context with TTL unload), `InferenceLimiter` (concurrent decode cap), `VadGate` (Silero, HTTP path only)

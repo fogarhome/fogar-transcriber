@@ -27,7 +27,7 @@ For TLS with a self-signed certificate, the client must either disable certifica
 
 ## How it works
 
-Audio is cut into chunks at pauses by Silero VAD (a pause of ≥ 400 ms after ≥ 1 s of speech; a chunk is also forced at 20 s, or at 10 s when partials are on). Each chunk is decoded **once** with Whisper and sent as a `segment` that never changes. While a chunk is still open, the server may send a `partial`: a provisional guess for that open chunk only.
+Audio is cut into chunks at pauses by Silero VAD (a pause of ≥ 400 ms after ≥ 1 s of speech; a chunk is also forced at 20 s). Each chunk is decoded **once** with Whisper and sent as a `segment` that never changes. While a chunk is still open, the server may send a `partial`: a provisional guess for that open chunk only.
 
 An **utterance** is everything between two ends. It ends when the client sends `commit`, when endpointing fires (opt-in), or when the 60 s silence safety net fires. Every utterance ends with exactly one `final`. The connection stays open: the next audio starts a new utterance (numbered from 1 within the session).
 
@@ -86,7 +86,7 @@ Must be the **first message** of the session. The server does not accept audio u
 | `protocol` | integer | yes | Must be `2`. Anything else is rejected with `PROTOCOL_UNSUPPORTED` and the connection closes |
 | `token` | string | only if the server has auth enabled | Static authentication token (`AUTH_TOKEN`) |
 | `language` | string | no | ISO 639-1 language code. Default: `"es"`. Use `"auto"` for automatic detection. An unknown code gives `INVALID_CONFIG` |
-| `partials` | bool | no | Default `true`. With `false` no `partial` messages are sent and chunks may grow up to 20 s |
+| `partials` | bool | no | Default `true`. With `false` no `partial` messages are sent and the open chunk is never decoded: each chunk costs one GPU pass, which makes the session cheaper and the end of an utterance slightly faster (bench, turbo q8_0 beam 5: 0.11 against 0.89 GPU s per audio s). Use it when nobody watches the text while speaking. `POST /v1/audio/stream` always runs this way |
 | `prompt` | string | no | At most 1000 bytes. Appended to the server's initial prompt (`--whisper-initial-prompt`) to guide vocabulary |
 | `endpointing` | object | no | `{"silence_ms": N}` with `N` an integer in `200`–`10000`. When set, the server ends the utterance by itself after `N` ms without speech (after the utterance had some speech). Off by default: only the client ends utterances |
 

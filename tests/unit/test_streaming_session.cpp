@@ -779,3 +779,21 @@ TEST_F(StreamingSessionTest, LogsNeverContainTranscriptText) {
     EXPECT_EQ(logs.find("country"), std::string::npos) << logs;
     EXPECT_EQ(logs.find("Americans"), std::string::npos) << logs;
 }
+
+// ── Segmenter configuration ─────────────────────────────────────────────────
+
+// Partials must not shorten the forced cut (10 s chunks lost words at their edges).
+TEST(SegmenterConfig, ForcedCutIs20sWithOrWithoutPartials) {
+    for (bool partials : {true, false}) {
+        ServerConfig cfg;
+        cfg.vad_threshold = 0.6f;
+        SessionOptions opts;
+        opts.partials = partials;
+        opts.endpoint_ms = 1000;
+        const auto sc = segmenterConfig(cfg, opts, 45000);   // not the Config defaults
+        EXPECT_EQ(sc.max_chunk_ms, 20000) << "partials=" << partials;
+        EXPECT_FLOAT_EQ(sc.threshold, 0.6f);
+        EXPECT_EQ(sc.endpoint_silence_ms, 1000);
+        EXPECT_EQ(sc.max_silence_ms, 45000);
+    }
+}

@@ -1,3 +1,11 @@
+## [5.1.4](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.3...v5.1.4) (2026-12-15)
+
+### Bug Fixes
+
+* keep the 20 s forced cut when partials are on ([9c92438](https://github.com/fogarhome/fogar-transcriber/commit/9c92438261d1d7c2bf556a6888b6d91750b2c5ba))
+* keep the 20 s forced cut when partials are on ([#115](https://github.com/fogarhome/fogar-transcriber/issues/115)) ([0e9ff5a](https://github.com/fogarhome/fogar-transcriber/commit/0e9ff5af0c1b072108a415a9ffb0e0a3e29ae575))
+* keep the 20 s forced cut when partials are on ([#123](https://github.com/fogarhome/fogar-transcriber/issues/123)) ([de4bc40](https://github.com/fogarhome/fogar-transcriber/commit/de4bc40b7d22dac1998f5cb9fb5e63fea37e58fc))
+
 ## [5.1.3](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.2...v5.1.3) (2026-12-15)
 
 ### Bug Fixes
