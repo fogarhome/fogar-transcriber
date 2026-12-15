@@ -3,17 +3,26 @@ name: Semantic Release
 on:
   push:
     branches:
-      - main # Se ejecuta tras el squash merge en la rama principal
+      - main # Runs after a merge into the main branch
+
+# Never run two releases at once: the second would compute its version from a
+# stale tag list. Queue it instead of cancelling a release halfway through.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
 
 jobs:
   release:
     name: Release and Changelog
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: release
+    # Everything that writes (checkout push, tags, GitHub release, comments)
+    # uses the release GitHub App token below, so GITHUB_TOKEN only reads.
     permissions:
-      contents: write 
-      issues: write
-      pull-requests: write
+      contents: read
 
     steps:
       - name: Generate token from the release GitHub App
@@ -44,6 +53,6 @@ jobs:
 
       - name: Run Semantic Release
         env:
-          # El robot usará la identidad de la App para saltarse la protección de rama
+          # The App identity is what bypasses the branch protection on main
           GITHUB_TOKEN: ${{ steps.generate_token.outputs.token }}
         run: npx semantic-release

@@ -27,7 +27,7 @@ For TLS with a self-signed certificate, the client must either disable certifica
 
 ## How it works
 
-Audio is cut into chunks at pauses by Silero VAD (a pause of ≥ 400 ms after ≥ 1 s of speech; a chunk is also forced at 20 s, or at 10 s when partials are on). Each chunk is decoded **once** with Whisper and sent as a `segment` that never changes. While a chunk is still open, the server may send a `partial`: a provisional guess for that open chunk only.
+Audio is cut into chunks at pauses by Silero VAD (a pause of ≥ 400 ms after ≥ 1 s of speech; a chunk is also forced at 20 s). Each chunk is decoded **once** with Whisper and sent as a `segment` that never changes. While a chunk is still open, the server may send a `partial`: a provisional guess for that open chunk only.
 
 An **utterance** is everything between two ends. It ends when the client sends `commit`, when endpointing fires (opt-in), or when the 60 s silence safety net fires. Every utterance ends with exactly one `final`. The connection stays open: the next audio starts a new utterance (numbered from 1 within the session).
 

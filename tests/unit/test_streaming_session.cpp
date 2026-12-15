@@ -119,6 +119,7 @@ public:
     }
 
     void close() { boost::system::error_code ec; ws_.close(websocket::close_code::normal, ec); }
+    std::string closeReason() const { return std::string(ws_.reason().reason.c_str()); }
     ~WsTestClient() { if (ws_.is_open()) close(); }
 
 private:
@@ -146,6 +147,10 @@ protected:
         cfg_.auth_timeout_sec = 0;
         cfg_.max_session_sec = 0;
         cfg_.session_timeout_sec = 30;
+        // Tests send audio faster than real time. Under the 3 s rate limit, whether a
+        // later frame trips it depended on how long decoding took (host load), so the
+        // limit is out of the way here and has its own test.
+        cfg_.max_input_bytes_per_window = 64 * 1024 * 1024;
     }
     static void TearDownTestSuite() { ModelCache::instance().forceUnload(); }
 
@@ -678,14 +683,22 @@ TEST_F(StreamingSessionTest, BackPressurePausesThenResumesWhenTheQueueDrains) {
     // resume comes with the next audio frame once the queue has drained below 10 s.
     std::atomic<bool> resumed{false};
     std::thread keep_sending([&] {
-        for (int i = 0; i < 300 && !resumed; ++i) {
-            client.sendAudio(silence(0.1));
-            std::this_thread::sleep_for(100ms);
-        }
+        try {
+            for (int i = 0; i < 300 && !resumed; ++i) {
+                client.sendAudio(silence(0.1));
+                std::this_thread::sleep_for(100ms);
+            }
+        } catch (const std::exception&) {}   // the server closed: the reads below report it
     });
+    // Joined on every path: a read that throws must not destroy a joinable thread
+    // (std::terminate, which aborted the whole test binary).
+    struct JoinOnExit {
+        std::thread& t;
+        std::atomic<bool>& stop;
+        ~JoinOnExit() { stop = true; if (t.joinable()) t.join(); }
+    } join_on_exit{keep_sending, resumed};
     while (ofType(msgs, "flow_control").size() < 2) msgs.push_back(client.recvJson());
     resumed = true;
-    keep_sending.join();
     EXPECT_EQ(ofType(msgs, "flow_control").back()["action"], "resume");
     EXPECT_FALSE(ofType(msgs, "warning").empty());
     EXPECT_EQ(ofType(msgs, "warning").back()["code"], "buffer_full");
@@ -693,6 +706,19 @@ TEST_F(StreamingSessionTest, BackPressurePausesThenResumesWhenTheQueueDrains) {
     auto rest = client.recvUntilFinals(1);
     EXPECT_EQ(rest.back()["complete"], false);          // dropped audio is reported as lost
     EXPECT_EQ(rest.back()["reason"], "buffer_full");
+}
+
+// The limit is checked when a frame arrives after the 3 s window: sleeping past it
+// makes the check happen, whatever the host load.
+TEST_F(StreamingSessionTest, InputRateLimitClosesAClientThatSendsTooFast) {
+    cfg_.max_input_bytes_per_window = 64 * 1024;
+    auto client = connect(startServer());
+    client.start({{"partials", false}});
+    client.sendAudio(silence(2.0));          // 128 KB, twice the limit
+    std::this_thread::sleep_for(3100ms);
+    client.sendAudio(silence(0.1));
+    EXPECT_THROW({ for (;;) client.recvJson(); }, std::exception);
+    EXPECT_EQ(client.closeReason(), "Rate limit exceeded");
 }
 
 TEST_F(StreamingSessionTest, FloodingCommitsWhileTheGpuIsBusyClosesTheConnection) {
@@ -752,4 +778,22 @@ TEST_F(StreamingSessionTest, LogsNeverContainTranscriptText) {
     EXPECT_NE(logs.find("Final (utterance="), std::string::npos) << "capture did not see the session logs";
     EXPECT_EQ(logs.find("country"), std::string::npos) << logs;
     EXPECT_EQ(logs.find("Americans"), std::string::npos) << logs;
+}
+
+// ── Segmenter configuration ─────────────────────────────────────────────────
+
+// Partials must not shorten the forced cut (10 s chunks lost words at their edges).
+TEST(SegmenterConfig, ForcedCutIs20sWithOrWithoutPartials) {
+    for (bool partials : {true, false}) {
+        ServerConfig cfg;
+        cfg.vad_threshold = 0.6f;
+        SessionOptions opts;
+        opts.partials = partials;
+        opts.endpoint_ms = 1000;
+        const auto sc = segmenterConfig(cfg, opts, 45000);   // not the Config defaults
+        EXPECT_EQ(sc.max_chunk_ms, 20000) << "partials=" << partials;
+        EXPECT_FLOAT_EQ(sc.threshold, 0.6f);
+        EXPECT_EQ(sc.endpoint_silence_ms, 1000);
+        EXPECT_EQ(sc.max_silence_ms, 45000);
+    }
 }

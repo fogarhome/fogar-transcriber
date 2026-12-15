@@ -16,6 +16,7 @@ struct ServerConfig {
     int handshake_timeout_sec = 10;     // seconds to complete TLS/HTTP-upgrade handshake before forcing the socket closed
     int auth_timeout_sec = 10;          // seconds after the WS upgrade to send a valid "start" (0 = off)
     int max_session_sec = 1800;         // cap on one utterance's audio, start to end (0 = unlimited)
+    size_t max_input_bytes_per_window = 200 * 1024 * 3;   // WebSocket audio per 3 s window (~3x real time); not an env var
 
     // Auth
     std::string auth_token;             // static token; empty = auth disabled
