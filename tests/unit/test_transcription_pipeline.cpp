@@ -331,6 +331,19 @@ TEST_F(PipelineTest, ReplacementsApplyToSegmentsAndOnceToTheWholeFinal) {
     EXPECT_EQ(log_->prompts[1], " sobre Mine pul");   // raw, as Whisper wrote it
 }
 
+TEST_F(PipelineTest, AChunkThatReadsBackTheVocabularyPromptIsDropped) {
+    log_->respond = [](size_t samples, int) {
+        return samples > 2 * kRate ? std::string(" Glosario: Docker, rebase.") : std::string(" hola");
+    };
+    auto p = make({}, noPartials());
+    auto audio = tone(2.2); auto s = tone(0.6, 0.0f); auto b = tone(1.5);
+    audio.insert(audio.end(), s.begin(), s.end()); audio.insert(audio.end(), b.begin(), b.end());
+    feedLive(*p, audio);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.finals[0].text, " hola");
+}
+
 TEST_F(PipelineTest, AHallucinatedLastChunkIsDroppedAndTheFinalStaysComplete) {
     log_->respond = [](size_t samples, int) {
         return samples < 2 * kRate ? std::string(" la la la la la la") : std::string(" hola");

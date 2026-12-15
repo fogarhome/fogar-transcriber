@@ -29,9 +29,15 @@ TEST(Replacements, AccentedCapitalsFoldAndAccentedLettersAreWordCharacters) {
 TEST(Replacements, TheLongestRuleWinsAndTextIsLiteral) {
     Replacements r({{"short", "pull", "PULL"}, {"long", "pull request", "pull request"}, {"re", "a.b", "x"}});
     EXPECT_EQ(r.apply("abre una pull request").text, "abre una pull request");
-    EXPECT_EQ(r.apply("abre una pull request").applied, (std::vector<std::string>{"long"}));
+    EXPECT_TRUE(r.apply("abre una pull request").applied.empty());   // matched, but changed nothing
+    EXPECT_EQ(r.apply("abre una Pull Request").applied, (std::vector<std::string>{"long"}));
     EXPECT_EQ(r.apply("haz pull").text, "haz PULL");
     EXPECT_EQ(r.apply("aXb a.b").text, "aXb x");               // no regular expressions
+}
+
+TEST(Replacements, MalformedUtf8NeverSkipsTheNextByte) {
+    EXPECT_EQ(text::foldCase(std::string("\xC3" "A")), std::string("\xC3" "a"));
+    EXPECT_EQ(text::foldCase(std::string("\xC3")), std::string("\xC3"));   // truncated at the end
 }
 
 TEST(Replacements, EachIdIsReportedOnce) {
@@ -67,10 +73,18 @@ TEST(VocabularyPrompt, RealTokenizerNeverExceedsTheBudget) {
     };
     std::vector<std::string> terms;
     for (int i = 0; i < 100; ++i) terms.push_back("Kubernetes" + std::to_string(i));
-    const auto p = text::buildVocabularyPrompt(terms, 150, count);
+    const auto p = text::buildVocabularyPrompt(terms, 140, count);
     EXPECT_GT(p.used, 5);
     EXPECT_LT(p.used, 100);
-    EXPECT_LE(count(p.prompt), 150);
+    EXPECT_LE(count(p.prompt), 140);
+    // What whisper.cpp keeps: the last 223 tokens of prompt + per-chunk tail. The
+    // vocabulary goes last, right before a 200-char tail, and must survive whole.
+    const std::string tail =
+        " Según Daniel Lantagne, especialista en la enfermedad que trabaja para la ONU, es probable "
+        "que el brote haya sido provocado por las fuerzas de paz. Atleta integral, el tigre trepa, nada "
+        "y salta muy lejos.";
+    ASSERT_GE(tail.size(), 200u);
+    EXPECT_LE(count(p.prompt + " " + tail.substr(0, 200)), 223);
     whisper_free(ctx);
 }
 
@@ -78,4 +92,9 @@ TEST(TextRules, ControlCharactersAreDetected) {
     EXPECT_FALSE(text::hasControlChar("pull request ñ"));
     EXPECT_TRUE(text::hasControlChar(std::string("a\nb")));
     EXPECT_TRUE(text::hasControlChar(std::string("a\x7f")));
+    EXPECT_TRUE(text::hasControlChar("main\xE2\x80\xAE"));   // U+202E right-to-left override (bytes, no bidi in source)
+    EXPECT_TRUE(text::hasControlChar("ma​in"));    // zero-width space
+    EXPECT_TRUE(text::hasControlChar("a b"));      // line separator
+    EXPECT_TRUE(text::hasControlChar("﻿main"));    // BOM
+    EXPECT_FALSE(text::hasControlChar("señal — «main» €"));
 }

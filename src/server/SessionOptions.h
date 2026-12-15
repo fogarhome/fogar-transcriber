@@ -28,7 +28,11 @@ struct SessionOptions {
     static constexpr size_t MAX_REPLACEMENTS = 200;
     static constexpr size_t MAX_REPLACEMENT_BYTES = 60;
     static constexpr size_t MAX_REPLACEMENT_ID_BYTES = 64;
-    static constexpr int VOCAB_MAX_TOKENS = 150;   // of Whisper's 224 prompt tokens
+    // whisper.cpp keeps only the last 223 prompt tokens. The vocabulary goes last in the
+    // initial prompt, right before the per-chunk tail of the utterance (200 chars,
+    // ~50-80 tokens), so 140 + that tail always fit: whatever is cut is the server's and
+    // the client's `prompt`, from the front, never the vocabulary.
+    static constexpr int VOCAB_MAX_TOKENS = 140;
 
     std::string language = "es";
     bool partials = true;
@@ -110,9 +114,9 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
     dp.temperature_inc = cfg.whisper_temperature_inc;
     dp.no_speech_thold = cfg.whisper_no_speech_thold;
     dp.logprob_thold = cfg.whisper_logprob_thold;
-    // Server prompt, then the session's vocabulary, then the client's prompt.
+    // Server prompt, client prompt, then the vocabulary (see VOCAB_MAX_TOKENS).
     dp.initial_prompt = cfg.whisper_initial_prompt;
-    for (const std::string* part : {&vocab.prompt, &opts.prompt}) {
+    for (const std::string* part : {&opts.prompt, &vocab.prompt}) {
         if (part->empty()) continue;
         if (!dp.initial_prompt.empty()) dp.initial_prompt += ' ';
         dp.initial_prompt += *part;

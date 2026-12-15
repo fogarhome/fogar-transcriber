@@ -22,7 +22,8 @@ inline std::string foldCase(const std::string& s) {
             out[i] = static_cast<char>(c + 32);
         } else if (c == 0xC3 && i + 1 < out.size()) {
             const auto d = static_cast<unsigned char>(out[i + 1]);
-            if (d >= 0x80 && d <= 0x9E && d != 0x97) out[i + 1] = static_cast<char>(d + 0x20);   // U+00C0-U+00DE, not ×
+            if ((d & 0xC0) != 0x80) continue;   // malformed: fold the next byte on its own
+            if (d <= 0x9E && d != 0x97) out[i + 1] = static_cast<char>(d + 0x20);   // U+00C0-U+00DE, not ×
             ++i;
         }
     }
@@ -35,13 +36,27 @@ inline bool isWordByte(char ch) {
     return c >= 0x80 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-/// Control characters (C0 and DEL) are never allowed in client terms.
+/// Never allowed in client terms: C0 controls and DEL, NEL (U+0085), and the invisible
+/// or direction-changing format characters (zero-width U+200B-200F, U+2028-202E,
+/// U+2060-2064, BOM U+FEFF) that would make a transcript show something else.
 inline bool hasControlChar(const std::string& s) {
-    return std::any_of(s.begin(), s.end(), [](char ch) {
-        const auto c = static_cast<unsigned char>(ch);
-        return c < 0x20 || c == 0x7F;
-    });
+    for (size_t i = 0; i < s.size(); ++i) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c < 0x20 || c == 0x7F) return true;
+        if (c == 0xC2 && i + 1 < s.size() && static_cast<unsigned char>(s[i + 1]) == 0x85) return true;
+        if (i + 2 < s.size()) {
+            const auto d = static_cast<unsigned char>(s[i + 1]), e = static_cast<unsigned char>(s[i + 2]);
+            if (c == 0xE2 && d == 0x80 && ((e >= 0x8B && e <= 0x8F) || (e >= 0xA8 && e <= 0xAE))) return true;
+            if (c == 0xE2 && d == 0x81 && e >= 0xA0 && e <= 0xA4) return true;
+            if (c == 0xEF && d == 0xBB && e == 0xBF) return true;
+        }
+    }
+    return false;
 }
+
+/// The vocabulary prompt starts with this. Whisper sometimes reads its prompt back
+/// over silence or noise: a chunk containing it is dropped like a hallucination.
+inline constexpr const char* kVocabularyPrefix = "Glosario:";
 
 struct Replacement {
     std::string id;     // echoed back in final.applied_replacements
@@ -50,7 +65,9 @@ struct Replacement {
 };
 
 /// Literal replacements: whole words, case-insensitive, the longest `from` wins
-/// where rules overlap. Never regular expressions.
+/// where rules overlap (equal length: the first in the list). Never regular
+/// expressions. Boundaries are checked only outside the match, so a `from` that
+/// starts or ends with punctuation ("c+") can match next to more punctuation.
 class Replacements {
 public:
     Replacements() = default;
@@ -68,7 +85,7 @@ public:
 
     struct Result {
         std::string text;
-        std::vector<std::string> applied;   // ids, in order of first use, no repeats
+        std::vector<std::string> applied;   // ids that changed the text, in order of first use, no repeats
     };
 
     Result apply(const std::string& in) const {
@@ -93,7 +110,8 @@ public:
                 }
                 if (hit) {
                     r.text += hit->rule.to;
-                    if (std::find(r.applied.begin(), r.applied.end(), hit->rule.id) == r.applied.end()) {
+                    const bool changed = in.compare(i, hit->key.size(), hit->rule.to) != 0;
+                    if (changed && std::find(r.applied.begin(), r.applied.end(), hit->rule.id) == r.applied.end()) {
                         r.applied.push_back(hit->rule.id);
                     }
                     i += hit->key.size();
@@ -127,7 +145,7 @@ inline VocabularyPrompt buildVocabularyPrompt(const std::vector<std::string>& te
     std::string list;
     for (size_t i = 0; i < terms.size(); ++i) {
         const std::string candidate_list = list.empty() ? terms[i] : list + ", " + terms[i];
-        const std::string candidate = "Glosario: " + candidate_list + ".";
+        const std::string candidate = std::string(kVocabularyPrefix) + " " + candidate_list + ".";
         if (count_tokens(candidate) > max_tokens) break;
         list = candidate_list;
         best.prompt = candidate;
