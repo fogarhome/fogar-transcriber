@@ -186,6 +186,12 @@ ServerConfig configFromEnv() {
     if (auto v = env("ENABLE_METRICS"); !v.empty())
         cfg.enable_metrics = (v == "true" || v == "1");
 
+    if (auto v = env("ENABLE_VOCABULARY_API"); !v.empty())
+        cfg.enable_vocabulary_api = (v == "true" || v == "1");
+
+    if (auto v = env("COMMON_WORDS_PATH"); !v.empty())
+        cfg.common_words_path = v;
+
     return cfg;
 }
 
@@ -227,6 +233,7 @@ void printUsage(const char* binary) {
     std::cout << "  WHISPER_NO_SPEECH_THOLD, WHISPER_LOGPROB_THOLD" << std::endl;
     std::cout << "  MAX_UPLOAD_BYTES, MAX_AUDIO_DURATION_SEC" << std::endl;
     std::cout << "  ENABLE_HTTP_API (default false), ENABLE_METRICS (default true)" << std::endl;
+    std::cout << "  ENABLE_VOCABULARY_API (default false), COMMON_WORDS_PATH" << std::endl;
     std::cout << "  LOG_LEVEL=debug (also print whisper.cpp/ggml INFO and DEBUG lines)" << std::endl;
     std::cout << "CLI arguments override environment variables." << std::endl;
 }
@@ -332,6 +339,10 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.enable_http_api = true;
         } else if (arg == "--disable-metrics") {
             config.enable_metrics = false;
+        } else if (arg == "--enable-vocabulary-api") {
+            config.enable_vocabulary_api = true;
+        } else if (arg == "--common-words" && i + 1 < argc) {
+            config.common_words_path = argv[++i];
         } else {
             // Drop anything after '=': "--auth-token=VALUE" must not print the secret.
             Log::error("Unknown argument: " + arg.substr(0, arg.find('=')));
