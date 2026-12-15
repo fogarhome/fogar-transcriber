@@ -231,6 +231,28 @@ private:
             }
             opts.endpoint_ms = static_cast<int>(v);
         }
+        // Sizes are checked before copying anything (and again in check()).
+        if (msg.contains("vocabulary") && !msg["vocabulary"].is_null()) {
+            const json& v = msg["vocabulary"];
+            if (!v.is_array()) return "'vocabulary' must be an array of strings";
+            if (v.size() > SessionOptions::MAX_VOCABULARY_TERMS) return "'vocabulary' holds more than 100 terms";
+            for (const auto& t : v) {
+                if (!t.is_string()) return "'vocabulary' must be an array of strings";
+                opts.vocabulary.push_back(t.get<std::string>());
+            }
+        }
+        if (msg.contains("replacements") && !msg["replacements"].is_null()) {
+            const json& v = msg["replacements"];
+            if (!v.is_array()) return "'replacements' must be an array of {id, from, to}";
+            if (v.size() > SessionOptions::MAX_REPLACEMENTS) return "'replacements' holds more than 200 rules";
+            for (const auto& r : v) {
+                if (!r.is_object() || !r.contains("id") || !r["id"].is_string() || !r.contains("from") ||
+                    !r["from"].is_string() || !r.contains("to") || !r["to"].is_string()) {
+                    return "'replacements' must be an array of {id, from, to}";
+                }
+                opts.replacements.push_back({r["id"], r["from"], r["to"]});
+            }
+        }
         return opts.check();
     }
 
@@ -286,6 +308,7 @@ private:
         }
 
         SessionOptions opts;
+        int vocabulary_used = 0;
         if (const std::string err = parseStart(msg, opts); !err.empty()) {
             Log::warn("Invalid start message", session_id_);
             sendError(err, "INVALID_CONFIG");
@@ -296,7 +319,8 @@ private:
             if (cfg_.vad_model_path.empty()) throw std::runtime_error("no VAD model configured (--vad-model)");
             whisper_context* ctx = ModelCache::instance().acquire(cfg_.model_path);
             model_acquired_ = true;
-            auto pipeline = makePipeline(cfg_, ctx, opts, pipelineCallbacks(), max_silence_ms_, chunk_slot_timeout_);
+            auto pipeline = makePipeline(cfg_, ctx, opts, pipelineCallbacks(), max_silence_ms_, chunk_slot_timeout_,
+                                         &vocabulary_used);
             {
                 std::lock_guard<std::mutex> lock(pipeline_mutex_);
                 pipeline_ = std::move(pipeline);
@@ -313,12 +337,17 @@ private:
         // language is client-controlled: not logged (the client gets it back in "ready").
         Log::info("Session ready (beam=" + std::to_string(cfg_.whisper_beam_size) +
                   ", partials=" + (opts.partials ? "on" : "off") +
-                  ", endpointing_ms=" + std::to_string(opts.endpoint_ms) + ")", session_id_);
+                  ", endpointing_ms=" + std::to_string(opts.endpoint_ms) +
+                  ", vocabulary=" + std::to_string(vocabulary_used) +
+                  ", replacements=" + std::to_string(opts.replacements.size()) + ")", session_id_);
         json config = {{"language", opts.language},
                        {"sample_rate", 16000},
                        {"partials", opts.partials},
                        {"beam_size", cfg_.whisper_beam_size},
-                       {"endpointing", opts.endpoint_ms > 0 ? json{{"silence_ms", opts.endpoint_ms}} : json(nullptr)}};
+                       {"endpointing", opts.endpoint_ms > 0 ? json{{"silence_ms", opts.endpoint_ms}} : json(nullptr)},
+                       // Tell the client what was applied: an older server ignores unknown fields.
+                       {"vocabulary_used", vocabulary_used},
+                       {"replacements_used", opts.replacements.size()}};
         sendMessage({{"type", "ready"}, {"protocol", kProtocol}, {"session_id", session_id_}, {"config", config}});
     }
 
@@ -338,6 +367,7 @@ private:
                       session_id_);
             json msg = {{"type", "final"}, {"utterance", f.utterance}, {"text", f.text}, {"complete", f.complete}};
             if (!f.reason.empty()) msg["reason"] = f.reason;
+            if (!f.applied_replacements.empty()) msg["applied_replacements"] = f.applied_replacements;
             sendMessage(msg);
         };
         cb.onBusy = [this](bool busy) {

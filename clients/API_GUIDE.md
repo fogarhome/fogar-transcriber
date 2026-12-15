@@ -87,8 +87,12 @@ Must be the **first message** of the session. The server does not accept audio u
 | `token` | string | only if the server has auth enabled | Static authentication token (`AUTH_TOKEN`) |
 | `language` | string | no | ISO 639-1 language code. Default: `"es"`. Use `"auto"` for automatic detection. An unknown code gives `INVALID_CONFIG` |
 | `partials` | bool | no | Default `true`. With `false` no `partial` messages are sent and chunks may grow up to 20 s |
-| `prompt` | string | no | At most 1000 bytes. Appended to the server's initial prompt (`--whisper-initial-prompt`) to guide vocabulary |
+| `prompt` | string | no | At most 1000 bytes. Appended to the server's initial prompt (`--whisper-initial-prompt`). Whisper keeps only the last ~223 prompt tokens, so a long `prompt` is cut from its start. For terms, prefer `vocabulary` |
 | `endpointing` | object | no | `{"silence_ms": N}` with `N` an integer in `200`–`10000`. When set, the server ends the utterance by itself after `N` ms without speech (after the utterance had some speech). Off by default: only the client ends utterances |
+| `vocabulary` | string[] | no | Up to 100 terms of 1–40 bytes, most important first (names, technical words). The server turns them into a Whisper prompt (`Glosario: a, b, c.`) and keeps as many as fit in 140 tokens, dropping from the end of the list; `ready.config.vocabulary_used` says how many. It goes after `prompt`, right before the context Whisper gets from the utterance so far: Whisper keeps only the last ~223 prompt tokens, so a long `prompt` is cut from its start, never the vocabulary |
+| `replacements` | object[] | no | Up to 200 rules `{"id", "from", "to"}`: `from` and `to` 1–60 bytes, `id` 1–64 characters of `A-Z a-z 0-9 _ -`. Applied to `segment`, `partial` and `final` text: whole words, case-insensitive (also for accented capitals), longest `from` first (equal length: first in the list), `to` written exactly as given. Literal text, never regular expressions. Word boundaries are checked only around the match, so a `from` starting or ending with punctuation can match next to more punctuation |
+
+`vocabulary` and `replacements` are personal data: the server never logs them, only how many there are. An older server ignores unknown `start` fields, so check `ready.config.vocabulary_used` and `replacements_used` before relying on them.
 
 **Supported languages** (selection): `"es"`, `"en"`, `"fr"`, `"de"`, `"it"`, `"pt"`, `"zh"`, `"ja"`, `"ko"`, `"ru"`, `"auto"` (any code supported by Whisper).
 
@@ -167,12 +171,14 @@ All server messages are JSON **text WebSocket frames**.
     "sample_rate": 16000,
     "partials": true,
     "beam_size": 1,
-    "endpointing": {"silence_ms": 1200}
+    "endpointing": {"silence_ms": 1200},
+    "vocabulary_used": 0,
+    "replacements_used": 0
   }
 }
 ```
 
-`config` echoes the active settings; `endpointing` is `null` when it is off.
+`config` echoes the active settings; `endpointing` is `null` when it is off. `vocabulary_used` is how many `vocabulary` terms fit in the prompt; `replacements_used` how many rules are active.
 
 ---
 
@@ -211,9 +217,10 @@ A guess for the **open chunk only**, not for the whole utterance. The next `part
 
 | Field | Type | Description |
 |---|---|---|
-| `text` | string | The concatenation of the utterance's segments |
+| `text` | string | The utterance's text. Without `replacements` it is the concatenation of its segments. With them, the rules run once over the whole utterance, so a rule whose `from` spans two segments changes the final but not those segments: then `text` differs from the concatenation |
 | `complete` | bool | `false` when audio was lost (see `reason`) |
 | `reason` | string | Why the utterance ended or failed. Absent for a client `commit` |
+| `applied_replacements` | string[] | Ids of the `replacements` that changed `text` (a match that wrote the same text does not count), each once. Absent when none applied. A client can send them back with the user's edits to detect a rule the user undid |
 
 `reason` values:
 
