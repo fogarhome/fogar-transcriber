@@ -362,7 +362,9 @@ Off by default (`ENABLE_VOCABULARY_API=true` / `--enable-vocabulary-api`). State
 |---|---|
 | `dictated` | What the user saw (the `final` text), at most 2048 bytes. Send the changed fragments with a few words of context, not whole documents |
 | `edited` | What the user finally sent, at most 2048 bytes |
-| `applied` | Optional. The rules behind `final.applied_replacements`, at most 10 |
+| `applied` | Optional. The rules behind `final.applied_replacements`, at most 10, each `{"id" ≤ 64 bytes, "from" ≤ 60, "to" ≤ 60}` (otherwise `400`) |
+
+The whole body may be at most 24 KB (8 KB if this endpoint is off); a larger body closes the connection without an answer.
 
 **Response `200`:**
 
@@ -370,10 +372,10 @@ Off by default (`ENABLE_VOCABULARY_API=true` / `--enable-vocabulary-api`). State
 {"candidates": [{"kind": "vocabulary", "heard": "Mine", "term": "main", "confidence": 0.5}], "undone": []}
 ```
 
-- A candidate is a change of 1–3 words into 1–3 words (at most 40 bytes) that **sounds like** what was transcribed. A changed word (`martes` → `jueves`), a change of only case, accents or punctuation, an insertion or a deletion gives nothing. If more than 30 % of the words changed, it is a rewrite and gives nothing.
-- `kind` is `vocabulary` (a term for `start.vocabulary`) or `replacement` (a rule for `start.replacements`). Replacements are only proposed when the server has a common-word list (`COMMON_WORDS_PATH`, one lowercase word per line) and the heard word is not in it: a rule on a normal word would rewrite correct text. Without the list, only `vocabulary`.
-- `undone` lists the `applied` rules the user reverted (wrote `from` back where the rule had written `to`).
-- At most 10 candidates. `confidence` is the sound similarity, 0–1.
+- A candidate is a change of 1–3 words into 1–3 words (each side at most 40 bytes) that **sounds like** what was transcribed. A changed word (`martes` → `jueves`), very short words (`el` → `en`), a change of only case, accents or punctuation, an insertion or a deletion gives nothing. If more than 30 % of the words changed (counting at least 4 words), it is a rewrite and gives nothing.
+- `kind` is `vocabulary` (a term for `start.vocabulary`) or `replacement` (a rule for `start.replacements`). Replacements are only proposed from **one** heard word, when the server has a common-word list (`COMMON_WORDS_PATH`, one lowercase word per line) and that word is not in it: a rule on normal words (`a ver` → `haber`) would rewrite correct text. Without the list, only `vocabulary`.
+- `undone` lists the `applied` rules the user reverted: the rule's `to` was in `dictated`, is gone from `edited`, and its `from` is back. Checked even when the rest of the text was rewritten. A revert never becomes a candidate.
+- At most 10 candidates, each pair once per request. `confidence` is the sound similarity, 0–1, truncated to 2 decimals.
 
 Errors: `401` (token), `400` (not a JSON object, wrong types, too many `applied`), `413` (a text over 2048 bytes). Error messages never echo the client's text, and the server never logs it.
 

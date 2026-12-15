@@ -10,6 +10,9 @@ class ConnectionLimiter;
 namespace SessionHandler {
     // Request body cap when POST /v1/audio/transcriptions is off: no other route takes a body.
     constexpr size_t kMaxBodyWithoutHttpApi = 8 * 1024;
+    // POST /v1/vocabulary/candidates: two 2 KB texts and 10 rules, JSON-escaped
+    // (\uXXXX can triple non-ASCII text).
+    constexpr size_t kMaxBodyWithVocabularyApi = 24 * 1024;
 
     // Reads one HTTP request from `socket` and either dispatches it to a
     // matching route in `router` (health/ready/metrics/transcribe — all

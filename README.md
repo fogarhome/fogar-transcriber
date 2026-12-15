@@ -152,6 +152,8 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--allow-no-auth` | off | Allow an empty token on a non-loopback bind |
 | `--enable-http-api` | off | Serve `POST /v1/audio/transcriptions` and `POST /v1/audio/stream` |
 | `--disable-metrics` | off (`/metrics` on) | Stop serving `/metrics` |
+| `--enable-vocabulary-api` | off | Serve `POST /v1/vocabulary/candidates` (`ENABLE_VOCABULARY_API`) |
+| `--common-words PATH` | none | Common-word list for that endpoint, one lowercase word per line (`COMMON_WORDS_PATH`); without it, no replacement candidates |
 | `--env-file PATH` | — | Load `KEY=VALUE` pairs from a file into the environment (existing variables win) |
 | `--max-connections N` | `256` | Open sockets (technical cap). See [Limits](#limits) |
 | `--max-connections-per-ip N` | `32` | Connections per IP that have not authenticated yet |

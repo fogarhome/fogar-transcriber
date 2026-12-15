@@ -214,7 +214,8 @@ void printUsage(const char* binary) {
               << " [--env-file path]"
               << " [--max-upload-bytes N]"
               << " [--max-audio-duration-sec N]"
-              << " [--enable-http-api] [--disable-metrics]" << std::endl;
+              << " [--enable-http-api] [--disable-metrics]"
+              << " [--enable-vocabulary-api] [--common-words PATH]" << std::endl;
     std::cout << "  --vad-model PATH           VAD (Silero) model file (default: third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin)\n"
               << "  --vad-threshold F          VAD speech probability threshold (default: 0.5)\n"
               << "  --vad-min-speech-ms N      min speech segment duration (default: 250)\n"

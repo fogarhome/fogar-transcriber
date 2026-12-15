@@ -3,6 +3,7 @@
 #include <boost/beast/version.hpp>
 #include <nlohmann/json.hpp>
 
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -33,17 +34,27 @@ constexpr size_t MAX_APPLIED = 10;
 inline std::shared_ptr<const std::unordered_set<std::string>> loadCommonWords(const std::string& path) {
     auto words = std::make_shared<std::unordered_set<std::string>>();
     if (path.empty()) return words;
-    std::ifstream f(path);
-    if (!f) {
-        Log::warn("COMMON_WORDS_PATH not readable: no replacement candidates will be proposed");
+    std::error_code ec;
+    std::ifstream f;
+    if (std::filesystem::is_regular_file(path, ec) && std::filesystem::file_size(path, ec) <= 16u * 1024 * 1024) {
+        f.open(path);
+    }
+    if (!f.is_open() || !f) {
+        Log::warn("COMMON_WORDS_PATH is not a readable file under 16 MB: no replacement candidates will be proposed");
         return words;
     }
+    auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
     std::string line;
+    bool first = true;
     while (std::getline(f, line) && words->size() < 200000) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (first && line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);   // UTF-8 BOM
+        first = false;
+        while (!line.empty() && isSpace(line.back())) line.pop_back();
+        while (!line.empty() && isSpace(line.front())) line.erase(0, 1);
         if (!line.empty() && line.size() <= 40) words->insert(text::foldCase(line));
     }
-    Log::info("Common words loaded: " + std::to_string(words->size()));
+    if (words->empty()) Log::warn("COMMON_WORDS_PATH has no words: no replacement candidates will be proposed");
+    else Log::info("Common words loaded: " + std::to_string(words->size()));
     return words;
 }
 
