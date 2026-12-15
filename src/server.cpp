@@ -22,6 +22,7 @@
 #include "server/SessionTracker.h"
 #include "server/Routes.h"
 #include "log/Log.h"
+#include "log/WhisperLog.h"
 
 using tcp = boost::asio::ip::tcp;
 namespace ssl = boost::asio::ssl;
@@ -226,6 +227,7 @@ void printUsage(const char* binary) {
     std::cout << "  WHISPER_NO_SPEECH_THOLD, WHISPER_LOGPROB_THOLD" << std::endl;
     std::cout << "  MAX_UPLOAD_BYTES, MAX_AUDIO_DURATION_SEC" << std::endl;
     std::cout << "  ENABLE_HTTP_API (default false), ENABLE_METRICS (default true)" << std::endl;
+    std::cout << "  LOG_LEVEL=debug (also print whisper.cpp/ggml INFO and DEBUG lines)" << std::endl;
     std::cout << "CLI arguments override environment variables." << std::endl;
 }
 
@@ -347,6 +349,9 @@ ServerConfig parseArgs(int argc, char* argv[]) {
 int main(int argc, char* argv[]) {
     try {
         loadDotEnv(extractEnvFile(argc, argv));
+        const std::string log_level = env("LOG_LEVEL");
+        installWhisperLogFilter(log_level == "debug");
+        if (!log_level.empty() && log_level != "debug") Log::warn("LOG_LEVEL only accepts 'debug'; ignored");
 
         ServerConfig config = parseArgs(argc, argv);
 
