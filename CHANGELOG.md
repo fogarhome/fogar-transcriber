@@ -1,3 +1,20 @@
+# Changelog
+
+## [5.2.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.4...v5.2.0) (2026-12-15)
+
+### Features
+
+* per-session vocabulary and replacements in start ([339d048](https://github.com/fogarhome/fogar-transcriber/commit/339d0480eac96dff11f5f832e5ff57f4f03def3b))
+* per-session vocabulary and replacements in start ([#132](https://github.com/fogarhome/fogar-transcriber/issues/132)) ([dd9f248](https://github.com/fogarhome/fogar-transcriber/commit/dd9f24806c47191b942a4fa3641b01ecfb71be6a))
+* per-user vocabulary and replacements, and a candidates endpoint ([#134](https://github.com/fogarhome/fogar-transcriber/issues/134)) ([9d427fb](https://github.com/fogarhome/fogar-transcriber/commit/9d427fba01ce25ea8f5c08bb210c90927cde3dc1)), references [#132](https://github.com/fogarhome/fogar-transcriber/issues/132) [#133](https://github.com/fogarhome/fogar-transcriber/issues/133)
+* POST /v1/vocabulary/candidates infers vocabulary from corrections ([8eebe08](https://github.com/fogarhome/fogar-transcriber/commit/8eebe08a8af26a0d59cd0446f8a8eedcc5622507))
+* POST /v1/vocabulary/candidates infers vocabulary from corrections ([#133](https://github.com/fogarhome/fogar-transcriber/issues/133)) ([c0bc0c4](https://github.com/fogarhome/fogar-transcriber/commit/c0bc0c4c7aefb5928394c74a085c940e10baacac))
+
+### Bug Fixes
+
+* candidates never learn rules from phrases or reverts (review) ([ad6b93c](https://github.com/fogarhome/fogar-transcriber/commit/ad6b93c7e07e156ddb711f9fef951ab45f8b09ee))
+* keep the vocabulary inside Whisper's prompt window (review) ([bf1eda5](https://github.com/fogarhome/fogar-transcriber/commit/bf1eda549959731288a691b21c39c5d063e12ec8))
+
 ## [5.1.4](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.3...v5.1.4) (2026-12-15)
 
 ### Bug Fixes
