@@ -1,29 +1,18 @@
 # Build Stage
 #
-# ⚠️  CUDA COMPATIBILITY WARNING — DO NOT UPGRADE TO 12.3+ ⚠️
+# CUDA version: 12.9 is the newest toolkit that still builds for Pascal
+# (compute capability 6.1, the GTX 1060 in production). CUDA 13 drops sm_61:
+# do not move to 13.x while production runs on Pascal (Dependabot ignores it).
 #
-# This Dockerfile deliberately uses CUDA 12.2. It is the last NVIDIA toolkit
-# version compatible with Pascal-architecture GPUs (compute capability 6.1).
-#
-# Affected GPUs: GTX 1060, GTX 1050 Ti, Tesla P4/P40/P100, Quadro Pxxxx, etc.
-#
-# Starting with CUDA 12.3, NVIDIA introduced "forward compatibility" support that
-# requires GPUs with compute capability ≥9.0 (Ampere or newer). Pascal GPUs are
-# not compatible and fail with:
-#
+# The host driver must support the toolkit: 12.9 needs driver >= 575
+# (green-house runs 580). The old 12.2 cap (PR #63) came from the previous
+# 535 driver: with a toolkit newer than the driver, the CUDA runtime tries
+# forward compatibility, which consumer GPUs do not support:
 #   ggml_cuda_init: failed to initialize CUDA:
 #   forward compatibility was attempted on non supported HW
+# That error means the host driver is too old for this image.
 #
-# More information:
-#   - Original PR: https://github.com/fogarhome/fogar-transcriber/pull/63
-#   - NVIDIA CUDA 12.2 Release Notes: Pascal compatible
-#   - NVIDIA CUDA 12.3+ Release Notes: requires Ampere or newer
-#
-# NOTE: Dependabot is configured to IGNORE nvidia/cuda. If you need to upgrade
-# for any reason, check compatibility first at:
-#   https://github.com/fogarhome/fogar-transcriber/pull/63
-#
-FROM nvidia/cuda:12.2.0-devel-ubuntu22.04 AS builder
+FROM nvidia/cuda:12.9.1-devel-ubuntu22.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -99,9 +88,8 @@ RUN cmake -B build \
 RUN cmake --build build --target fogar-transcriber -j2
 
 # Runtime Stage
-# ⚠️  Same CUDA compatibility warning as in the Build Stage (above).
-# Always use nvidia/cuda:12.2.0-runtime-ubuntu22.04 — do NOT upgrade.
-FROM nvidia/cuda:12.2.0-runtime-ubuntu22.04 AS runtime
+# Same CUDA version as the build stage (see the note there).
+FROM nvidia/cuda:12.9.1-runtime-ubuntu22.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
