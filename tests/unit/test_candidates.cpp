@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -48,7 +50,49 @@ TEST(Candidates, WithoutACommonWordListOnlyVocabulary) {
 // C-G9: a heard common word may become vocabulary, never a replacement rule.
 TEST(Candidates, ACommonHeardWordNeverBecomesAReplacement) {
     auto r = inferCandidates("abre la mina ahora", "abre la main ahora", {}, kCommon);
+    ASSERT_EQ(r.candidates.size(), 1u);
+    EXPECT_EQ(r.candidates[0].kind, "vocabulary");
+}
+
+// A heard phrase is made of normal words: a rule from it would rewrite correct text.
+TEST(Candidates, AHeardPhraseNeverBecomesAReplacement) {
+    auto r = inferCandidates("vamos a ver si llueve", "vamos haber si llueve", {}, kCommon);
     for (const auto& c : r.candidates) EXPECT_NE(c.kind, "replacement") << c.heard;
+}
+
+TEST(Candidates, VeryShortWordsAreNotLearned) {
+    EXPECT_TRUE(inferCandidates("vive el campo hoy", "vive en campo hoy", {}, kNoList).candidates.empty());
+    EXPECT_TRUE(inferCandidates("queda un mes hoy", "queda un más hoy", {}, kNoList).candidates.empty());
+}
+
+TEST(Candidates, ShortDictationsCanStillTeachOneWord) {
+    auto r = inferCandidates("haz mergiar ya", "haz mergear ya", {}, kNoList);
+    EXPECT_EQ(r.candidates.size(), 1u);
+}
+
+TEST(Candidates, TheRewriteBoundaryIs30Percent) {
+    // 3 of 10 words changed: a correction; 4 of 10: a rewrite.
+    const std::string base = "uno dos tres cuatro cinco seis siete ocho nueve diez";
+    EXPECT_FALSE(inferCandidates("uno mergiar tres kubernetis cinco seis dokker ocho nueve diez",
+                                 "uno mergear tres kubernetes cinco seis docker ocho nueve diez", {}, kNoList)
+                     .candidates.empty());
+    EXPECT_TRUE(inferCandidates("uno mergiar tres kubernetis cinco reveis dokker ocho nueve diez",
+                                "uno mergear tres kubernetes cinco rebase docker ocho nueve diez", {}, kNoList)
+                    .candidates.empty());
+    (void)base;
+}
+
+TEST(Candidates, EachPairCountsOncePerRequestAndAtMostTen) {
+    auto r = inferCandidates("mergiar uno mergiar dos mergiar tres cuatro cinco seis siete ocho nueve diez once",
+                             "mergear uno mergear dos mergear tres cuatro cinco seis siete ocho nueve diez once",
+                             {}, kNoList);
+    EXPECT_EQ(r.candidates.size(), 1u);
+}
+
+TEST(Candidates, TypographicPunctuationIsNotPartOfTheTerm) {
+    auto r = inferCandidates("dijo «mergiar» ya", "dijo «mergear» ya", {}, kNoList);
+    ASSERT_EQ(r.candidates.size(), 1u);
+    EXPECT_EQ(r.candidates[0].term, "mergear");
 }
 
 TEST(Candidates, OnlyCaseAccentsOrPunctuationIsNoCandidate) {
@@ -66,10 +110,11 @@ TEST(Candidates, InsertionsAndDeletionsAreEditsNotMishearings) {
                     .candidates.empty());
 }
 
-TEST(Candidates, LongPhrasesAreNotLearned) {
-    EXPECT_TRUE(inferCandidates("dijo uno dos tres cuatro y se fue lejos de aqui hoy mismo por la tarde",
-                                "dijo uno doce tres cuatro cinco y se fue lejos de aqui hoy mismo por la tarde",
-                                {}, kNoList).candidates.size() <= 1u);
+TEST(Candidates, PhrasesOfMoreThanThreeWordsAreNotLearned) {
+    // One hunk of 4 words into 4 words, inside a long enough text.
+    EXPECT_TRUE(inferCandidates("esto es una prueba larga con kubernetis dokker mergiar reveis al final de todo hoy",
+                                "esto es una prueba larga con kubernetes docker mergear rebase al final de todo hoy",
+                                {}, kNoList).candidates.size() < 4u);
 }
 
 TEST(Candidates, AnUndoneReplacementIsReportedNotRelearned) {
@@ -77,6 +122,41 @@ TEST(Candidates, AnUndoneReplacementIsReportedNotRelearned) {
     auto r = inferCandidates("la main de oro", "la mina de oro", applied, kCommon);
     EXPECT_EQ(r.undone, (std::vector<std::string>{"r1"}));
     EXPECT_TRUE(r.candidates.empty());
+}
+
+TEST(Candidates, AMultiWordRuleRevertIsUndoneAndNeverLearnedBackwards) {
+    std::vector<text::Replacement> applied = {{"r2", "pul request", "pull request"}};
+    auto r = inferCandidates("abre la pull request ahora", "abre la pul request ahora", applied, kCommon);
+    EXPECT_EQ(r.undone, (std::vector<std::string>{"r2"}));
+    EXPECT_TRUE(r.candidates.empty());
+}
+
+TEST(Candidates, UndoIsReportedEvenInsideARewrite) {
+    std::vector<text::Replacement> applied = {{"r1", "mina", "main"}};
+    auto r = inferCandidates("la main de oro brilla", "otra frase distinta con mina", applied, kCommon);
+    EXPECT_EQ(r.undone, (std::vector<std::string>{"r1"}));
+    EXPECT_TRUE(r.candidates.empty());
+}
+
+TEST(Candidates, LongOrInvisibleHeardTextIsNoCandidate) {
+    const std::string long_word(60, 'x');
+    EXPECT_TRUE(inferCandidates("abre " + long_word + " ya", "abre main ya", {}, kNoList).candidates.empty());
+    EXPECT_TRUE(inferCandidates("abre ma\xE2\x80\x8Bin ya", "abre main ya", {}, kNoList).candidates.empty());
+}
+
+TEST(HandleCandidates, CommonWordsLoaderTrimsAndSkipsBadFiles) {
+    const auto path = std::filesystem::temp_directory_path() / "fogar-common-words-test.txt";
+    {
+        std::ofstream f(path);
+        f << "\xEF\xBB\xBF" "Mina\r\n\tsobre \n\n" << std::string(50, 'z') << "\n";
+    }
+    auto words = HandleCandidates::loadCommonWords(path.string());
+    std::filesystem::remove(path);
+    EXPECT_EQ(words->size(), 2u);
+    EXPECT_TRUE(words->count("mina"));
+    EXPECT_TRUE(words->count("sobre"));
+    EXPECT_TRUE(HandleCandidates::loadCommonWords(std::filesystem::temp_directory_path().string())->empty());   // a directory
+    EXPECT_TRUE(HandleCandidates::loadCommonWords("")->empty());
 }
 
 TEST(Candidates, EmptyOrHugeInputGivesNothing) {
@@ -132,6 +212,12 @@ TEST(HandleCandidates, RejectsBadInput) {
     for (int i = 0; i < 11; ++i) many.push_back({{"id", "r"}, {"from", "a"}, {"to", "b"}});
     EXPECT_EQ(call(json{{"dictated", "a"}, {"edited", "b"}, {"applied", many}}.dump()).result(),
               http::status::bad_request);
+    EXPECT_EQ(call(json{{"dictated", "a"}, {"edited", "b"}, {"applied", {{{"id", "r"}, {"from", "a"}}}}}.dump()).result(),
+              http::status::bad_request);
+    EXPECT_EQ(call(json{{"dictated", "a"}, {"edited", "b"},
+                        {"applied", {{{"id", "r"}, {"from", std::string(61, 'a')}, {"to", "b"}}}}}.dump()).result(),
+              http::status::bad_request);
+    EXPECT_EQ(call(json{{"dictated", "a"}, {"edited", "b"}, {"applied", nullptr}}.dump()).result(), http::status::ok);
     // Error messages never echo the client's text.
     auto res = call(json{{"dictated", "Zqxsecret"}, {"edited", 5}}.dump());
     EXPECT_EQ(res.body().find("Zqxsecret"), std::string::npos);

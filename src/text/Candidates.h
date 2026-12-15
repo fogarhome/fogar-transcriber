@@ -96,7 +96,35 @@ inline double soundSimilarity(const std::string& a, const std::string& b) {
 
 namespace detail {
 
-/// Words split on whitespace, with surrounding ASCII punctuation and ¡ ¿ removed.
+/// Strips punctuation around a word: ASCII and the usual Spanish/typographic marks.
+inline std::string trimPunctuation(std::string w) {
+    static const char* const marks[] = {"\xC2\xA1", "\xC2\xBF", "\xC2\xAB", "\xC2\xBB",        // ¡ ¿ « »
+                                        "\xE2\x80\x9C", "\xE2\x80\x9D", "\xE2\x80\x98",      // “ ” ‘
+                                        "\xE2\x80\x99", "\xE2\x80\xA6", "\xE2\x80\x94",      // ’ … —
+                                        "\xE2\x80\x93"};                                     // –
+    auto isPunct = [](unsigned char c) { return c < 0x80 && !isWordByte(static_cast<char>(c)); };
+    for (bool changed = true; changed && !w.empty();) {
+        changed = false;
+        while (!w.empty() && isPunct(static_cast<unsigned char>(w.front()))) { w.erase(0, 1); changed = true; }
+        while (!w.empty() && isPunct(static_cast<unsigned char>(w.back()))) { w.pop_back(); changed = true; }
+        for (const char* m : marks) {
+            const std::string mark(m);
+            if (w.size() >= mark.size() && w.compare(0, mark.size(), mark) == 0) { w.erase(0, mark.size()); changed = true; }
+            if (w.size() >= mark.size() && w.compare(w.size() - mark.size(), mark.size(), mark) == 0) {
+                w.erase(w.size() - mark.size()); changed = true;
+            }
+        }
+    }
+    return w;
+}
+
+/// `phrase` appears in `text` as whole words, case-insensitively.
+inline bool containsPhrase(const std::string& text, const std::string& phrase) {
+    if (phrase.empty()) return false;
+    return !Replacements({{"_", phrase, "\x01"}}).apply(text).applied.empty();
+}
+
+/// Words split on whitespace, with surrounding punctuation removed.
 inline std::vector<std::string> words(const std::string& s) {
     std::vector<std::string> out;
     size_t i = 0;
@@ -105,13 +133,7 @@ inline std::vector<std::string> words(const std::string& s) {
         size_t j = i;
         while (j < s.size() && !(s[j] == ' ' || s[j] == '\n' || s[j] == '\t' || s[j] == '\r')) ++j;
         if (j > i) {
-            std::string w = s.substr(i, j - i);
-            auto isPunct = [](unsigned char c) { return c < 0x80 && !isWordByte(static_cast<char>(c)); };
-            while (!w.empty() && isPunct(static_cast<unsigned char>(w.front()))) w.erase(0, 1);
-            while (!w.empty() && isPunct(static_cast<unsigned char>(w.back()))) w.pop_back();
-            for (const char* mark : {"\xC2\xA1", "\xC2\xBF"}) {   // ¡ ¿
-                while (w.rfind(mark, 0) == 0) w.erase(0, 2);
-            }
+            std::string w = trimPunctuation(s.substr(i, j - i));
             if (!w.empty()) out.push_back(w);
         }
         i = j;
@@ -145,6 +167,19 @@ inline CandidatesResult inferCandidates(const std::string& dictated, const std::
                                         const std::unordered_set<std::string>& common,
                                         const CandidateLimits& lim = {}) {
     CandidatesResult res;
+
+    // Undone rules are judged on the whole texts, before any other filter: the rule's
+    // `to` was shown and is gone, and its `from` is back (a multi-word rule partly
+    // shares words with its revert, so word hunks alone miss it).
+    for (const auto& r : applied) {
+        if (foldCase(r.from) == foldCase(r.to)) continue;
+        if (detail::containsPhrase(dictated, r.to) && !detail::containsPhrase(edited, r.to) &&
+            detail::containsPhrase(edited, r.from) &&
+            std::find(res.undone.begin(), res.undone.end(), r.id) == res.undone.end()) {
+            res.undone.push_back(r.id);
+        }
+    }
+
     const auto a = detail::words(dictated), b = detail::words(edited);
     if (a.empty() || a.size() > lim.max_words || b.size() > lim.max_words) return res;
 
@@ -174,34 +209,47 @@ inline CandidatesResult inferCandidates(const std::string& dictated, const std::
         changed += std::max(h.a1 - h.a0, h.b1 - h.b0);
         hunks.push_back(h);
     }
-    if (static_cast<double>(changed) > lim.max_changed_ratio * static_cast<double>(a.size())) return res;
+    // At least 4 words in the denominator, so a short dictation can still teach one word.
+    if (static_cast<double>(changed) > lim.max_changed_ratio * static_cast<double>(std::max<size_t>(a.size(), 4))) {
+        return res;
+    }
+
+    auto add = [&](const char* kind, const std::string& heard, const std::string& term, double sim) {
+        if (res.candidates.size() >= lim.max_candidates) return;
+        for (const auto& c : res.candidates) {
+            if (c.kind == kind && foldCase(c.heard) == foldCase(heard) && c.term == term) return;   // counted once
+        }
+        res.candidates.push_back({kind, heard, term, sim});
+    };
 
     for (const auto& h : hunks) {
         const size_t na = h.a1 - h.a0, nb = h.b1 - h.b0;
         if (na == 0 || nb == 0) continue;   // pure insertion or deletion: an edit, not a mishearing
         const std::string heard = detail::join(a, h.a0, h.a1), term = detail::join(b, h.b0, h.b1);
 
-        // The user put back what a rule replaced: the rule is undone.
-        bool undo = false;
+        // Part of reverting a rule: never learn the reverse correction.
+        bool part_of_undo = false;
         for (const auto& r : applied) {
-            if (foldCase(heard) == foldCase(r.to) && foldCase(term) == foldCase(r.from)) {
-                if (std::find(res.undone.begin(), res.undone.end(), r.id) == res.undone.end()) res.undone.push_back(r.id);
-                undo = true;
-            }
+            if (detail::containsPhrase(r.to, heard) && detail::containsPhrase(r.from, term)) part_of_undo = true;
         }
-        if (undo) continue;
+        if (part_of_undo) continue;
 
-        if (na > lim.max_phrase_words || nb > lim.max_phrase_words || term.size() > lim.max_term_bytes) continue;
-        if (hasControlChar(term)) continue;
+        // Both sides become gateway keys and maybe a rule's from/to: same limits for both.
+        if (na > lim.max_phrase_words || nb > lim.max_phrase_words || term.size() > lim.max_term_bytes ||
+            heard.size() > lim.max_term_bytes) {
+            continue;
+        }
+        if (hasControlChar(term) || hasControlChar(heard)) continue;
         if (foldAccents(heard) == foldAccents(term)) continue;   // only case or accents changed
+        // Very short words ("el"/"en", "mes"/"más") change meaning, not spelling.
+        if (std::max(soundKey(heard).size(), soundKey(term).size()) < 4) continue;
         const double sim = soundSimilarity(heard, term);
         if (sim < lim.min_similarity) continue;
 
-        if (res.candidates.size() < lim.max_candidates) res.candidates.push_back({"vocabulary", heard, term, sim});
-        const bool heard_is_common_word = na == 1 && common.count(foldCase(heard)) > 0;
-        if (!common.empty() && !heard_is_common_word && res.candidates.size() < lim.max_candidates) {
-            res.candidates.push_back({"replacement", heard, term, sim});
-        }
+        add("vocabulary", heard, term, sim);
+        // A rule rewrites text everywhere: only from one heard word that is not a normal
+        // word. A heard phrase ("a ver" -> "haber") is made of normal words.
+        if (!common.empty() && na == 1 && common.count(foldCase(heard)) == 0) add("replacement", heard, term, sim);
     }
     return res;
 }
