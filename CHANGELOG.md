@@ -1,3 +1,9 @@
+## [5.1.3](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.2...v5.1.3) (2026-12-15)
+
+### Bug Fixes
+
+* no std::terminate and no timing dependence around the rate limit (tests) ([#121](https://github.com/fogarhome/fogar-transcriber/issues/121)) ([553a906](https://github.com/fogarhome/fogar-transcriber/commit/553a9061898af068c7dc2247d4f8a7b50ca48be2))
+
 ## [5.1.2](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.1...v5.1.2) (2026-12-14)
 
 ### Bug Fixes
