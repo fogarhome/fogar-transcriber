@@ -1,0 +1,45 @@
+name: PR title
+
+# semantic-release reads the version bump from what lands on main: the squash
+# title and body (the PR title and body) or, for merge and rebase, every commit.
+# This check keeps that input explicit:
+#   - the PR title must be a conventional commit;
+#   - a breaking marker ('!' in the title or in a commit header, or a
+#     BREAKING CHANGE note in the body or a commit) needs the 'breaking-change'
+#     label, so a major release is never an accident (v5.0.0 was one).
+# Only PRs into main drive a release; a PR into a feature branch is checked
+# again when that branch is proposed to main.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check title and breaking-change label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: .github/scripts/check-pr-title.sh
