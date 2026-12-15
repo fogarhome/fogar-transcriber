@@ -87,8 +87,12 @@ Must be the **first message** of the session. The server does not accept audio u
 | `token` | string | only if the server has auth enabled | Static authentication token (`AUTH_TOKEN`) |
 | `language` | string | no | ISO 639-1 language code. Default: `"es"`. Use `"auto"` for automatic detection. An unknown code gives `INVALID_CONFIG` |
 | `partials` | bool | no | Default `true`. With `false` no `partial` messages are sent and the open chunk is never decoded: each chunk costs one GPU pass, which makes the session cheaper and the end of an utterance slightly faster (bench, turbo q8_0 beam 5: 0.11 against 0.89 GPU s per audio s). Use it when nobody watches the text while speaking. `POST /v1/audio/stream` always runs this way |
-| `prompt` | string | no | At most 1000 bytes. Appended to the server's initial prompt (`--whisper-initial-prompt`) to guide vocabulary |
+| `prompt` | string | no | At most 1000 bytes. Appended to the server's initial prompt (`--whisper-initial-prompt`). Whisper keeps only the last ~223 prompt tokens, so a long `prompt` is cut from its start. For terms, prefer `vocabulary` |
 | `endpointing` | object | no | `{"silence_ms": N}` with `N` an integer in `200`–`10000`. When set, the server ends the utterance by itself after `N` ms without speech (after the utterance had some speech). Off by default: only the client ends utterances |
+| `vocabulary` | string[] | no | Up to 100 terms of 1–40 bytes, most important first (names, technical words). The server turns them into a Whisper prompt (`Glosario: a, b, c.`) and keeps as many as fit in 140 tokens, dropping from the end of the list; `ready.config.vocabulary_used` says how many. It goes after `prompt`, right before the context Whisper gets from the utterance so far: Whisper keeps only the last ~223 prompt tokens, so a long `prompt` is cut from its start, never the vocabulary |
+| `replacements` | object[] | no | Up to 200 rules `{"id", "from", "to"}`: `from` and `to` 1–60 bytes, `id` 1–64 characters of `A-Z a-z 0-9 _ -`. Applied to `segment`, `partial` and `final` text: whole words, case-insensitive (also for accented capitals), longest `from` first (equal length: first in the list), `to` written exactly as given. Literal text, never regular expressions. Word boundaries are checked only around the match, so a `from` starting or ending with punctuation can match next to more punctuation |
+
+`vocabulary` and `replacements` are personal data: the server never logs them, only how many there are. An older server ignores unknown `start` fields, so check `ready.config.vocabulary_used` and `replacements_used` before relying on them.
 
 **Supported languages** (selection): `"es"`, `"en"`, `"fr"`, `"de"`, `"it"`, `"pt"`, `"zh"`, `"ja"`, `"ko"`, `"ru"`, `"auto"` (any code supported by Whisper).
 
@@ -167,12 +171,14 @@ All server messages are JSON **text WebSocket frames**.
     "sample_rate": 16000,
     "partials": true,
     "beam_size": 1,
-    "endpointing": {"silence_ms": 1200}
+    "endpointing": {"silence_ms": 1200},
+    "vocabulary_used": 0,
+    "replacements_used": 0
   }
 }
 ```
 
-`config` echoes the active settings; `endpointing` is `null` when it is off.
+`config` echoes the active settings; `endpointing` is `null` when it is off. `vocabulary_used` is how many `vocabulary` terms fit in the prompt; `replacements_used` how many rules are active.
 
 ---
 
@@ -211,9 +217,10 @@ A guess for the **open chunk only**, not for the whole utterance. The next `part
 
 | Field | Type | Description |
 |---|---|---|
-| `text` | string | The concatenation of the utterance's segments |
+| `text` | string | The utterance's text. Without `replacements` it is the concatenation of its segments. With them, the rules run once over the whole utterance, so a rule whose `from` spans two segments changes the final but not those segments: then `text` differs from the concatenation |
 | `complete` | bool | `false` when audio was lost (see `reason`) |
 | `reason` | string | Why the utterance ended or failed. Absent for a client `commit` |
+| `applied_replacements` | string[] | Ids of the `replacements` that changed `text` (a match that wrote the same text does not count), each once. Absent when none applied. A client can send them back with the user's edits to detect a rule the user undid |
 
 `reason` values:
 
@@ -339,6 +346,38 @@ Any other parameter is an error.
 A client that sends nothing for `SESSION_TIMEOUT_SEC` (30 s) has its connection closed without a response.
 
 ---
+
+## Learning from corrections: `POST /v1/vocabulary/candidates`
+
+Off by default (`ENABLE_VOCABULARY_API=true` / `--enable-vocabulary-api`). Stateless and CPU only: no model, no GPU queue. It never stores anything; the caller (the gateway) counts how often each candidate repeats and decides what to learn.
+
+**Request** (same token as the rest of the API, `Authorization: Bearer <token>`):
+
+```json
+{"dictated": "haz un rebase sobre Mine", "edited": "haz un rebase sobre main",
+ "applied": [{"id": "r1", "from": "mina", "to": "main"}]}
+```
+
+| Field | Rules |
+|---|---|
+| `dictated` | What the user saw (the `final` text), at most 2048 bytes. Send the changed fragments with a few words of context, not whole documents |
+| `edited` | What the user finally sent, at most 2048 bytes |
+| `applied` | Optional. The rules behind `final.applied_replacements`, at most 10, each `{"id" ≤ 64 bytes, "from" ≤ 60, "to" ≤ 60}` (otherwise `400`) |
+
+The whole body may be at most 24 KB (8 KB if this endpoint is off); a larger body closes the connection without an answer.
+
+**Response `200`:**
+
+```json
+{"candidates": [{"kind": "vocabulary", "heard": "Mine", "term": "main", "confidence": 0.5}], "undone": []}
+```
+
+- A candidate is a change of 1–3 words into 1–3 words (each side at most 40 bytes) that **sounds like** what was transcribed. A changed word (`martes` → `jueves`), very short words (`el` → `en`), a change of only case, accents or punctuation, an insertion or a deletion gives nothing. If more than 30 % of the words changed (counting at least 4 words), it is a rewrite and gives nothing.
+- `kind` is `vocabulary` (a term for `start.vocabulary`) or `replacement` (a rule for `start.replacements`). Replacements are only proposed from **one** heard word, when the server has a common-word list (`COMMON_WORDS_PATH`, one lowercase word per line) and that word is not in it: a rule on normal words (`a ver` → `haber`) would rewrite correct text. Without the list, only `vocabulary`.
+- `undone` lists the `applied` rules the user reverted: the rule's `to` was in `dictated`, is gone from `edited`, and its `from` is back. Checked even when the rest of the text was rewritten. A revert never becomes a candidate.
+- At most 10 candidates, each pair once per request. `confidence` is the sound similarity, 0–1, truncated to 2 decimals.
+
+Errors: `401` (token), `400` (not a JSON object, wrong types, too many `applied`), `413` (a text over 2048 bytes). Error messages never echo the client's text, and the server never logs it.
 
 ## Minimal Python example
 

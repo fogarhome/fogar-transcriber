@@ -152,6 +152,8 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--allow-no-auth` | off | Allow an empty token on a non-loopback bind |
 | `--enable-http-api` | off | Serve `POST /v1/audio/transcriptions` and `POST /v1/audio/stream` |
 | `--disable-metrics` | off (`/metrics` on) | Stop serving `/metrics` |
+| `--enable-vocabulary-api` | off | Serve `POST /v1/vocabulary/candidates` (`ENABLE_VOCABULARY_API`) |
+| `--common-words PATH` | none | Common-word list for that endpoint, one lowercase word per line (`COMMON_WORDS_PATH`); without it, no replacement candidates |
 | `--env-file PATH` | — | Load `KEY=VALUE` pairs from a file into the environment (existing variables win) |
 | `--max-connections N` | `256` | Open sockets (technical cap). See [Limits](#limits) |
 | `--max-connections-per-ip N` | `32` | Connections per IP that have not authenticated yet |
@@ -287,6 +289,7 @@ The same port serves both WebSocket and HTTP (see [Secure defaults](#secure-defa
 | `GET /health` | Returns `{"status": "ok"}` — always 200 if the process is alive |
 | `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503) based on inference capacity |
 | `GET /metrics` | Prometheus text format — active inferences, connections, model load state. On by default; `ENABLE_METRICS=false` turns it off |
+| `POST /v1/vocabulary/candidates` | Vocabulary and replacement candidates from a user's corrections (text only, no GPU, stateless). Off unless `ENABLE_VOCABULARY_API=true`; see `clients/API_GUIDE.md` |
 | `POST /v1/audio/transcriptions` | OpenAI-compatible file transcription (`multipart/form-data`). Off by default; `ENABLE_HTTP_API=true` turns it on |
 | `POST /v1/audio/stream` | Streaming upload of raw float32 audio (chunked), transcribed while it arrives by the same pipeline as the WebSocket; the whole text comes back at the end. Off by default, same switch. See [clients/API_GUIDE.md](clients/API_GUIDE.md#http-alternative-post-v1audiostream) |
 
