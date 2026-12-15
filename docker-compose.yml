@@ -29,6 +29,12 @@ services:
       # - ./server.crt:/app/server.crt
       # - ./server.key:/app/server.key
     restart: unless-stopped
+    # Rotate container logs so they cannot fill the disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # Enable GPU support
     deploy:
       resources:

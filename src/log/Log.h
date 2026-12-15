@@ -15,8 +15,8 @@
 //   Log::error("Model load failed: " + e.what(), session_id_);
 //   Log::debug("HTTP 200 from auth API", session_id_);
 //
-// Set LOG_LEVEL env var at runtime (not supported here — compile-time only).
-// To suppress DEBUG output compile with -DLOG_NO_DEBUG.
+// To suppress DEBUG output compile with -DLOG_NO_DEBUG. LOG_LEVEL=debug at runtime only
+// affects whisper.cpp/ggml output (log/WhisperLog.h).
 
 class Log {
 public:
