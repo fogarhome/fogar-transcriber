@@ -16,6 +16,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: PR title check tests
+        run: .github/scripts/test-check-pr-title.sh
+
       - name: Benchmark tests (no server, no models)
         run: python3 bench/test_bench.py -v
 

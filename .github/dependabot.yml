@@ -1,11 +1,9 @@
 version: 2
 updates:
   # 1. Docker image updates (Boost, etc.)
-  # NOTE: NVIDIA/CUDA is explicitly ignored. Version 12.2 is the last one
-  # compatible with Pascal GPUs (GTX 1060, compute capability 6.1). Later
-  # versions (12.3+) include forward-compatibility features that require newer
-  # GPUs (compute ≥9.0). Do not upgrade without checking Pascal compatibility
-  # first. See: https://github.com/fogarhome/fogar-transcriber/pull/63
+  # NOTE: CUDA 13 drops Pascal (sm_61, the GTX 1060 in production), so only
+  # 13+ is ignored; 12.x updates still come. A CUDA update also needs a host
+  # driver that supports it (see the note at the top of the Dockerfile).
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
@@ -17,11 +15,8 @@ updates:
       - "docker"
       - "dependencies"
     ignore:
-      # Ignorar actualizaciones de imágenes CUDA — NO CAMBIAR
-      # CUDA 12.2 es la última versión compatible con GPUs Pascal.
-      # Cualquier PR de Dependabot para CUDA será rechazado.
       - dependency-name: "nvidia/cuda"
-      - dependency-name: "cuda"
+        versions: [">=13"]
 
   # 2. Actualización de Submódulos (whisper.cpp)
   - package-ecosystem: "gitsubmodule"
