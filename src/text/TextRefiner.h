@@ -24,12 +24,6 @@ public:
     virtual std::string refine(const std::string& text, const std::vector<std::string>& vocabulary) = 0;
 };
 
-/// The default: changes nothing. Placeholder until the HTTP client lands.
-class NoopRefiner : public TextRefiner {
-public:
-    std::string refine(const std::string& text, const std::vector<std::string>&) override { return text; }
-};
-
 /// Runs `refiner` for at most `timeout`; returns its text, or `fallback` if it is absent,
 /// late, throws or returns an empty string. A late refiner is abandoned on its own thread
 /// (it keeps the refiner and its inputs alive; nothing else is shared).

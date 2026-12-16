@@ -102,11 +102,11 @@ inline SpeechSegmenter::Config segmenterConfig(const ServerConfig& cfg, const Se
 }
 
 /// The optional LLM pass over the final text. Null (no object, no network) unless TEXT_LLM_URL is
-/// set. shortcut: the HTTP client is not written yet, so a configured URL gets the no-op refiner:
-/// the contract (timeout, fallback to the rules' text) is in place for when it is.
-inline std::shared_ptr<text::TextRefiner> makeTextRefiner(const ServerConfig& cfg) {
-    if (cfg.text_llm_url.empty()) return nullptr;
-    return std::make_shared<text::NoopRefiner>();
+/// set. shortcut: the HTTP client is not written yet, so even a configured URL builds no refiner
+/// (a no-op one would only hold the worker thread); the timeout/fallback contract is tested with
+/// fakes and ready for the client.
+inline std::shared_ptr<text::TextRefiner> makeTextRefiner(const ServerConfig&) {
+    return nullptr;
 }
 
 /// The pipeline for one session: Silero segmenter, Whisper decoder with the server's
