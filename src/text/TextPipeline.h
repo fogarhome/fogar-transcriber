@@ -376,9 +376,8 @@ struct Num {
     size_t used = 0;
 };
 
-/// Number starting at token i (folded tokens): digits, or Spanish words up to "mil" and
-/// "N coma N" decimals. Never spans punctuation between tokens. `used` is the number of tokens.
-inline Num parseNumber(const View& v, size_t i) {
+/// Whole number starting at token i: digits, or Spanish words up to "mil" (no decimals).
+inline Num parseWholeNumber(const View& v, size_t i) {
     const Strs& w = v.fold;
     Num r;
     if (i >= w.size()) return r;
@@ -429,18 +428,27 @@ inline Num parseNumber(const View& v, size_t i) {
         break;
     }
     if (!seen) return r;
-    if (j + 1 < w.size() && w[j] == "coma" && !v.brk(j - 1) && !v.brk(j)) {
-        Num dec = parseNumber(v, j + 1);
-        if (dec.ok && dec.used) {
-            r.ok = true;
-            r.text = std::to_string(total) + "," + dec.text;
-            r.used = j + 1 + dec.used - i;
-            return r;
-        }
-    }
     r.ok = true;
     r.text = std::to_string(total);
     r.used = j - i;
+    return r;
+}
+
+/// Number starting at token i (folded tokens): a whole number, optionally followed by one
+/// "coma" and another whole number (a decimal; at most one "coma", so no recursion chain).
+/// Never spans punctuation between tokens. `used` is the number of tokens.
+inline Num parseNumber(const View& v, size_t i) {
+    const Strs& w = v.fold;
+    Num r = parseWholeNumber(v, i);
+    if (!r.ok || isDigitsToken(w[i])) return r;   // digit tokens never took a decimal part
+    const size_t j = i + r.used;
+    if (j + 1 < w.size() && w[j] == "coma" && !v.brk(j - 1) && !v.brk(j)) {
+        const Num dec = parseWholeNumber(v, j + 1);
+        if (dec.ok && dec.used) {
+            r.text += "," + dec.text;
+            r.used = j + 1 + dec.used - i;
+        }
+    }
     return r;
 }
 

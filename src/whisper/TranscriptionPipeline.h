@@ -44,7 +44,8 @@
  *
  * One worker thread per pipeline decodes in order; whoever feeds audio never
  * waits for inference. Callbacks run on the worker thread, without the lock and
- * without an inference slot; an exception from a callback is logged and dropped.
+ * without an inference slot; an exception from a callback is logged and dropped. If the text rules throw, the final
+ * still arrives with text == raw_text and no edits.
  * stop() (or the destructor) discards queued audio and returns within ~100 ms
  * plus any decode in progress; it may be called from a callback.
  */
@@ -61,6 +62,7 @@ public:
         std::vector<std::string> vocabulary;                   // client terms, for the rules (personal data)
         std::shared_ptr<text::TextRefiner> refiner;            // optional LLM pass; null = rules only
         std::chrono::milliseconds refiner_timeout{800};        // past it the final keeps the rules' text
+        std::function<void()> before_text_rules;               // tests only: runs just before the text rules (may throw)
     };
 
     /// Why an utterance ended, as sent in the `final` message.
@@ -73,7 +75,7 @@ public:
         std::vector<std::string> edits;   // kind of each edit the rules made (never their text)
         bool complete = true;
         std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error", "buffer_full", "queue_full"
-        std::vector<std::string> applied_replacements;   // ids of the rules that changed `text`
+        std::vector<std::string> applied_replacements;   // ids of the rules that changed `raw_text`
     };
 
     struct Callbacks {

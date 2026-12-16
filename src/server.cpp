@@ -398,9 +398,8 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         if (!config.text_llm_url.empty()) {
-            // The URL may carry credentials: log only that the layer is on.
-            Log::info("Text LLM: on (timeout " + std::to_string(config.text_llm_timeout_ms) +
-                      " ms; past it the rules' text is used)");
+            // Never log the URL: it may carry credentials.
+            Log::warn("TEXT_LLM_URL is set but the LLM client is not implemented yet; ignored");
         }
         if (config.auth_token.empty() && !AuthManager::isLoopback(config.bind_address)) {
             Log::warn("ALLOW_NO_AUTH: listening on " + config.bind_address +

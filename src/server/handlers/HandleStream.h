@@ -35,7 +35,7 @@
  * POST /v1/audio/stream: raw float32 16 kHz mono audio in the body (chunked or with
  * a Content-Length), transcribed WHILE it arrives by the same pipeline as the
  * WebSocket, so that when the body ends only the last chunk is left. The response
- * comes once, at the end: {text, segments, complete, reason?}.
+ * comes once, at the end: {text, raw_text, edits?, segments, complete, reason?}.
  *
  * Query: language, prompt, text_mode (clean | literal), endpointing_silence_ms (ends the
  * response at the first pause that long). Same token (Bearer), limits and switch (ENABLE_HTTP_API) as the

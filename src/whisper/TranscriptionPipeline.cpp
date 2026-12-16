@@ -215,11 +215,20 @@ void TranscriptionPipeline::finish(const Job& job) {
     // Rules run once over the whole raw utterance, so one that spans two segments
     // applies here even though each segment showed it unchanged.
     auto replaced = cfg_.replacements.apply(utterance_text_);
-    text::FinalText ft = text::buildFinalText(replaced.text, cfg_.text_mode, cfg_.vocabulary, cfg_.refiner,
-                                              cfg_.refiner_timeout);
-    f.text = std::move(ft.text);
-    f.raw_text = std::move(ft.raw);
-    f.edits = std::move(ft.kinds);
+    // The final must always arrive: if the text rules fail, the client gets raw_text as text.
+    try {
+        if (cfg_.before_text_rules) cfg_.before_text_rules();
+        text::FinalText ft = text::buildFinalText(replaced.text, cfg_.text_mode, cfg_.vocabulary, cfg_.refiner,
+                                                  cfg_.refiner_timeout);
+        f.text = std::move(ft.text);
+        f.raw_text = std::move(ft.raw);
+        f.edits = std::move(ft.kinds);
+    } catch (...) {
+        Log::warn("Text rules failed");   // fixed string: the text is personal data
+        f.text = replaced.text;
+        f.raw_text = replaced.text;
+        f.edits.clear();
+    }
     f.applied_replacements = std::move(replaced.applied);
     f.complete = !gpu_timeout_ && !decode_error_ && lost.empty();
     if (gpu_timeout_) f.reason = "gpu_timeout";

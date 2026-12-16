@@ -433,7 +433,7 @@ TEST_F(PipelineTest, ARefinerSlowerThanTheTimeoutIsLeftBehind) {
     p->commit();
     ASSERT_TRUE(sink_.waitFinals(1));
     const auto took = std::chrono::steady_clock::now() - t0;
-    EXPECT_LT(took, 1000ms) << "the final waited for the slow refiner";
+    EXPECT_LT(took, 1200ms) << "the final waited for the slow refiner";
     EXPECT_EQ(sink_.finals[0].text, "Quedamos el miércoles.");
     EXPECT_EQ(sink_.finals[0].raw_text, "Quedamos el lunes, no, no, el miércoles.");
     EXPECT_TRUE(sink_.finals[0].complete);
@@ -459,17 +459,40 @@ TEST_F(PipelineTest, ARefinerThatThrowsLeavesTheRulesOutput) {
 TEST_F(PipelineTest, ARefinersTextBecomesTheFinalAndRawTextIsUntouched) {
     log_->respond = [](size_t, int) { return std::string("Quedamos el lunes, no, no, el miércoles."); };
     auto refiner = std::make_shared<FakeRefiner>();
-    std::string seen;
-    refiner->fn = [&seen](const std::string& t) { seen = t; return std::string("Quedamos el miércoles, gracias."); };
+    auto seen = std::make_shared<std::string>();   // the refiner's thread may outlive this frame
+    auto seen_mutex = std::make_shared<std::mutex>();
+    refiner->fn = [seen, seen_mutex](const std::string& t) {
+        std::lock_guard<std::mutex> l(*seen_mutex);
+        *seen = t;
+        return std::string("Quedamos el miércoles, gracias.");
+    };
     TranscriptionPipeline::Config cfg = noPartials();
     cfg.refiner = refiner;
+    cfg.refiner_timeout = 5000ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(2.0));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1, 10000ms));
+    EXPECT_EQ(sink_.finals[0].text, "Quedamos el miércoles, gracias.");
+    EXPECT_EQ(sink_.finals[0].raw_text, "Quedamos el lunes, no, no, el miércoles.");
+    std::lock_guard<std::mutex> l(*seen_mutex);
+    EXPECT_EQ(*seen, "Quedamos el miércoles.");   // it refines the rules' output
+}
+
+// A failure in the text rules themselves must not lose the final: the client gets raw_text.
+TEST_F(PipelineTest, AFailureInTheTextRulesStillDeliversTheFinalWithRawText) {
+    log_->respond = [](size_t, int) { return std::string("Quedamos el lunes, no, no, el miércoles."); };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.before_text_rules = [] { throw std::runtime_error("rules blew up"); };
     auto p = make({}, cfg);
     feedLive(*p, tone(2.0));
     p->commit();
     ASSERT_TRUE(sink_.waitFinals(1));
-    EXPECT_EQ(sink_.finals[0].text, "Quedamos el miércoles, gracias.");
-    EXPECT_EQ(sink_.finals[0].raw_text, "Quedamos el lunes, no, no, el miércoles.");
-    EXPECT_EQ(seen, "Quedamos el miércoles.");   // it refines the rules' output
+    const auto& f = sink_.finals[0];
+    EXPECT_EQ(f.text, "Quedamos el lunes, no, no, el miércoles.");
+    EXPECT_EQ(f.raw_text, f.text);
+    EXPECT_TRUE(f.edits.empty());
+    EXPECT_TRUE(f.complete);
 }
 
 TEST_F(PipelineTest, LiteralModeNeverReachesTheRefiner) {

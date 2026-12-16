@@ -17,6 +17,12 @@
 // and no wait beyond the timeout. The texts are personal data: nothing in this file logs.
 namespace text {
 
+// shortcut: there is no HTTP refiner yet (TEXT_LLM_URL is parsed and ignored). The PR that adds
+// the client must also add: a global cap on in-flight refines (skip the refine when full, since
+// each one holds a detached thread); a socket connect/read deadline <= the timeout; a cap on the
+// refined output size (e.g. 4x the input, else fall back to the rules' text); http/https only and
+// no redirects; never logging the URL or curl errors (both can carry credentials or text); and a
+// plan for the detached threads at shutdown.
 class TextRefiner {
 public:
     virtual ~TextRefiner() = default;
