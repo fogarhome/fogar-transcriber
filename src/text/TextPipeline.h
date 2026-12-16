@@ -536,7 +536,8 @@ inline std::string selfCorrections(const std::string& text, const Set& vocab, st
         }
         // two bare 'no' resolve only when the last one closes the clause: 'lunes, no, no, el miércoles'
         // but not 'martes, no, no el jueves' (there the second 'no' negates what follows)
-        if (!strong && (nos < 2 || !endsWithAny(toks[lastNo], ",.;:!?"))) {
+        // ... and never across a sentence end: '¿Es el lunes? No, no. El martes es festivo.'
+        if (!strong && (nos < 2 || !endsWithAny(toks[lastNo], ",.") || (i > 0 && endsWithAny(toks[i - 1], ".?!")))) {
             i = j;
             continue;
         }
@@ -754,13 +755,16 @@ inline std::string versionsFilesNumbers(const std::string& text, std::vector<Tex
             // 'la'/'las' make an hour only after 'a' ('a las cinco'), before a clock word
             // ('las cinco y media') or in 'a las N o a las M'; 'las dos opciones' stays words
             const bool laPrev = prev == "la" || prev == "las";
-            const bool hourCtx = laPrev && (prev2 == "a" || clockWordFollows(v, after) || alternativeHour(v, after));
+            // after 'a' it is an hour only if nothing but a clock word or the end follows:
+            // 'a las dos chicas' and 'a la una y luego a la otra' stay words
+            const bool aHour = prev2 == "a" && (nxt.empty() || after >= n || v.brk(after - 1));
+            const bool hourCtx = laPrev && (aHour || clockWordFollows(v, after) || alternativeHour(v, after));
             const bool figureCtx = has(kFigurePrev, prev) || hourCtx;
             const bool coordinated = has(kCoord, prev) || has(kCoord, nxt);   // 'dos o tres días'
             const bool percent = nxt == "por" && after + 1 < n && fw[after + 1] == "ciento" && !v.brk(after);
             bool convert;
             if (hasUn(i, num.used)) {
-                convert = num.used == 1 && fw[i] == "una" && prev == "la" && prev2 == "a";   // 'a la una'
+                convert = num.used == 1 && fw[i] == "una" && prev == "la" && hourCtx;   // 'a la una'
             } else if (coordinated && noComma && !figureCtx) {
                 convert = false;
             } else {
@@ -910,7 +914,7 @@ inline std::string lists(const std::string& text, std::vector<TextEdit>& edits) 
                           prev == "es" || prev == "luego" || prev == "despues" ||
                           (prev == "lugar" && (prev2 == "primer" || prev2 == "segundo" || prev2 == "tercer"));
             if (pass == 1 && expected == 1)
-                clause = clause && (endsWithAny(toks[i], ",:") || prev == "son" || (i > 0 && lastChar(toks[i - 1]) == ':'));
+                clause = clause && endsWithAny(toks[i], ",:");   // 'son uno de cada diez, dos…' stays prose
             if (clause) {
                 starts.push_back(i);
                 ++expected;

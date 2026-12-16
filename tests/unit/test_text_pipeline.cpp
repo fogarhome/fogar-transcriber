@@ -325,6 +325,8 @@ TEST(TextPipeline, QuieroDecirSeaDichoAreNotMarkersAlone) {   // finding 1
 
 TEST(TextPipeline, TwoBareNosNeedTheLastOneToCloseTheClause) {   // finding 2
     expectUntouched({"Quiero el martes, no, no el jueves.", "Ayer no, no hoy."});
+    // R1 (review round 2): never across a sentence end
+    expectUntouched({"¿Es el lunes? No, no. El martes es festivo.", "Fue el lunes. No, no, el martes no."});
     expectMapped({{"Quedamos el lunes, no, no, el miércoles.", "Quedamos el miércoles."}});
 }
 
@@ -359,6 +361,8 @@ TEST(TextPipeline, NumbersAndFilesNeverSpanPunctuation) {   // finding 6
 
 TEST(TextPipeline, CardinalListsNeedAnExplicitStart) {   // finding 7
     expectUntouched({"Uno de los niños vino, dos se quedaron en casa.", "Una de las dos cosas pasará, dos no."});
+    // R3: 'son' alone does not start a list; the first cardinal needs ',' or ':'
+    expectUntouched({"Los fallos son uno de cada diez, dos de ellos graves."});
     expectMapped({{"Uno, parar el servicio, dos, lanzar el banco.", "1. Parar el servicio\n2. Lanzar el banco."}});
 }
 
@@ -369,6 +373,8 @@ TEST(TextPipeline, ListsKeepDictatedLineBreaks) {   // finding 7
 }
 
 TEST(TextPipeline, UnAndUnaAreNeverFigures) {   // finding 8
+    // R2: after 'a', an hour only if nothing but a clock word or the end follows
+    expectUntouched({"Pregúntale a la una y luego a la otra.", "Se lo di a las dos chicas."});
     expectUntouched({"Elige la una o la otra.", "Las dos opciones son malas.", "Dame un día.", "Tengo una hora libre.",
                      "Hay treinta y un días."});
     expectMapped({{"Llegamos a la una.", "Llegamos a la 1."},
