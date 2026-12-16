@@ -66,7 +66,9 @@ const std::vector<Case> kMainCases = {
     {"sc", "Mira el log del lunes, no, mejor el del martes.", "Mira el log del martes."},
     {"sc", "Usa la rama de ayer, no, perdona, la de hoy.", "Usa la rama de hoy."},
     {"sc", "Coge el fichero de marzo, digo, el de abril.", "Coge el fichero de abril."},
-    {"sc", "Abre la issue de las cinco, no, mejor la de las seis.", "Abre la issue de las 6."},
+    // 'de las seis' stays in words: 'las N' becomes a figure only after 'a', before a clock word or in
+    // 'a las N o a las M' (review finding 8; it was "...de las 6.")
+    {"sc", "Abre la issue de las cinco, no, mejor la de las seis.", "Abre la issue de las seis."},
     {"sc", "Pon el aviso para el lunes, no, mejor para el martes.", "Pon el aviso para el martes."},
     {"amb", "Pon uno, no dos, en la lista.", "Pon uno, no dos, en la lista."},
     {"amb", "Quiero el martes, no el jueves.", "Quiero el martes, no el jueves."},
@@ -104,7 +106,8 @@ const std::vector<Case> kMainCases = {
     {"fmt", "Edita el fichero docker compose punto yml y el punto env.", "Edita el fichero docker compose.yml y el punto env."},
     {"fmt", "Espera treinta segundos y reintenta.", "Espera 30 segundos y reintenta."},
     {"fmt", "Abre el puerto ocho mil tres.", "Abre el puerto 8003."},
-    {"fmt", "Eh, revisa el log, em, de ayer.", "revisa el log, de ayer."},
+    // the text starts with a capital after a leading filler goes away (review finding 10)
+    {"fmt", "Eh, revisa el log, em, de ayer.", "Revisa el log, de ayer."},
     {"fmt", "Termina el párrafo. Nueva línea. Ahora la conclusión.", "Termina el párrafo.\nAhora la conclusión."},
     {"fmt", "Lee config punto json y main punto py.", "Lee config.json y main.py."},
 };
@@ -295,6 +298,126 @@ TEST(TextPipeline, DictatedParagraphBreaks) {
     EXPECT_EQ(run("Nueva línea. Hola.").text, "Hola.");
     EXPECT_EQ(run("Cierra el bloque. Punto y aparte.").text, "Cierra el bloque.");
     EXPECT_EQ(run("Añade nueva línea, luego sigue.").text, "Añade nueva línea, luego sigue.");   // not a standalone clause
+}
+
+// ── review findings: nothing may change meaning; when in doubt the text stays as it is ──
+
+namespace {
+void expectUntouched(const std::vector<std::string>& raws, const std::vector<std::string>& vocab = {}) {
+    for (const auto& raw : raws) {
+        const TextOutput o = run(raw, vocab);
+        EXPECT_EQ(o.text, raw) << raw;
+        EXPECT_TRUE(o.edits.empty()) << raw;
+    }
+}
+void expectMapped(const std::vector<std::pair<std::string, std::string>>& cases) {
+    for (const auto& [raw, want] : cases) EXPECT_EQ(run(raw).text, want) << raw;
+}
+}  // namespace
+
+TEST(TextPipeline, QuieroDecirSeaDichoAreNotMarkersAlone) {   // finding 1
+    expectUntouched({"Me han dado el lunes, quiero el martes.", "Que sea el lunes, sea el martes, me da igual.",
+                     "Dame cinco, quiero tres más."});
+    expectMapped({{"La reunión es en marzo, quiero decir, en abril.", "La reunión es en abril."},
+                  {"El sprint acaba el jueves, o sea, el viernes.", "El sprint acaba el viernes."},
+                  {"Reserva la sala para el 12, mejor dicho, para el 14.", "Reserva la sala para el 14."}});
+}
+
+TEST(TextPipeline, TwoBareNosNeedTheLastOneToCloseTheClause) {   // finding 2
+    expectUntouched({"Quiero el martes, no, no el jueves.", "Ayer no, no hoy."});
+    expectMapped({{"Quedamos el lunes, no, no, el miércoles.", "Quedamos el miércoles."}});
+}
+
+TEST(TextPipeline, DictatedPunctuationNeverRunsIntoAnotherWord) {   // finding 3
+    expectUntouched({"La reunión fue bien. Nueva línea de producto en marzo.", "Hola. Nuevo párrafo de texto aparte.",
+                     "Hecho. Punto y aparte de eso, sigue."});
+    expectMapped({{"Termina el párrafo. Nueva línea. Ahora la conclusión.", "Termina el párrafo.\nAhora la conclusión."},
+                  {"Termina el párrafo. Nueva línea, ahora la conclusión.", "Termina el párrafo.\nahora la conclusión."},
+                  {"Termina el párrafo. Nueva línea", "Termina el párrafo."}});
+}
+
+TEST(TextPipeline, MmIsAUnitNotAFiller) {   // finding 4
+    expectUntouched({"Corta 20 mm."});
+    EXPECT_EQ(run("Mmm, vale.").text, "Vale.");
+    EXPECT_EQ(run("Ehm, vale.").text, "Vale.");
+}
+
+TEST(TextPipeline, RewritesKeepPunctuationAndCase) {   // finding 5
+    expectMapped({{"Edita CMakeLists punto txt.", "Edita CMakeLists.txt."},
+                  {"¿Cinco minutos?", "¿5 minutos?"},
+                  {"(config punto json)", "(config.json)"},
+                  {"Mira (cinco punto uno).", "Mira (5.1)."},
+                  {"Dime \"treinta segundos\" otra vez.", "Dime \"30 segundos\" otra vez."}});
+}
+
+TEST(TextPipeline, NumbersAndFilesNeverSpanPunctuation) {   // finding 6
+    expectUntouched({"Faltan tres. Punto uno, revisar.", "Son cien, dos más.", "Lee config, punto json.",
+                     "Lee config punto, json."});
+    expectMapped({{"Sube a treinta y cinco segundos.", "Sube a 35 segundos."}});
+    EXPECT_EQ(run("Son treinta, cinco segundos.").text, "Son treinta, 5 segundos.");   // each side on its own
+}
+
+TEST(TextPipeline, CardinalListsNeedAnExplicitStart) {   // finding 7
+    expectUntouched({"Uno de los niños vino, dos se quedaron en casa.", "Una de las dos cosas pasará, dos no."});
+    expectMapped({{"Uno, parar el servicio, dos, lanzar el banco.", "1. Parar el servicio\n2. Lanzar el banco."}});
+}
+
+TEST(TextPipeline, ListsKeepDictatedLineBreaks) {   // finding 7
+    const std::string out = run("Los pasos son uno, parar el servicio. Nueva línea. Y esperar, dos, lanzar el banco.").text;
+    EXPECT_NE(out.find('\n'), std::string::npos);
+    EXPECT_EQ(out, "Los pasos son:\n1. Parar el servicio.\nY esperar\n2. Lanzar el banco.");
+}
+
+TEST(TextPipeline, UnAndUnaAreNeverFigures) {   // finding 8
+    expectUntouched({"Elige la una o la otra.", "Las dos opciones son malas.", "Dame un día.", "Tengo una hora libre.",
+                     "Hay treinta y un días."});
+    expectMapped({{"Llegamos a la una.", "Llegamos a la 1."},
+                  {"Llámame a las cinco, perdón, a las seis.", "Llámame a las 6."},
+                  {"A las cinco o a las seis, como prefieras.", "A las 5 o a las 6, como prefieras."},
+                  {"Son las cinco y media.", "Son las 5 y media."},
+                  {"Sale a las cinco en punto.", "Sale a las 5 en punto."},
+                  {"Sale a las siete de la tarde.", "Sale a las 7 de la tarde."},
+                  {"Nos vemos hacia las cinco o a las seis.", "Nos vemos hacia las 5 o a las 6."}});
+}
+
+TEST(TextPipeline, PercentIsConvertedWholeOrNotAtAll) {   // finding 8
+    EXPECT_EQ(run("Sube un cincuenta por ciento.").text, "Sube un 50 %.");
+    EXPECT_EQ(run("Ha subido cero coma cinco por ciento.").text, "Ha subido 0,5 %.");
+    expectUntouched({"Sube cincuenta, por ciento."});
+}
+
+TEST(TextPipeline, ThreeThousandWordsWithHundredCorrectionsAreFast) {   // finding 9
+    std::string raw;
+    size_t words = 0;
+    for (int k = 0; k < 100; ++k) {
+        raw += "Quedamos el lunes, no, mejor el martes. ";   // 7 words, 1 correction
+        words += 7;
+        while (words < static_cast<size_t>(k + 1) * 30) {
+            raw += "Luego revisamos el informe de ayer con calma. ";   // 8 words, nothing to fix
+            words += 8;
+        }
+    }
+    ASSERT_GE(words, 3000u);
+    TextOutput warm = run(raw);
+    size_t corrections = 0;
+    for (const auto& e : warm.edits) corrections += e.kind == "self_correction";
+    EXPECT_EQ(corrections, 100u);
+    EXPECT_EQ(warm.text.find(", no, mejor"), std::string::npos);
+    double best = 1e9;
+    for (int rep = 0; rep < 3; ++rep) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const TextOutput o = run(raw);
+        const auto t1 = std::chrono::steady_clock::now();
+        best = std::min(best, std::chrono::duration<double, std::milli>(t1 - t0).count());
+        EXPECT_EQ(o.text, warm.text);
+    }
+    EXPECT_LT(best, 50.0) << words << " words took " << best << " ms";
+}
+
+TEST(TextPipeline, LeadingFillerLeavesACapital) {   // finding 10
+    expectMapped({{"Eh, revisa el log, em, de ayer.", "Revisa el log, de ayer."},
+                  {"Em, eh, ¿qué hora es?", "¿Qué hora es?"},
+                  {"Revisa el log, em, de ayer.", "Revisa el log, de ayer."}});
 }
 
 TEST(TextPipeline, EmptyAndOddInputNeverCrash) {

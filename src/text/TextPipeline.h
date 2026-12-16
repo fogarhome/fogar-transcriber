@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <unordered_map>
@@ -109,18 +110,6 @@ inline bool isAlpha(const std::string& s) {
 
 inline bool isAsciiDigit(char c) { return c >= '0' && c <= '9'; }
 
-/// Length of the leading run of [\w-] (letters, digits, underscore, hyphen).
-inline size_t leadingWordLen(const std::string& s) {
-    size_t i = 0;
-    while (i < s.size()) {
-        size_t len = 1;
-        const char32_t cp = decodeAt(s, i, len);
-        if (!(isLetterCp(cp) || (cp < 0x80 && (isAsciiDigit(static_cast<char>(cp)) || cp == '_' || cp == '-')))) break;
-        i += len;
-    }
-    return i;
-}
-
 /// First character in upper case (ASCII and Latin-1 letters).
 inline std::string upperFirst(std::string s) {
     if (s.empty()) return s;
@@ -203,9 +192,10 @@ inline size_t stripCharEndingAt(const std::string& s, size_t end) {   // at the 
     return 0;
 }
 
-/// The token without surrounding punctuation, lowercase.
-inline std::string core(const std::string& t) {
-    size_t b = 0, e = t.size();
+/// The byte range [b, e) of the token without its surrounding punctuation.
+inline void bodyRange(const std::string& t, size_t& b, size_t& e) {
+    b = 0;
+    e = t.size();
     while (b < e) {
         const size_t n = stripCharAt(t, b);
         if (!n || b + n > e) break;
@@ -216,7 +206,31 @@ inline std::string core(const std::string& t) {
         if (!n || n > e - b) break;
         e -= n;
     }
+}
+
+/// The token without surrounding punctuation, lowercase.
+inline std::string core(const std::string& t) {
+    size_t b, e;
+    bodyRange(t, b, e);
     return foldCase(t.substr(b, e - b));
+}
+
+/// The punctuation before the word of a token ('(config' -> '(') and after it ('json)' -> ')').
+inline std::string leadOf(const std::string& t) {
+    size_t b, e;
+    bodyRange(t, b, e);
+    return t.substr(0, b);
+}
+inline std::string trailOf(const std::string& t) {
+    size_t b, e;
+    bodyRange(t, b, e);
+    return t.substr(e);
+}
+/// The word of a token with its original case.
+inline std::string bodyOf(const std::string& t) {
+    size_t b, e;
+    bodyRange(t, b, e);
+    return t.substr(b, e - b);
 }
 
 inline Strs tokens(const std::string& s) {
@@ -279,16 +293,46 @@ inline std::string stripWs(const std::string& s) {
     return s.substr(b, end - b);
 }
 
-/// Per-token views kept in step with the token list: punctuation-free lowercase and folded.
+/// Per-token views kept in step with the token list: punctuation-free lowercase and folded,
+/// and whether the token carries punctuation before / after its word.
 struct View {
     Strs core, fold;
+    std::vector<char> lead, trail;
+    View() = default;
     explicit View(const Strs& toks) {
         core.reserve(toks.size());
         fold.reserve(toks.size());
-        for (const auto& t : toks) {
-            core.push_back(pipeline_detail::core(t));
-            fold.push_back(pipeline_detail::fold(core.back()));
-        }
+        lead.reserve(toks.size());
+        trail.reserve(toks.size());
+        for (const auto& t : toks) append(t);
+    }
+    /// Replaces the entries [from, to) with the ones of `repl` (the token list does the same).
+    void replace(size_t from, size_t to, const Strs& repl) {
+        View mid;
+        for (const auto& t : repl) mid.append(t);
+        const auto f = static_cast<std::ptrdiff_t>(from), t = static_cast<std::ptrdiff_t>(to);
+        core.erase(core.begin() + f, core.begin() + t);
+        core.insert(core.begin() + f, mid.core.begin(), mid.core.end());
+        fold.erase(fold.begin() + f, fold.begin() + t);
+        fold.insert(fold.begin() + f, mid.fold.begin(), mid.fold.end());
+        lead.erase(lead.begin() + f, lead.begin() + t);
+        lead.insert(lead.begin() + f, mid.lead.begin(), mid.lead.end());
+        trail.erase(trail.begin() + f, trail.begin() + t);
+        trail.insert(trail.begin() + f, mid.trail.begin(), mid.trail.end());
+    }
+    void set(size_t k, const std::string& tok) { replace(k, k + 1, Strs{tok}); }
+    /// A phrase cannot continue from token j to j+1: punctuation sits between them (or j is the last).
+    bool brk(size_t j) const { return j + 1 >= core.size() || trail[j] || lead[j + 1]; }
+
+private:
+    void append(const std::string& t) {
+        size_t b, e;
+        bodyRange(t, b, e);
+        core.push_back(foldCase(t.substr(b, e - b)));
+        fold.push_back(pipeline_detail::fold(core.back()));
+        const bool onlyPunct = b == e && !t.empty();
+        lead.push_back(b > 0 || onlyPunct);
+        trail.push_back(e < t.size() || onlyPunct);
     }
 };
 
@@ -332,9 +376,10 @@ struct Num {
     size_t used = 0;
 };
 
-/// Number starting at w[i] (folded tokens): digits, or Spanish words up to "mil" and
-/// "N coma N" decimals. `used` is the number of tokens.
-inline Num parseNumber(const Strs& w, size_t i) {
+/// Number starting at token i (folded tokens): digits, or Spanish words up to "mil" and
+/// "N coma N" decimals. Never spans punctuation between tokens. `used` is the number of tokens.
+inline Num parseNumber(const View& v, size_t i) {
+    const Strs& w = v.fold;
     Num r;
     if (i >= w.size()) return r;
     if (isDigitsToken(w[i])) {
@@ -347,6 +392,7 @@ inline Num parseNumber(const Strs& w, size_t i) {
     size_t j = i;
     bool seen = false;
     while (j < w.size()) {
+        if (j > i && v.brk(j - 1)) break;
         const std::string& x = w[j];
         if (x == "mil" && seen) {
             if (total > 1000000000000LL) break;
@@ -364,7 +410,7 @@ inline Num parseNumber(const Strs& w, size_t i) {
             total += it->second;
             ++j;
             seen = true;
-            if (j + 1 < w.size() && w[j] == "y") {
+            if (j + 1 < w.size() && w[j] == "y" && !v.brk(j - 1) && !v.brk(j)) {
                 auto u = kUnits.find(w[j + 1]);
                 if (u != kUnits.end() && u->second < 10) {
                     total += u->second;
@@ -383,8 +429,8 @@ inline Num parseNumber(const Strs& w, size_t i) {
         break;
     }
     if (!seen) return r;
-    if (j + 1 < w.size() && w[j] == "coma") {
-        Num dec = parseNumber(w, j + 1);
+    if (j + 1 < w.size() && w[j] == "coma" && !v.brk(j - 1) && !v.brk(j)) {
+        Num dec = parseNumber(v, j + 1);
         if (dec.ok && dec.used) {
             r.ok = true;
             r.text = std::to_string(total) + "," + dec.text;
@@ -407,8 +453,11 @@ inline const Set kUnitWords = {"dias", "dia", "segundos", "minutos", "horas", "s
                                "mb", "gb", "ms", "kb", "tokens", "palabras", "usuarios", "sesiones", "euros", "grados"};
 inline const Set kDet = {"el", "la", "los", "las", "un", "una", "unos", "unas", "a", "en", "de", "del", "al", "para", "con", "por"};
 inline const Set kArticles = {"el", "la", "los", "las", "un", "una", "unos", "unas"};
-inline const Set kStrong = {"mejor", "dicho", "perdon", "perdona", "perdone", "digo", "quiero", "decir", "espera",
-                            "espere", "corrijo", "rectifico", "sea"};
+// Single words that mark a repair on their own. 'quiero decir', 'o sea' and 'mejor dicho' are
+// phrases (checked in selfCorrections): 'quiero', 'decir', 'sea' and 'dicho' alone are ordinary
+// words ('quiero el martes', 'que sea el lunes').
+inline const Set kStrong = {"mejor", "perdon", "perdona", "perdone", "digo", "espera", "espere", "corrijo",
+                            "rectifico"};
 inline const Set kMarker = {"mejor", "dicho", "perdon", "perdona", "perdone", "digo", "quiero", "decir", "espera",
                             "espere", "corrijo", "rectifico", "sea", "no", "o", "bueno"};
 inline const Set kStopAfter = {"tampoco", "tambien", "si", "no", "que", "sino", "pero"};
@@ -420,7 +469,8 @@ struct Entity {
     size_t used = 0;
 };
 
-inline Entity entityAt(const Strs& w, size_t i, const Set& vocab) {
+inline Entity entityAt(const View& v, size_t i, const Set& vocab) {
+    const Strs& w = v.fold;
     Entity e;
     if (i >= w.size()) return e;
     const std::string& x = w[i];
@@ -428,9 +478,9 @@ inline Entity entityAt(const Strs& w, size_t i, const Set& vocab) {
     if (has(kMonths, x)) return {"month", 1};
     if (has(vocab, x)) return {"term", 1};
     if (x == "un" || x == "una" || x == "unos" || x == "unas") return e;   // an article, not the number 1
-    const Num n = parseNumber(w, i);
+    const Num n = parseNumber(v, i);
     if (n.ok) {
-        const std::string nxt = i + n.used < w.size() ? w[i + n.used] : std::string();
+        const std::string nxt = i + n.used < w.size() && !v.brk(i + n.used - 1) ? w[i + n.used] : std::string();
         if (!nxt.empty() && !has(kMarker, nxt) && !has(kDet, nxt) && !has(kStopAfter, nxt) && isAlpha(nxt))
             return {"num+" + nxt, n.used + 1};   // '3 réplicas', '30 días'
         return {"num", n.used};
@@ -439,9 +489,9 @@ inline Entity entityAt(const Strs& w, size_t i, const Set& vocab) {
 }
 
 /// Entity that ends at w[end-1]: its type and start (empty type when there is none).
-inline std::pair<Entity, size_t> entityEndingAt(const Strs& w, size_t end, const Set& vocab) {
+inline std::pair<Entity, size_t> entityEndingAt(const View& v, size_t end, const Set& vocab) {
     for (size_t start = end > 5 ? end - 5 : 0; start < end; ++start) {
-        Entity e = entityAt(w, start, vocab);
+        Entity e = entityAt(v, start, vocab);
         if (!e.type.empty() && start + e.used == end) return {e, start};
     }
     return {Entity{}, 0};
@@ -458,14 +508,9 @@ inline bool sameType(const std::string& a, const std::string& b) {
 /// "X, no, mejor Y" with X and Y of the same type and a clear repair marker -> "Y".
 inline std::string selfCorrections(const std::string& text, const Set& vocab, std::vector<TextEdit>& edits) {
     Strs toks = tokens(text);
-    View v(toks);
-    bool dirty = false;
+    View v(toks);   // kept in step with `toks` by splicing both in place after each edit
     size_t i = 0;
     while (i < toks.size()) {
-        if (dirty) {
-            v = View(toks);
-            dirty = false;
-        }
         const Strs& ws = v.core;
         const Strs& fw = v.fold;
         const size_t n = toks.size();
@@ -478,15 +523,24 @@ inline std::string selfCorrections(const std::string& text, const Set& vocab, st
         while (j < n && has(kMarker, fw[j]) && !badO(j)) ++j;
         bool strong = false;
         int nos = 0;
+        size_t lastNo = 0;
         for (size_t k = i; k < j; ++k) {
             if (has(kStrong, fw[k])) strong = true;
-            if (fw[k] == "no") ++nos;
+            // the phrases 'quiero decir' and 'o sea' ('mejor dicho' starts with the strong 'mejor')
+            if (k + 1 < j && ((fw[k] == "quiero" && fw[k + 1] == "decir") || (fw[k] == "o" && fw[k + 1] == "sea")))
+                strong = true;
+            if (fw[k] == "no") {
+                ++nos;
+                lastNo = k;
+            }
         }
-        if (!strong && nos < 2) {
+        // two bare 'no' resolve only when the last one closes the clause: 'lunes, no, no, el miércoles'
+        // but not 'martes, no, no el jueves' (there the second 'no' negates what follows)
+        if (!strong && (nos < 2 || !endsWithAny(toks[lastNo], ",.;:!?"))) {
             i = j;
             continue;
         }
-        auto [ent, lstart] = entityEndingAt(fw, i, vocab);
+        auto [ent, lstart] = entityEndingAt(v, i, vocab);
         std::string ltype = ent.type;
         bool lnp = false;
         if (ltype.empty() && i >= 2 && has(kArticles, fw[i - 2]) && isAlpha(ws[i - 1])) {
@@ -515,7 +569,7 @@ inline std::string selfCorrections(const std::string& text, const Set& vocab, st
                 rused = 1;
             }
         } else {
-            const Entity r = entityAt(fw, k, vocab);
+            const Entity r = entityAt(v, k, vocab);
             rtype = r.type;
             rused = r.used;
         }
@@ -558,14 +612,16 @@ inline std::string selfCorrections(const std::string& text, const Set& vocab, st
             right.push_back(stripped);
             right.push_back(rstripChars(toks[i - 1], ",.;:!?") + last.substr(stripped.size()));
         }
-        if (lstart > 0 && !toks[lstart - 1].empty() && toks[lstart - 1].back() == ',') toks[lstart - 1].pop_back();
+        if (lstart > 0 && !toks[lstart - 1].empty() && toks[lstart - 1].back() == ',') {
+            toks[lstart - 1].pop_back();
+            v.set(lstart - 1, toks[lstart - 1]);
+        }
         if (lstart == 0 && !right.empty()) right[0] = upperFirst(right[0]);
         edits.push_back({"self_correction", join(toks, lstart, j), join(right)});
-        Strs next(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(lstart));
-        next.insert(next.end(), right.begin(), right.end());
-        next.insert(next.end(), toks.begin() + static_cast<std::ptrdiff_t>(after), toks.end());
-        toks = std::move(next);
-        dirty = true;
+        const auto from = static_cast<std::ptrdiff_t>(lstart), to = static_cast<std::ptrdiff_t>(after);
+        toks.erase(toks.begin() + from, toks.begin() + to);
+        toks.insert(toks.begin() + from, right.begin(), right.end());
+        v.replace(lstart, after, right);
         i = lstart + right.size();
     }
     return join(toks);
@@ -575,23 +631,31 @@ inline std::string selfCorrections(const std::string& text, const Set& vocab, st
 
 inline const Set kFileExt = {"cpp", "h", "hpp", "py", "js", "ts", "tsx", "json", "md", "txt", "yml", "yaml", "sh",
                              "toml", "env", "go", "rs", "swift", "kt", "sql", "html", "css", "cfg", "ini", "lock"};
-inline const Set kFillers = {"eh", "em", "ehm", "mmm", "mm", "ehh", "emm"};
+// No "mm": it is the unit ("corta 20 mm"), not a hesitation.
+inline const Set kFillers = {"eh", "em", "ehm", "mmm", "ehh", "emm"};
 inline const std::unordered_map<std::string, int> kOrd = {{"primero", 1}, {"segundo", 2}, {"tercero", 3},
                                                           {"cuarto", 4}, {"quinto", 5}, {"sexto", 6}};
 inline const std::unordered_map<std::string, int> kCard = {{"uno", 1}, {"dos", 2}, {"tres", 3},
                                                            {"cuatro", 4}, {"cinco", 5}, {"seis", 6}};
-inline const Set kHourPrev = {"las", "la", "puerto", "version", "beam", "release", "v"};
+// Words after which a bare number is a figure ('puerto ocho mil'); 'la'/'las' are handled apart.
+inline const Set kFigurePrev = {"puerto", "version", "beam", "release", "v"};
 inline const Set kCoord = {"o", "y", "u"};
 
 /// Drops the closed list of fillers (with the punctuation they carried).
 inline std::string fillers(const std::string& text, std::vector<TextEdit>& edits) {
     Strs out;
+    bool leadingRemoved = false;
     for (const auto& t : tokens(text)) {
         if (has(kFillers, fold(core(t)))) {
             edits.push_back({"filler", t, ""});
+            if (out.empty()) leadingRemoved = true;
         } else {
             out.push_back(t);
         }
+    }
+    if (leadingRemoved && !out.empty()) {   // the text now starts with what followed the filler
+        const size_t b = leadOf(out[0]).size();
+        out[0] = out[0].substr(0, b) + upperFirst(out[0].substr(b));
     }
     const std::string joined = join(out);
     std::string res;   // re.sub(r"\s+,", ",")
@@ -613,40 +677,68 @@ inline std::string fillers(const std::string& text, std::vector<TextEdit>& edits
     return stripWs(res);
 }
 
+/// The words after a number that say it is a time: 'en punto', 'y media', 'y cuarto',
+/// 'de la mañana/tarde/noche'. `after` is the index of the token following the number.
+inline bool clockWordFollows(const View& v, size_t after) {
+    const Strs& w = v.fold;
+    if (after == 0 || after + 1 >= w.size() || v.brk(after - 1)) return false;
+    if (w[after] == "en") return w[after + 1] == "punto";
+    if (w[after] == "y") return w[after + 1] == "media" || w[after + 1] == "cuarto";
+    if (w[after] == "de")
+        return after + 2 < w.size() && w[after + 1] == "la" &&
+               (w[after + 2] == "manana" || w[after + 2] == "tarde" || w[after + 2] == "noche");
+    return false;
+}
+
+/// 'a las N o a las M': the number is followed by 'o a la(s)'.
+inline bool alternativeHour(const View& v, size_t after) {
+    const Strs& w = v.fold;
+    return after > 0 && after + 2 < w.size() && !v.brk(after - 1) && w[after] == "o" && w[after + 1] == "a" &&
+           (w[after + 2] == "las" || w[after + 2] == "la");
+}
+
 inline std::string versionsFilesNumbers(const std::string& text, std::vector<TextEdit>& edits) {
     const Strs toks = tokens(text);
     const View v(toks);
     const Strs& ws = v.core;
     const Strs& fw = v.fold;
     const size_t n = toks.size();
+    // 'un'/'una' are articles: a span holding one is never turned into a figure (except 'a la una')
+    auto hasUn = [&](size_t from, size_t used) {
+        for (size_t k = from; k < from + used; ++k)
+            if (fw[k] == "un" || fw[k] == "una") return true;
+        return false;
+    };
     Strs out;
     size_t i = 0;
     while (i < n) {
-        // file: word "punto" ext, but not after a determiner ('el punto env')
-        if (i + 2 < n && fw[i + 1] == "punto" && has(kFileExt, fw[i + 2]) && !ws[i].empty() && !has(kDet, fw[i])) {
-            std::string r = ws[i] + "." + fw[i + 2];
-            if (foldCase(toks[i + 2]).rfind(ws[i + 2], 0) == 0) r += toks[i + 2].substr(ws[i + 2].size());
+        // file: word "punto" ext, but not after a determiner ('el punto env') nor across punctuation.
+        // The name and the extension keep their case; punctuation before the name and after the
+        // extension stays ('(config punto json)' -> '(config.json)').
+        if (i + 2 < n && fw[i + 1] == "punto" && has(kFileExt, fw[i + 2]) && !ws[i].empty() && !has(kDet, fw[i]) &&
+            !v.brk(i) && !v.brk(i + 1)) {
+            std::string r = toks[i] + "." + toks[i + 2];
             edits.push_back({"file", join(toks, i, i + 3), r});
             out.push_back(std::move(r));
             i += 3;
             continue;
         }
-        const Num num = parseNumber(fw, i);
+        const Num num = parseNumber(v, i);
         const bool noComma = num.ok && num.text.find(',') == std::string::npos;
-        if (noComma) {
+        if (noComma && !hasUn(i, num.used)) {
             // version: N punto N (punto N)*
             Strs parts{num.text};
             size_t j = i + num.used;
-            while (j + 1 < n && fw[j] == "punto") {
-                const Num n2 = parseNumber(fw, j + 1);
-                if (!n2.ok || n2.text.find(',') != std::string::npos) break;
+            while (j + 1 < n && fw[j] == "punto" && !v.brk(j - 1) && !v.brk(j)) {
+                const Num n2 = parseNumber(v, j + 1);
+                if (!n2.ok || n2.text.find(',') != std::string::npos || hasUn(j + 1, n2.used)) break;
                 parts.push_back(n2.text);
                 j += 1 + n2.used;
             }
             if (parts.size() >= 2) {
-                std::string r;
+                std::string r = leadOf(toks[i]);
                 for (size_t p = 0; p < parts.size(); ++p) r += (p ? "." : "") + parts[p];
-                r += toks[j - 1].substr(leadingWordLen(toks[j - 1]));
+                r += trailOf(toks[j - 1]);
                 edits.push_back({"version", join(toks, i, j), r});
                 out.push_back(std::move(r));
                 i = j;
@@ -654,26 +746,34 @@ inline std::string versionsFilesNumbers(const std::string& text, std::vector<Tex
             }
         }
         if (num.ok && num.used && !isDigitsToken(fw[i])) {
-            const std::string nxt = i + num.used < n ? fw[i + num.used] : std::string();
-            const std::string prev = i > 0 ? fw[i - 1] : std::string();
-            // only in contexts where a figure is clearly meant
+            const size_t after = i + num.used;
+            // neighbours count only when no punctuation sits between them and the number
+            const std::string nxt = after < n && !v.brk(after - 1) ? fw[after] : std::string();
+            const std::string prev = i > 0 && !v.brk(i - 1) ? fw[i - 1] : std::string();
+            const std::string prev2 = i > 1 && !prev.empty() && !v.brk(i - 2) ? fw[i - 2] : std::string();
+            // 'la'/'las' make an hour only after 'a' ('a las cinco'), before a clock word
+            // ('las cinco y media') or in 'a las N o a las M'; 'las dos opciones' stays words
+            const bool laPrev = prev == "la" || prev == "las";
+            const bool hourCtx = laPrev && (prev2 == "a" || clockWordFollows(v, after) || alternativeHour(v, after));
+            const bool figureCtx = has(kFigurePrev, prev) || hourCtx;
             const bool coordinated = has(kCoord, prev) || has(kCoord, nxt);   // 'dos o tres días'
-            if (coordinated && noComma && !has(kHourPrev, prev)) {
-                out.push_back(toks[i]);
-                ++i;
-                continue;
+            const bool percent = nxt == "por" && after + 1 < n && fw[after + 1] == "ciento" && !v.brk(after);
+            bool convert;
+            if (hasUn(i, num.used)) {
+                convert = num.used == 1 && fw[i] == "una" && prev == "la" && prev2 == "a";   // 'a la una'
+            } else if (coordinated && noComma && !figureCtx) {
+                convert = false;
+            } else {
+                convert = (!noComma || has(kUnitWords, nxt) || figureCtx || percent) && (num.text != "1" || figureCtx);
             }
-            if (!noComma || has(kUnitWords, nxt) || has(kHourPrev, prev) ||
-                (nxt == "por" && i + num.used + 1 < n && fw[i + num.used + 1] == "ciento")) {
-                if (num.text != "1" || has(kHourPrev, prev)) {
-                    const size_t last = i + num.used - 1;
-                    std::string r = num.text;
-                    if (foldCase(toks[last]).rfind(ws[last], 0) == 0) r += toks[last].substr(ws[last].size());
-                    edits.push_back({"number", join(toks, i, i + num.used), r});
-                    out.push_back(std::move(r));
-                    i += num.used;
-                    continue;
-                }
+            if (convert) {
+                // 'cincuenta por ciento' becomes '50 %' as a whole, never half of it
+                const size_t last = percent ? after + 1 : after - 1;
+                const std::string r = leadOf(toks[i]) + num.text + (percent ? " %" : "") + trailOf(toks[last]);
+                edits.push_back({"number", join(toks, i, last + 1), r});
+                out.push_back(r);
+                i = last + 1;
+                continue;
             }
         }
         out.push_back(toks[i]);
@@ -737,11 +837,13 @@ inline std::string dictatedPunctuation(const std::string& text, std::vector<Text
                 const size_t len = std::char_traits<char>::length(phrase);
                 if (folded.compare(q, len, phrase) != 0) continue;
                 size_t e = q + len;
+                // the phrase must end its clause: '.' or ',' right after it, or the end of the text.
+                // 'Nueva línea de producto' is prose, so a word right after never matches.
                 size_t matchEnd = std::string::npos;
                 if (e < text.size() && (text[e] == '.' || text[e] == ',') && clauseFollows(text, e + 1)) {
                     matchEnd = e + 1;
-                } else if (clauseFollows(text, e)) {
-                    matchEnd = e;
+                } else if (stripWs(text.substr(e)).empty()) {
+                    matchEnd = text.size();
                 }
                 if (matchEnd == std::string::npos) continue;
                 const bool para = std::string(phrase) != "nueva línea";
@@ -758,10 +860,41 @@ inline std::string dictatedPunctuation(const std::string& text, std::vector<Text
     return replaceAll(replaceAll(out, " \n", "\n"), "\n ", "\n");
 }
 
+/// Tokens of `s` plus the whitespace that preceded each one (seps[k] goes before toks[k]).
+inline Strs tokensWithSeps(const std::string& s, Strs& seps) {
+    Strs out;
+    size_t i = 0;
+    while (i < s.size()) {
+        const size_t w0 = i;
+        while (i < s.size() && wsLen(s, i)) i += wsLen(s, i);
+        if (i >= s.size()) break;
+        const size_t b = i;
+        while (i < s.size() && !wsLen(s, i)) ++i;
+        seps.push_back(s.substr(w0, b - w0));
+        out.push_back(s.substr(b, i - b));
+    }
+    return out;
+}
+
+/// Like join(), but a gap that held line breaks (dictated 'nueva línea') keeps them.
+inline std::string joinKeepingBreaks(const Strs& v, const Strs& seps, size_t from, size_t to) {
+    std::string out;
+    for (size_t i = from; i < to && i < v.size(); ++i) {
+        if (i > from) {
+            const size_t breaks = static_cast<size_t>(std::count(seps[i].begin(), seps[i].end(), '\n'));
+            out += breaks ? std::string(breaks, '\n') : std::string(1, ' ');
+        }
+        out += v[i];
+    }
+    return out;
+}
+
 /// 'primero ..., segundo ..., tercero ...' or 'uno ..., dos ..., tres ...' at clause starts, at
-/// least 2 items in order, each item >= 2 words -> numbered list.
+/// least 2 items in order, each item >= 2 words -> numbered list. A cardinal list needs its first
+/// marker followed by a comma or colon, or after 'son' or a colon ('Uno de los niños vino' is prose).
 inline std::string lists(const std::string& text, std::vector<TextEdit>& edits) {
-    const Strs toks = tokens(text);
+    Strs seps;
+    const Strs toks = tokensWithSeps(text, seps);
     const View v(toks);
     const Strs& ws = v.fold;
     for (int pass = 0; pass < 2; ++pass) {
@@ -776,8 +909,8 @@ inline std::string lists(const std::string& text, std::vector<TextEdit>& edits) 
             bool clause = i == 0 || endsWithAny(toks[i - 1], ",.;:") || prev == "y" || prev == "lo" || prev == "son" ||
                           prev == "es" || prev == "luego" || prev == "despues" ||
                           (prev == "lugar" && (prev2 == "primer" || prev2 == "segundo" || prev2 == "tercer"));
-            if (pass == 1 && expected == 1 && i > 0 && prev != "son" && prev != ":" && lastChar(toks[i - 1]) != ':')
-                clause = clause && prev == "son";
+            if (pass == 1 && expected == 1)
+                clause = clause && (endsWithAny(toks[i], ",:") || prev == "son" || (i > 0 && lastChar(toks[i - 1]) == ':'));
             if (clause) {
                 starts.push_back(i);
                 ++expected;
@@ -803,7 +936,7 @@ inline std::string lists(const std::string& text, std::vector<TextEdit>& edits) 
                 bad = true;
                 break;
             }
-            items.push_back(rstripChars(stripWs(join(toks, b, end)), ",;"));
+            items.push_back(rstripChars(stripWs(joinKeepingBreaks(toks, seps, b, end)), ",;"));
         }
         if (bad) continue;
         size_t hend = starts[0];
@@ -812,7 +945,7 @@ inline std::string lists(const std::string& text, std::vector<TextEdit>& edits) 
             if (c == "lo" || c == "y" || c == "en") --hend;
             else break;
         }
-        std::string intro = rstripChars(join(toks, 0, hend), ",;");
+        std::string intro = rstripChars(joinKeepingBreaks(toks, seps, 0, hend), ",;");
         if (!intro.empty() && intro.back() != ':') intro = rstripChars(intro, ".") + ":";
         std::string body;
         for (size_t k = 0; k < items.size(); ++k) {
