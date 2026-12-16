@@ -215,7 +215,11 @@ void TranscriptionPipeline::finish(const Job& job) {
     // Rules run once over the whole raw utterance, so one that spans two segments
     // applies here even though each segment showed it unchanged.
     auto replaced = cfg_.replacements.apply(utterance_text_);
-    f.text = std::move(replaced.text);
+    text::FinalText ft = text::buildFinalText(replaced.text, cfg_.text_mode, cfg_.vocabulary, cfg_.refiner,
+                                              cfg_.refiner_timeout);
+    f.text = std::move(ft.text);
+    f.raw_text = std::move(ft.raw);
+    f.edits = std::move(ft.kinds);
     f.applied_replacements = std::move(replaced.applied);
     f.complete = !gpu_timeout_ && !decode_error_ && lost.empty();
     if (gpu_timeout_) f.reason = "gpu_timeout";

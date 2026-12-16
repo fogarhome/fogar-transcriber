@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "server/ServerConfig.h"
+#include "text/TextRefiner.h"
 #include "text/TextRules.h"
 #include "whisper/ChunkDecoder.h"
 #include "whisper/SpeechSegmenter.h"
@@ -38,6 +39,7 @@ struct SessionOptions {
     bool partials = true;
     std::string prompt;
     int endpoint_ms = 0;   // 0 = the client ends utterances
+    std::string text_mode = "clean";   // "clean" | "literal": what the final's text goes through
     std::vector<std::string> vocabulary;            // most important first; personal data, never logged
     std::vector<text::Replacement> replacements;    // personal data, never logged
 
@@ -65,6 +67,7 @@ struct SessionOptions {
     std::string check() const {
         if (!isKnownLanguage(language)) return "Unknown 'language'";
         if (prompt.size() > MAX_PROMPT_BYTES) return "'prompt' is longer than 1000 bytes";
+        if (text_mode != "clean" && text_mode != "literal") return "'text_mode' must be \"clean\" or \"literal\"";
         if (endpoint_ms != 0 && (endpoint_ms < MIN_ENDPOINT_MS || endpoint_ms > MAX_ENDPOINT_MS)) {
             return "endpointing silence must be 200-10000 ms";
         }
@@ -96,6 +99,14 @@ inline SpeechSegmenter::Config segmenterConfig(const ServerConfig& cfg, const Se
     sc.endpoint_silence_ms = opts.endpoint_ms;
     sc.max_silence_ms = max_silence_ms;
     return sc;
+}
+
+/// The optional LLM pass over the final text. Null (no object, no network) unless TEXT_LLM_URL is
+/// set. shortcut: the HTTP client is not written yet, so a configured URL gets the no-op refiner:
+/// the contract (timeout, fallback to the rules' text) is in place for when it is.
+inline std::shared_ptr<text::TextRefiner> makeTextRefiner(const ServerConfig& cfg) {
+    if (cfg.text_llm_url.empty()) return nullptr;
+    return std::make_shared<text::NoopRefiner>();
 }
 
 /// The pipeline for one session: Silero segmenter, Whisper decoder with the server's
@@ -138,6 +149,10 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
     pc.partials = opts.partials;
     pc.chunk_slot_timeout = chunk_slot_timeout;
     pc.replacements = text::Replacements(opts.replacements);
+    pc.text_mode = opts.text_mode;
+    pc.vocabulary = opts.vocabulary;
+    pc.refiner = makeTextRefiner(cfg);
+    pc.refiner_timeout = std::chrono::milliseconds(cfg.text_llm_timeout_ms);
 
     return std::make_unique<TranscriptionPipeline>(
         std::make_unique<SpeechSegmenter>(std::make_unique<SileroFrameVad>(cfg.vad_model_path, cfg.whisper_threads),

@@ -248,6 +248,19 @@ TEST_F(StreamingSessionTest, EndpointingAndPartialsAreEchoedInReady) {
     EXPECT_EQ(msg["config"]["endpointing"]["silence_ms"], 1000);
 }
 
+TEST_F(StreamingSessionTest, TextModeIsCleanByDefaultAndEchoedInReady) {
+    auto client = connect(startServer());
+    client.sendJson({{"type", "start"}, {"protocol", 2}});
+    auto msg = client.recvJson();
+    ASSERT_EQ(msg["type"], "ready") << msg.dump();
+    EXPECT_EQ(msg["config"]["text_mode"], "clean");
+    auto other = connect(startServerPortForTests_);
+    other.sendJson({{"type", "start"}, {"protocol", 2}, {"text_mode", "literal"}});
+    msg = other.recvJson();
+    ASSERT_EQ(msg["type"], "ready") << msg.dump();
+    EXPECT_EQ(msg["config"]["text_mode"], "literal");
+}
+
 TEST_F(StreamingSessionTest, VocabularyAndReplacementsAreCountedInReady) {
     auto client = connect(startServer());
     client.sendJson({{"type", "start"}, {"protocol", 2},
@@ -330,6 +343,11 @@ TEST_F(StreamingSessionTest, InvalidStartOptionsAreRejectedWithoutReady) {
         {{"endpointing", {{"silence_ms", 10001}}}},
         {{"language", "english"}},
         {{"language", "EN"}},
+        {{"text_mode", "raw"}},
+        {{"text_mode", ""}},
+        {{"text_mode", "Clean"}},
+        {{"text_mode", true}},
+        {{"text_mode", nullptr}},
     };
     for (const auto& extra : bad) {
         json msg = {{"type", "start"}, {"protocol", 2}};
@@ -605,7 +623,9 @@ TEST_F(StreamingSessionTest, TwoUtterancesOnOneConnectionEachAreTheirSegments) {
         const auto& f = msgs.back();
         EXPECT_EQ(f["utterance"], u);
         EXPECT_EQ(f["complete"], true);
-        EXPECT_EQ(f["text"], joined);
+        // The segments never change; the final's `raw_text` is what they add up to.
+        ASSERT_TRUE(f.contains("raw_text")) << f.dump();
+        EXPECT_EQ(f["raw_text"], joined);
         const std::string text = f["text"];
         EXPECT_NE(text.find("country"), std::string::npos) << f.dump();
         // Said once, transcribed once: a cut encoder context made Whisper repeat chunks.
@@ -823,6 +843,23 @@ TEST_F(StreamingSessionTest, ReplacementsChangeSegmentsAndFinalAndAreReported) {
     }
 }
 
+// literal mode: the text is the raw text, nothing is edited.
+TEST_F(StreamingSessionTest, LiteralModeKeepsTheFinalTextEqualToRawText) {
+    useRealModel();
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false}, {"text_mode", "literal"}});
+    client.sendAudio(jfk_);
+    client.sendJson({{"type", "commit"}});
+    auto msgs = client.recvUntilFinals(1);
+    const auto& f = msgs.back();
+    ASSERT_TRUE(f.contains("raw_text")) << f.dump();
+    EXPECT_EQ(f["text"], f["raw_text"]);
+    EXPECT_FALSE(f.contains("edits"));
+    std::string joined;
+    for (const auto& s : ofType(msgs, "segment")) joined += s["text"].get<std::string>();
+    EXPECT_EQ(f["text"], joined);
+}
+
 // Vocabulary and replacements are personal data: never in the logs.
 TEST_F(StreamingSessionTest, LogsNeverContainVocabularyOrReplacements) {
     useRealModel();
@@ -862,6 +899,31 @@ TEST_F(StreamingSessionTest, LogsNeverContainTranscriptText) {
     EXPECT_NE(logs.find("Final (utterance="), std::string::npos) << "capture did not see the session logs";
     EXPECT_EQ(logs.find("country"), std::string::npos) << logs;
     EXPECT_EQ(logs.find("Americans"), std::string::npos) << logs;
+}
+
+// The text clean-up works on personal data: the logs get counts, never raw_text, text or edits.
+TEST_F(StreamingSessionTest, LogsNeverContainRawTextOrEditsInCleanMode) {
+    useRealModel();
+    auto port = startServer();
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    json final_msg;
+    {
+        auto client = connect(port);
+        client.start({{"language", "en"}, {"partials", false}, {"text_mode", "clean"},
+                      {"vocabulary", {"Zqxvocabterm"}}});
+        client.sendAudio(jfk_);
+        client.sendJson({{"type", "commit"}});
+        final_msg = client.recvUntilFinals(1).back();
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    ASSERT_TRUE(final_msg.contains("raw_text")) << final_msg.dump();
+    EXPECT_NE(logs.find("text_mode=clean"), std::string::npos) << "capture did not see the session logs";
+    EXPECT_NE(logs.find("raw_len="), std::string::npos) << logs;
+    EXPECT_NE(logs.find("edits="), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("country"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("fellow"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("Zqxvocabterm"), std::string::npos) << logs;
 }
 
 // ── Segmenter configuration ─────────────────────────────────────────────────

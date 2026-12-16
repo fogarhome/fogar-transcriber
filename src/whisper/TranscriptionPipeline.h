@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "text/TextRefiner.h"
 #include "text/TextRules.h"
 #include "whisper/ChunkDecoder.h"
 #include "whisper/SpeechSegmenter.h"
@@ -28,7 +29,9 @@
  *   when no chunk is waiting, only if an inference slot is free right away, and
  *   at most once per partial_interval.
  * - onFinal: the utterance is over (commit, endpointing or the silence safety
- *   net). Its text is the concatenation of its segments. complete:false with
+ *   net). Its raw_text is the concatenation of its segments (with the replacements
+ *   applied once over the whole); its text is raw_text after the text rules (and the
+ *   optional refiner), so it may differ from the segments, which are never rewritten. complete:false with
  *   reason "gpu_timeout" (a chunk got no inference slot in time),
  *   "decode_error" (Whisper failed on a chunk) or the reason the caller gave
  *   to markAudioLost ("buffer_full", "queue_full") when audio was lost.
@@ -53,6 +56,11 @@ public:
         std::chrono::milliseconds chunk_slot_timeout{10000};   // a chunk waits at most this for the GPU
         size_t prompt_chars = 200;                             // tail of the utterance text used as prompt
         text::Replacements replacements;                       // applied to segments, partials and finals
+        // Text clean-up of the final only (segments and partials are never rewritten).
+        std::string text_mode = "clean";                       // "clean" | "literal"
+        std::vector<std::string> vocabulary;                   // client terms, for the rules (personal data)
+        std::shared_ptr<text::TextRefiner> refiner;            // optional LLM pass; null = rules only
+        std::chrono::milliseconds refiner_timeout{800};        // past it the final keeps the rules' text
     };
 
     /// Why an utterance ended, as sent in the `final` message.
@@ -60,7 +68,9 @@ public:
 
     struct Final {
         int utterance = 0;
-        std::string text;
+        std::string text;       // after replacements and the text rules (the segments stay as they were)
+        std::string raw_text;   // Whisper's text with the replacements, before the text rules; always set
+        std::vector<std::string> edits;   // kind of each edit the rules made (never their text)
         bool complete = true;
         std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error", "buffer_full", "queue_full"
         std::vector<std::string> applied_replacements;   // ids of the rules that changed `text`

@@ -220,6 +220,10 @@ private:
             if (!msg["prompt"].is_string()) return "'prompt' must be a string";
             opts.prompt = msg["prompt"];
         }
+        if (msg.contains("text_mode")) {
+            if (!msg["text_mode"].is_string()) return "'text_mode' must be \"clean\" or \"literal\"";
+            opts.text_mode = msg["text_mode"];
+        }
         if (msg.contains("endpointing") && !msg["endpointing"].is_null()) {
             const json& e = msg["endpointing"];
             if (!e.is_object() || !e.contains("silence_ms") || !e["silence_ms"].is_number_integer()) {
@@ -338,12 +342,14 @@ private:
         Log::info("Session ready (beam=" + std::to_string(cfg_.whisper_beam_size) +
                   ", partials=" + (opts.partials ? "on" : "off") +
                   ", endpointing_ms=" + std::to_string(opts.endpoint_ms) +
+                  ", text_mode=" + opts.text_mode +   // validated: "clean" or "literal"
                   ", vocabulary=" + std::to_string(vocabulary_used) +
                   ", replacements=" + std::to_string(opts.replacements.size()) + ")", session_id_);
         json config = {{"language", opts.language},
                        {"sample_rate", 16000},
                        {"partials", opts.partials},
                        {"beam_size", cfg_.whisper_beam_size},
+                       {"text_mode", opts.text_mode},
                        {"endpointing", opts.endpoint_ms > 0 ? json{{"silence_ms", opts.endpoint_ms}} : json(nullptr)},
                        // Tell the client what was applied: an older server ignores unknown fields.
                        {"vocabulary_used", vocabulary_used},
@@ -361,12 +367,20 @@ private:
             sendMessage({{"type", "partial"}, {"utterance", utterance}, {"text", text}});
         };
         cb.onFinal = [this](const TranscriptionPipeline::Final& f) {
-            // Transcripts are personal data: log only their size.
+            // Transcripts are personal data: log only sizes and the number of edits.
             Log::info("Final (utterance=" + std::to_string(f.utterance) + ", len=" +
-                      std::to_string(f.text.size()) + (f.reason.empty() ? "" : ", reason=" + f.reason) + ")",
+                      std::to_string(f.text.size()) + ", raw_len=" + std::to_string(f.raw_text.size()) +
+                      ", edits=" + std::to_string(f.edits.size()) +
+                      (f.reason.empty() ? "" : ", reason=" + f.reason) + ")",
                       session_id_);
-            json msg = {{"type", "final"}, {"utterance", f.utterance}, {"text", f.text}, {"complete", f.complete}};
+            json msg = {{"type", "final"}, {"utterance", f.utterance}, {"text", f.text},
+                        {"raw_text", f.raw_text}, {"complete", f.complete}};
             if (!f.reason.empty()) msg["reason"] = f.reason;
+            if (!f.edits.empty()) {
+                json edits = json::array();
+                for (const auto& kind : f.edits) edits.push_back({{"kind", kind}});   // kinds only: no user text
+                msg["edits"] = std::move(edits);
+            }
             if (!f.applied_replacements.empty()) msg["applied_replacements"] = f.applied_replacements;
             sendMessage(msg);
         };
