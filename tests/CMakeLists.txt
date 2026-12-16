@@ -19,6 +19,7 @@ add_executable(unit_tests
     unit/test_socket_util.cpp
     unit/test_handshake_watchdog.cpp
     unit/test_text_rules.cpp
+    unit/test_text_pipeline.cpp
     unit/test_candidates.cpp
     unit/test_whisper_log.cpp
     unit/test_session_handler.cpp
