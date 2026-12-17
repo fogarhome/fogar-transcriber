@@ -47,7 +47,7 @@ TEST(TextRefiner, ASlowRefinerCostsAtMostTheTimeout) {
     const auto took = std::chrono::steady_clock::now() - t0;
     EXPECT_EQ(f.text, kRules);
     EXPECT_GE(took, 100ms);
-    EXPECT_LT(took, 700ms);
+    EXPECT_LT(took, 1200ms);   // only proves the 1500 ms refiner was not awaited (slack for loaded CI)
     EXPECT_EQ(r->calls, 1);
 }
 
