@@ -943,3 +943,18 @@ TEST(SegmenterConfig, ForcedCutIs20sWithOrWithoutPartials) {
         EXPECT_EQ(sc.max_silence_ms, 45000);
     }
 }
+
+// X3 (C5): the style prompt only goes in with a vocabulary, between the server's and the
+// client's prompts; the vocabulary stays last so a long prompt never cuts it.
+TEST(InitialPrompt, StylePromptOnlyWithAVocabulary) {
+    EXPECT_EQ(composeInitialPrompt("", "Estilo.", "", ""), "");
+    EXPECT_EQ(composeInitialPrompt("Srv.", "Estilo.", "Cli.", ""), "Srv. Cli.");
+    EXPECT_EQ(composeInitialPrompt("", "Estilo.", "", "Glosario: a."), "Estilo. Glosario: a.");
+    EXPECT_EQ(composeInitialPrompt("Srv.", "Estilo.", "Cli.", "Glosario: a."), "Srv. Estilo. Cli. Glosario: a.");
+}
+
+TEST(InitialPrompt, WithoutAStylePromptNothingChanges) {
+    EXPECT_EQ(composeInitialPrompt("Srv.", "", "Cli.", "Glosario: a."), "Srv. Cli. Glosario: a.");
+    EXPECT_EQ(composeInitialPrompt("", "", "", "Glosario: a."), "Glosario: a.");
+    EXPECT_EQ(composeInitialPrompt("Srv.", "", "", ""), "Srv.");
+}

@@ -31,8 +31,9 @@ struct SessionOptions {
     static constexpr size_t MAX_REPLACEMENT_ID_BYTES = 64;
     // whisper.cpp keeps only the last 223 prompt tokens. The vocabulary goes last in the
     // initial prompt, right before the per-chunk tail of the utterance (200 chars,
-    // ~50-80 tokens), so 140 + that tail always fit: whatever is cut is the server's and
-    // the client's `prompt`, from the front, never the vocabulary.
+    // ~50-80 tokens), so 140 + that tail always fit: whatever is cut is the server's, the
+    // style and the client's prompts, from the front, never the vocabulary. With a glossary
+    // near this cap the style prompt may not fit at all.
     static constexpr int VOCAB_MAX_TOKENS = 140;
 
     std::string language = "es";
@@ -109,6 +110,21 @@ inline std::shared_ptr<text::TextRefiner> makeTextRefiner(const ServerConfig&) {
     return nullptr;
 }
 
+/// Whisper's initial prompt: the server's prompt, its style prompt, the client's prompt, then the
+/// vocabulary prompt, joined by single spaces. The style prompt goes in only with a vocabulary
+/// prompt: alone it changed nothing measurable (bench E1), with the glossary it added +2 terms
+/// and kept written forms. The vocabulary stays last (see VOCAB_MAX_TOKENS).
+inline std::string composeInitialPrompt(const std::string& server, const std::string& style,
+                                        const std::string& client, const std::string& vocabulary) {
+    std::string out;
+    for (const std::string* part : {&server, vocabulary.empty() ? nullptr : &style, &client, &vocabulary}) {
+        if (!part || part->empty()) continue;
+        if (!out.empty()) out += ' ';
+        out += *part;
+    }
+    return out;
+}
+
 /// The pipeline for one session: Silero segmenter, Whisper decoder with the server's
 /// parameters plus the client's prompt. `ctx` is the shared model (ModelCache).
 inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& cfg, whisper_context* ctx,
@@ -137,13 +153,8 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
     dp.temperature_inc = cfg.whisper_temperature_inc;
     dp.no_speech_thold = cfg.whisper_no_speech_thold;
     dp.logprob_thold = cfg.whisper_logprob_thold;
-    // Server prompt, client prompt, then the vocabulary (see VOCAB_MAX_TOKENS).
-    dp.initial_prompt = cfg.whisper_initial_prompt;
-    for (const std::string* part : {&opts.prompt, &vocab.prompt}) {
-        if (part->empty()) continue;
-        if (!dp.initial_prompt.empty()) dp.initial_prompt += ' ';
-        dp.initial_prompt += *part;
-    }
+    dp.initial_prompt = composeInitialPrompt(cfg.whisper_initial_prompt, cfg.whisper_style_prompt,
+                                             opts.prompt, vocab.prompt);
 
     TranscriptionPipeline::Config pc;
     pc.partials = opts.partials;

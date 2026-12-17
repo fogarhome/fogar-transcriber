@@ -143,6 +143,9 @@ ServerConfig configFromEnv() {
     if (auto v = env("WHISPER_INITIAL_PROMPT"); !v.empty())
         cfg.whisper_initial_prompt = v;
 
+    if (auto v = env("WHISPER_STYLE_PROMPT"); !v.empty())
+        cfg.whisper_style_prompt = v;
+
     if (auto v = env("SESSION_TIMEOUT_SEC"); !v.empty())
         cfg.session_timeout_sec = std::stoi(v);
 
@@ -212,7 +215,7 @@ void printUsage(const char* binary) {
               << " [--max-sessions-per-token N] [--max-queued-audio-sec N]"
               << " [--whisper-beam-size N] [--whisper-threads N]"
               << " [--max-concurrent-inference N] [--model-cache-ttl N]"
-              << " [--whisper-initial-prompt TEXT] [--session-timeout-sec N] [--handshake-timeout-sec N] [--auth-timeout-sec N] [--max-session-sec N] [--shutdown-timeout-sec N]"
+              << " [--whisper-initial-prompt TEXT] [--whisper-style-prompt TEXT] [--session-timeout-sec N] [--handshake-timeout-sec N] [--auth-timeout-sec N] [--max-session-sec N] [--shutdown-timeout-sec N]"
               << " [--whisper-temperature-inc-http F]"
               << " [--vad-model PATH] [--vad-threshold F] [--vad-min-speech-ms N]"
               << " [--vad-min-silence-ms N] [--vad-max-speech-s F] [--vad-speech-pad-ms N]"
@@ -236,7 +239,7 @@ void printUsage(const char* binary) {
     std::cout << "  TLS_CERT, TLS_KEY, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP," << std::endl;
     std::cout << "  MAX_SESSIONS_PER_TOKEN, MAX_QUEUED_AUDIO_SEC," << std::endl;
     std::cout << "  WHISPER_BEAM_SIZE, WHISPER_THREADS, MAX_CONCURRENT_INFERENCE," << std::endl;
-    std::cout << "  MODEL_CACHE_TTL, WHISPER_INITIAL_PROMPT, SESSION_TIMEOUT_SEC, HANDSHAKE_TIMEOUT_SEC, AUTH_TIMEOUT_SEC, MAX_SESSION_SEC, SHUTDOWN_TIMEOUT_SEC," << std::endl;
+    std::cout << "  MODEL_CACHE_TTL, WHISPER_INITIAL_PROMPT, WHISPER_STYLE_PROMPT, SESSION_TIMEOUT_SEC, HANDSHAKE_TIMEOUT_SEC, AUTH_TIMEOUT_SEC, MAX_SESSION_SEC, SHUTDOWN_TIMEOUT_SEC," << std::endl;
     std::cout << "  WHISPER_TEMPERATURE, WHISPER_TEMPERATURE_INC, WHISPER_TEMPERATURE_INC_HTTP," << std::endl;
     std::cout << "  WHISPER_NO_SPEECH_THOLD, WHISPER_LOGPROB_THOLD" << std::endl;
     std::cout << "  MAX_UPLOAD_BYTES, MAX_AUDIO_DURATION_SEC" << std::endl;
@@ -300,6 +303,8 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.model_cache_ttl = std::stoi(argv[++i]);
         } else if (arg == "--whisper-initial-prompt" && i + 1 < argc) {
             config.whisper_initial_prompt = argv[++i];
+        } else if (arg == "--whisper-style-prompt" && i + 1 < argc) {
+            config.whisper_style_prompt = argv[++i];
         } else if (arg == "--session-timeout-sec" && i + 1 < argc) {
             config.session_timeout_sec = std::stoi(argv[++i]);
         } else if (arg == "--handshake-timeout-sec" && i + 1 < argc) {
@@ -431,6 +436,10 @@ int main(int argc, char* argv[]) {
         Log::info("Engine:  VAD segments, each chunk decoded once (protocol 2)");
         if (!config.whisper_initial_prompt.empty()) {
             Log::info("Whisper: initial_prompt=\"" + config.whisper_initial_prompt + "\"");
+        }
+        if (!config.whisper_style_prompt.empty()) {
+            Log::info("Whisper: style_prompt set (" + std::to_string(config.whisper_style_prompt.size()) +
+                      " bytes, only with a session vocabulary)");
         }
 
         // Configure the model cache and inference limiter
