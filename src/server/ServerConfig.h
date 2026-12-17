@@ -58,4 +58,9 @@ struct ServerConfig {
     bool enable_metrics  = true;  // GET /metrics (aggregate counters only)
     bool enable_vocabulary_api = false;   // POST /v1/vocabulary/candidates (text only, no GPU)
     std::string common_words_path;        // one lowercase word per line; empty = no replacement candidates
+
+    // Optional LLM pass over the final text (TEXT_LLM_URL). Empty = off: no refiner is built and
+    // nothing goes over the network. Past the timeout, or on any error, the final keeps the rules' text.
+    std::string text_llm_url;
+    int text_llm_timeout_ms = 800;
 };

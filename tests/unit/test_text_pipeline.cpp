@@ -420,6 +420,19 @@ TEST(TextPipeline, ThreeThousandWordsWithHundredCorrectionsAreFast) {   // findi
     EXPECT_LT(best, 50.0) << words << " words took " << best << " ms";
 }
 
+// A decimal takes one "coma" only: a long chain must not recurse (stack) or go quadratic.
+TEST(TextPipeline, ALongChainOfComaNumbersIsFastAndTakesOneDecimalAtMost) {
+    EXPECT_EQ(run("Pon dos coma cinco coma tres.").text, "Pon 2,5 coma tres.");
+    std::string raw;
+    for (int k = 0; k < 1000; ++k) raw += "dos coma ";
+    raw += "dos";   // 2000 words
+    const auto t0 = std::chrono::steady_clock::now();
+    const TextOutput o = run(raw);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_FALSE(o.text.empty());
+    EXPECT_LT(ms, 50.0) << "2000 words took " << ms << " ms";
+}
+
 TEST(TextPipeline, LeadingFillerLeavesACapital) {   // finding 10
     expectMapped({{"Eh, revisa el log, em, de ayer.", "Revisa el log, de ayer."},
                   {"Em, eh, ¿qué hora es?", "¿Qué hora es?"},

@@ -192,6 +192,12 @@ ServerConfig configFromEnv() {
     if (auto v = env("COMMON_WORDS_PATH"); !v.empty())
         cfg.common_words_path = v;
 
+    if (auto v = env("TEXT_LLM_URL"); !v.empty())
+        cfg.text_llm_url = v;
+
+    if (auto v = env("TEXT_LLM_TIMEOUT_MS"); !v.empty())
+        cfg.text_llm_timeout_ms = std::stoi(v);
+
     return cfg;
 }
 
@@ -215,7 +221,8 @@ void printUsage(const char* binary) {
               << " [--max-upload-bytes N]"
               << " [--max-audio-duration-sec N]"
               << " [--enable-http-api] [--disable-metrics]"
-              << " [--enable-vocabulary-api] [--common-words PATH]" << std::endl;
+              << " [--enable-vocabulary-api] [--common-words PATH]"
+              << " [--text-llm-url URL] [--text-llm-timeout-ms N]" << std::endl;
     std::cout << "  --vad-model PATH           VAD (Silero) model file (default: third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin)\n"
               << "  --vad-threshold F          VAD speech probability threshold (default: 0.5)\n"
               << "  --vad-min-speech-ms N      min speech segment duration (default: 250)\n"
@@ -235,6 +242,7 @@ void printUsage(const char* binary) {
     std::cout << "  MAX_UPLOAD_BYTES, MAX_AUDIO_DURATION_SEC" << std::endl;
     std::cout << "  ENABLE_HTTP_API (default false), ENABLE_METRICS (default true)" << std::endl;
     std::cout << "  ENABLE_VOCABULARY_API (default false), COMMON_WORDS_PATH" << std::endl;
+    std::cout << "  TEXT_LLM_URL (default empty = off), TEXT_LLM_TIMEOUT_MS (default 800)" << std::endl;
     std::cout << "  LOG_LEVEL=debug (also print whisper.cpp/ggml INFO and DEBUG lines)" << std::endl;
     std::cout << "CLI arguments override environment variables." << std::endl;
 }
@@ -344,6 +352,10 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.enable_vocabulary_api = true;
         } else if (arg == "--common-words" && i + 1 < argc) {
             config.common_words_path = argv[++i];
+        } else if (arg == "--text-llm-url" && i + 1 < argc) {
+            config.text_llm_url = argv[++i];
+        } else if (arg == "--text-llm-timeout-ms" && i + 1 < argc) {
+            config.text_llm_timeout_ms = std::stoi(argv[++i]);
         } else {
             // Drop anything after '=': "--auth-token=VALUE" must not print the secret.
             Log::error("Unknown argument: " + arg.substr(0, arg.find('=')));
@@ -380,6 +392,14 @@ int main(int argc, char* argv[]) {
             Log::error("Invalid limits: MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP and MAX_SESSIONS_PER_TOKEN "
                        "must be 1-100000, and MAX_QUEUED_AUDIO_SEC a number of seconds above 0");
             return 1;
+        }
+        if (config.text_llm_timeout_ms < 1 || config.text_llm_timeout_ms > 10000) {
+            Log::error("Invalid TEXT_LLM_TIMEOUT_MS: must be 1-10000");
+            return 1;
+        }
+        if (!config.text_llm_url.empty()) {
+            // Never log the URL: it may carry credentials.
+            Log::warn("TEXT_LLM_URL is set but the LLM client is not implemented yet; ignored");
         }
         if (config.auth_token.empty() && !AuthManager::isLoopback(config.bind_address)) {
             Log::warn("ALLOW_NO_AUTH: listening on " + config.bind_address +

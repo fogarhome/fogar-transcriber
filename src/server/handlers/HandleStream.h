@@ -35,10 +35,10 @@
  * POST /v1/audio/stream: raw float32 16 kHz mono audio in the body (chunked or with
  * a Content-Length), transcribed WHILE it arrives by the same pipeline as the
  * WebSocket, so that when the body ends only the last chunk is left. The response
- * comes once, at the end: {text, segments, complete, reason?}.
+ * comes once, at the end: {text, raw_text, edits?, segments, complete, reason?}.
  *
- * Query: language, prompt, endpointing_silence_ms (ends the response at the first
- * pause that long). Same token (Bearer), limits and switch (ENABLE_HTTP_API) as the
+ * Query: language, prompt, text_mode (clean | literal), endpointing_silence_ms (ends the
+ * response at the first pause that long). Same token (Bearer), limits and switch (ENABLE_HTTP_API) as the
  * rest of the HTTP API. No partials: an HTTP client cannot read while it uploads.
  */
 namespace HandleStream {
@@ -89,6 +89,8 @@ inline std::string parseQuery(const std::string& target, SessionOptions& opts) {
         } else if (key == "prompt") {
             if (value.find('\0') != std::string::npos) return "'prompt' must not contain NUL";
             opts.prompt = value;
+        } else if (key == "text_mode") {
+            opts.text_mode = value;   // checked by opts.check()
         } else if (key == "endpointing_silence_ms") {
             if (value.empty() || value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos) {
                 return "'endpointing_silence_ms' must be an integer, 200-10000";
@@ -402,8 +404,14 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
         reply(error(http::status::internal_server_error, "Transcription did not finish", "TIMEOUT", ver));
         return;
     }
-    json out = {{"text", final->text}, {"segments", segments}, {"complete", final->complete}};
+    json out = {{"text", final->text}, {"raw_text", final->raw_text}, {"segments", segments},
+                {"complete", final->complete}};
     if (!final->reason.empty()) out["reason"] = final->reason;
+    if (!final->edits.empty()) {
+        json edits = json::array();
+        for (const auto& kind : final->edits) edits.push_back({{"kind", kind}});   // kinds only
+        out["edits"] = std::move(edits);
+    }
     const size_t len = final->text.size();
     l.unlock();
     pipeline.reset();   // before the model reference goes

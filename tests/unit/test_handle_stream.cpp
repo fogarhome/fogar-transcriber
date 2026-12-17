@@ -171,7 +171,23 @@ TEST_F(HandleStreamTest, AChunkedBodyIsTranscribedWhileItArrives) {
     ASSERT_FALSE(r.body["segments"].empty());
     std::string joined;
     for (const auto& s : r.body["segments"]) joined += s["text"].get<std::string>();
-    EXPECT_EQ(joined, text);
+    // `text` is the cleaned text; `raw_text` (always there) is what the segments add up to.
+    ASSERT_TRUE(r.body.contains("raw_text")) << r.body.dump();
+    EXPECT_EQ(joined, r.body["raw_text"]);
+}
+
+TEST_F(HandleStreamTest, LiteralModeReturnsTheRawTextUnchanged) {
+    needsModel();
+    auto port = serveOnce();
+    auto r = post(port, "/v1/audio/stream?language=en&text_mode=literal", split(jfk_), 20ms);
+    TearDownServer();
+    ASSERT_EQ(r.status, 200) << r.body.dump();
+    ASSERT_TRUE(r.body.contains("raw_text")) << r.body.dump();
+    EXPECT_EQ(r.body["text"], r.body["raw_text"]);
+    EXPECT_FALSE(r.body.contains("edits"));
+    std::string joined;
+    for (const auto& s : r.body["segments"]) joined += s["text"].get<std::string>();
+    EXPECT_EQ(joined, r.body["text"]);
 }
 
 // C18: same pipeline, same text as the WebSocket with partials off.
@@ -300,7 +316,8 @@ TEST_F(HandleStreamTest, Expect100ContinueIsAnswered) {
 
 TEST_F(HandleStreamTest, InvalidQueryParametersAre400) {
     for (const std::string& q : {"?endpointing_silence_ms=100", "?endpointing_silence_ms=abc", "?language=xx",
-                                 "?language=zq%0A", "?unknown=1", "?language=en&language=es", "?prompt=a%00b"}) {
+                                 "?language=zq%0A", "?unknown=1", "?language=en&language=es", "?prompt=a%00b", "?text_mode=raw",
+                                 "?text_mode=", "?text_mode=Clean"}) {
         auto port = serveOnce();
         auto r = post(port, "/v1/audio/stream" + q, {bytes(silence(0.1))});
         TearDownServer();
