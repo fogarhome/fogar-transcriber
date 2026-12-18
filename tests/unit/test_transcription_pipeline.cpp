@@ -46,6 +46,7 @@ struct FakeDecoderLog {
     std::vector<std::string> prompts;    // chunk decodes only
     int partial_calls = 0;
     std::function<std::string(size_t samples, int call)> respond;
+    std::function<std::vector<text::WordProb>(const std::string& text)> words;   // per-word probabilities of a chunk's text
 
     std::vector<size_t> chunkSizes() { std::lock_guard<std::mutex> l(m); return sizes; }
     int partials() { std::lock_guard<std::mutex> l(m); return partial_calls; }
@@ -64,10 +65,14 @@ public:
             log_->sizes.push_back(audio.size());
             log_->prompts.push_back(prompt);
         }
-        if (log_->respond) return log_->respond(audio.size(), static_cast<int>(log_->sizes.size()));
-        return " c" + std::to_string(audio.size() * 10 / kRate);
+        const std::string text = log_->respond ? log_->respond(audio.size(), static_cast<int>(log_->sizes.size()))
+                                               : " c" + std::to_string(audio.size() * 10 / kRate);
+        words_ = log_->words ? log_->words(text) : std::vector<text::WordProb>{};
+        return text;
     }
+    const std::vector<text::WordProb>& lastWords() const override { return words_; }
 private:
+    std::vector<text::WordProb> words_;
     std::shared_ptr<FakeDecoderLog> log_;
     std::chrono::milliseconds delay_;
 };
@@ -364,6 +369,87 @@ TEST_F(PipelineTest, TheFinalIsCleanedButSegmentsAndRawTextStayAsWhisperWroteThe
     EXPECT_EQ(f.text, "Quedamos el miércoles.");
     EXPECT_EQ(f.raw_text, "Quedamos el lunes, no, no, el miércoles.");
     EXPECT_EQ(f.edits, (std::vector<std::string>{"self_correction"}));
+}
+
+// Layer 5 (C6): doubtful words are marked over the final's text, in order across chunks, and
+// marking never changes what the client gets otherwise.
+TEST_F(PipelineTest, UncertainWordsOfAllChunksAreMarkedAndNothingElseChanges) {
+    log_->respond = [](size_t samples, int) { return samples < 2 * kRate ? std::string(" ya está") : std::string(" Quedamos el lunes, no, no, el miércoles."); };
+    log_->words = [](const std::string& t) {
+        if (t == " ya está") return std::vector<text::WordProb>{{" ya", 0.9f}, {" está", 0.2f}};
+        return std::vector<text::WordProb>{{" Quedamos", 0.9f}, {" el", 0.9f}, {" lunes,", 0.1f}, {" no,", 0.9f},
+                                           {" no,", 0.9f}, {" el", 0.9f}, {" miércoles.", 0.1f}};
+    };
+    auto audio = tone(1.5); auto sil = tone(0.6, 0.0f); auto b = tone(2.0);
+    audio.insert(audio.end(), sil.begin(), sil.end()); audio.insert(audio.end(), b.begin(), b.end());
+
+    auto run = [&](double threshold) {
+        Sink sink;
+        TranscriptionPipeline::Config cfg = noPartials();
+        cfg.uncertain_threshold = threshold;
+        TranscriptionPipeline p(std::make_unique<SpeechSegmenter>(std::make_unique<ScriptedVad>(), SpeechSegmenter::Config{}),
+                                std::make_unique<FakeDecoder>(log_), cfg, sink.callbacks());
+        feedLive(p, audio);
+        p.commit();
+        EXPECT_TRUE(sink.waitFinals(1));
+        std::lock_guard<std::mutex> l(sink.m);
+        return std::make_pair(sink.finals.at(0), sink.segments);
+    };
+    const auto [off, off_segments] = run(0.0);
+    const auto [on, on_segments] = run(0.5);
+
+    EXPECT_TRUE(off.uncertain.empty());
+    EXPECT_EQ(on.text, off.text);
+    EXPECT_EQ(on.raw_text, off.raw_text);
+    EXPECT_EQ(on.edits, off.edits);
+    EXPECT_EQ(on_segments, off_segments);
+    EXPECT_EQ(on.text, "ya está Quedamos el miércoles.");   // "lunes" went with the self-correction
+    ASSERT_EQ(on.uncertain.size(), 2u);
+    EXPECT_EQ(on.uncertain[0].start, 3u);    // está
+    EXPECT_EQ(on.uncertain[0].end, 7u);
+    EXPECT_EQ(on.uncertain[1].start, 20u);   // miércoles
+    EXPECT_EQ(on.uncertain[1].end, 29u);
+}
+
+TEST_F(PipelineTest, UncertainWordsOfADroppedChunkAreNotKept) {
+    log_->respond = [](size_t samples, int) {
+        return samples < 2 * kRate ? std::string(" la la la la la la") : std::string(" hola");
+    };
+    log_->words = [](const std::string& t) {
+        if (t == " hola") return std::vector<text::WordProb>{{" hola", 0.1f}};
+        return std::vector<text::WordProb>{{" la", 0.1f}, {" la", 0.1f}, {" la", 0.1f}, {" la", 0.1f}, {" la", 0.1f}, {" la", 0.1f}};
+    };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.uncertain_threshold = 0.5;
+    auto p = make({}, cfg);
+    auto audio = tone(2.0); auto s = tone(0.6, 0.0f); auto b = tone(1.5);
+    audio.insert(audio.end(), s.begin(), s.end()); audio.insert(audio.end(), b.begin(), b.end());
+    feedLive(*p, audio);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    ASSERT_EQ(sink_.finals[0].uncertain.size(), 1u);
+    EXPECT_EQ(sink_.finals[0].uncertain[0].start, 0u);
+    EXPECT_EQ(sink_.finals[0].uncertain[0].end, 4u);
+}
+
+TEST_F(PipelineTest, LiteralModeStillReportsUncertainWordsOverTheRawText) {
+    log_->respond = [](size_t, int) { return std::string(" Quedamos el lunes, no, no, el miércoles."); };
+    log_->words = [](const std::string&) {
+        return std::vector<text::WordProb>{{" Quedamos", 0.9f}, {" el", 0.9f}, {" lunes,", 0.1f}, {" no,", 0.9f},
+                                           {" no,", 0.9f}, {" el", 0.9f}, {" miércoles.", 0.9f}};
+    };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.text_mode = "literal";
+    cfg.uncertain_threshold = 0.5;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(2.0));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    const auto& f = sink_.finals[0];
+    EXPECT_EQ(f.text, " Quedamos el lunes, no, no, el miércoles.");
+    ASSERT_EQ(f.uncertain.size(), 1u);
+    EXPECT_EQ(f.uncertain[0].start, 13u);   // lunes (the literal text keeps its leading space)
+    EXPECT_EQ(f.uncertain[0].end, 18u);
 }
 
 TEST_F(PipelineTest, LiteralModeKeepsTheFinalEqualToRawTextAndRawTextIsAlwaysSet) {

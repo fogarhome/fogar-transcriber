@@ -2,6 +2,8 @@
 
 #include <whisper.h>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <stdexcept>
 #include <utility>
@@ -19,7 +21,20 @@ WhisperChunkDecoder::~WhisperChunkDecoder() {
     if (state_) whisper_free_state(state_);
 }
 
+namespace {
+
+bool hasLetterOrDigit(const char* s) {
+    for (; *s; ++s) {
+        const auto c = static_cast<unsigned char>(*s);
+        if (c >= 0x80 || std::isalnum(c)) return true;   // a non-ASCII byte belongs to a letter here
+    }
+    return false;
+}
+
+}  // namespace
+
 std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const std::string& prompt, bool partial) {
+    words_.clear();
     if (audio.empty()) return {};
 
     whisper_full_params p = whisper_full_default_params(
@@ -69,5 +84,25 @@ std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const s
     for (int i = 0; i < n; ++i) {
         if (const char* t = whisper_full_get_segment_text_from_state(state_, i)) text += t;
     }
+    if (!partial) collectWords(n);
     return text;
+}
+
+// A word is the tokens up to the next one that starts with a space; its probability is the
+// lowest among its tokens that hold a letter or a digit (a doubtful comma must not flag the word
+// before it). Special tokens (timestamps, end of text) are not text and are skipped.
+void WhisperChunkDecoder::collectWords(int n_segments) {
+    const whisper_token eot = whisper_token_eot(ctx_);
+    for (int s = 0; s < n_segments; ++s) {
+        const int nt = whisper_full_n_tokens_from_state(state_, s);
+        for (int t = 0; t < nt; ++t) {
+            const whisper_token_data d = whisper_full_get_token_data_from_state(state_, s, t);
+            const char* piece = whisper_full_get_token_text_from_state(ctx_, state_, s, t);
+            if (d.id >= eot || !piece) continue;
+            if (words_.empty() || piece[0] == ' ') words_.push_back({"", 1.0f});
+            text::WordProb& w = words_.back();
+            w.text += piece;
+            if (hasLetterOrDigit(piece)) w.p = std::min(w.p, d.p);
+        }
+    }
 }
