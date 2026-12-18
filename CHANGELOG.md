@@ -1,5 +1,11 @@
 # Changelog
 
+## [5.5.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.4.0...v5.5.0) (2026-12-18)
+
+### Features
+
+* **data:** consent-only usage data store with export and erase (X5, transcriber side) ([#141](https://github.com/fogarhome/fogar-transcriber/issues/141)) ([52a3f91](https://github.com/fogarhome/fogar-transcriber/commit/52a3f913df00d40f6f4a5bd5c5c296f6140aae87))
+
 ## [5.4.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.3.0...v5.4.0) (2026-12-18)
 
 ### Features
