@@ -202,9 +202,7 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
     auto reply = [&](http::response<http::string_body> res) { replyAndClose(stream, fd, std::move(res)); };
 
     // ── Who, may they start a session now, and is the request well formed? ─
-    std::string token;
-    const std::string authz(req[http::field::authorization]);
-    if (authz.rfind("Bearer ", 0) == 0) token = authz.substr(7);
+    const std::string token = AuthManager::bearerToken(std::string(req[http::field::authorization]));
     if (auth->isAuthEnabled() && !auth->validate(token)) {
         reply(error(http::status::unauthorized, "Invalid or missing authorization token", "AUTH_FAILED", ver));
         return;

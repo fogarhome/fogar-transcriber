@@ -9,6 +9,9 @@ public:
     bool isAuthEnabled() const;
     bool validate(const std::string& token) const;
 
+    // The token of an "Authorization: Bearer <token>" header value, or "" if it is anything else.
+    static std::string bearerToken(const std::string& header);
+
     // Constant-time comparison to resist timing attacks.
     static bool constantTimeEqual(const std::string& a, const std::string& b);
 

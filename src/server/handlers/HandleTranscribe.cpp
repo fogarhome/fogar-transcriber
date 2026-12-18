@@ -63,10 +63,7 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
         return;
     }
     if (auth && auth->isAuthEnabled()) {
-        std::string auth_header = std::string(req[http::field::authorization]);
-        std::string token;
-        if (auth_header.rfind("Bearer ", 0) == 0)
-            token = auth_header.substr(7);
+        const std::string token = AuthManager::bearerToken(std::string(req[http::field::authorization]));
         if (!auth->validate(token)) {
             send(makeError(http::status::unauthorized,
                            "Invalid or missing authorization token",

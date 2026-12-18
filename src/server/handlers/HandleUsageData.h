@@ -35,8 +35,7 @@ inline void handle(const http::request<http::string_body>& req, SendFn send, con
         send(HandleCandidates::error(http::status::forbidden, "The data endpoints require authentication", v));
         return;
     }
-    const std::string header(req[http::field::authorization]);
-    const std::string token = header.rfind("Bearer ", 0) == 0 ? header.substr(7) : std::string();
+    const std::string token = AuthManager::bearerToken(std::string(req[http::field::authorization]));
     if (!auth->validate(token)) {
         send(HandleCandidates::error(http::status::unauthorized, "Invalid or missing authorization token", v));
         return;
