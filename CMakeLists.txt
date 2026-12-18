@@ -47,6 +47,7 @@ if(BUILD_SERVER)
         src/server/SessionHandler.cpp
         src/server/StreamingSession.cpp
         src/server/AuthManager.cpp
+        src/data/UsageStore.cpp
         src/server/ConnectionLimiter.cpp
         src/server/ConnectionGuard.cpp
         src/audio/AudioDecoder.cpp

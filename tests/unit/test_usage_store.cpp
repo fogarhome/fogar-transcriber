@@ -1,0 +1,275 @@
+#include <gtest/gtest.h>
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+
+#include "data/UsageStore.h"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+const std::string kAlice = "alice_subject_0123456789abcdef";   // 30 chars
+const std::string kBob = "bob-subject-0123456789abcdefghij";
+constexpr int64_t kDayMs = 24ll * 60 * 60 * 1000;
+constexpr int64_t kNow = 1'800'000'000'000;
+
+class UsageStoreTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        static int n = 0;
+        dir_ = fs::temp_directory_path() / ("x5-usage-" + std::to_string(::getpid()) + "-" + std::to_string(n++));
+        fs::remove_all(dir_);
+    }
+    void TearDown() override { fs::remove_all(dir_); }
+
+    UsageStore::Config config() const {
+        UsageStore::Config c;
+        c.dir = (dir_ / "store").string();
+        return c;
+    }
+
+    static UsageStore::Record record(const std::string& subject, int64_t ts = kNow) {
+        UsageStore::Record r;
+        r.subject = subject;
+        r.timestamp_ms = ts;
+        r.raw_text = "uh envía el correo, no, el informe";
+        r.text = "envía el informe";
+        r.edits = {"self_correction", "filler"};
+        r.vocabulary_used = 3;
+        return r;
+    }
+
+    static std::vector<fs::path> files(const fs::path& root) {
+        std::vector<fs::path> out;
+        if (!fs::exists(root)) return out;
+        for (const auto& e : fs::recursive_directory_iterator(root)) {
+            if (e.is_regular_file()) out.push_back(e.path());
+        }
+        return out;
+    }
+
+    static mode_t modeOf(const fs::path& p) {
+        struct stat st {};
+        EXPECT_EQ(::stat(p.c_str(), &st), 0);
+        return st.st_mode & 07777;
+    }
+
+    fs::path dir_;
+};
+
+}  // namespace
+
+TEST(UsageStoreSubject, AcceptsOpaqueIdsOnly) {
+    EXPECT_TRUE(UsageStore::isValidSubject(std::string(16, 'a')));
+    EXPECT_TRUE(UsageStore::isValidSubject(std::string(128, 'Z')));
+    EXPECT_TRUE(UsageStore::isValidSubject("AbC_-0123456789xyz"));
+
+    EXPECT_FALSE(UsageStore::isValidSubject(""));
+    EXPECT_FALSE(UsageStore::isValidSubject(std::string(15, 'a')));
+    EXPECT_FALSE(UsageStore::isValidSubject(std::string(129, 'a')));
+    EXPECT_FALSE(UsageStore::isValidSubject("../../../etc/passwd"));
+    EXPECT_FALSE(UsageStore::isValidSubject(".."));
+    EXPECT_FALSE(UsageStore::isValidSubject("aaaaaaaaaaaaaaaa/bbbb"));
+    EXPECT_FALSE(UsageStore::isValidSubject("aaaaaaaaaaaaaaaa\\bbbb"));
+    EXPECT_FALSE(UsageStore::isValidSubject("aaaaaaaaaaaaaaaa.json"));
+    EXPECT_FALSE(UsageStore::isValidSubject("aaaaaaaaaaaaaaaa%2e%2e"));
+    EXPECT_FALSE(UsageStore::isValidSubject(std::string("aaaaaaaaaaaaaaaa\0bb", 19)));
+    EXPECT_FALSE(UsageStore::isValidSubject("aaaaaaaaaaaaaaaa\n"));
+    EXPECT_FALSE(UsageStore::isValidSubject("aaaaaaaaaaaaaaañ"));
+}
+
+TEST(UsageStoreSubject, StoreNeedsAuthentication) {
+    UsageStore::Config off;
+    EXPECT_EQ(UsageStore::startupError(off, false), "");   // off: nothing to check
+    UsageStore::Config on;
+    on.dir = "/tmp/x";
+    EXPECT_NE(UsageStore::startupError(on, false), "");
+    EXPECT_EQ(UsageStore::startupError(on, true), "");
+    on.retention_days = -1;
+    EXPECT_NE(UsageStore::startupError(on, true), "");
+}
+
+TEST_F(UsageStoreTest, StoresOneRecordPerAppendWithoutAudioAndExportsIt) {
+    UsageStore store(config());
+    ASSERT_EQ(store.append(record(kAlice, kNow)), UsageStore::AppendResult::Stored);
+    ASSERT_EQ(store.append(record(kAlice, kNow + 1000)), UsageStore::AppendResult::Stored);
+    EXPECT_EQ(files(config().dir).size(), 2u);
+    EXPECT_GT(store.totalBytes(), 0u);
+
+    const auto out = store.exportSubject(kAlice);
+    ASSERT_TRUE(out.has_value());
+    EXPECT_EQ((*out)["subject"], kAlice);
+    ASSERT_EQ((*out)["records"].size(), 2u);
+    const auto& r = (*out)["records"][0];
+    EXPECT_EQ(r["v"], 1);
+    EXPECT_EQ(r["subject"], kAlice);
+    EXPECT_EQ(r["timestamp_ms"], kNow);
+    EXPECT_EQ(r["raw_text"], "uh envía el correo, no, el informe");
+    EXPECT_EQ(r["text"], "envía el informe");
+    EXPECT_EQ(r["edits"], (nlohmann::json::array({"self_correction", "filler"})));
+    EXPECT_EQ(r["vocabulary_used"], 3);
+    EXPECT_EQ((*out)["records"][1]["timestamp_ms"], kNow + 1000);   // oldest first
+    // Only these fields: no audio, no vocabulary terms.
+    EXPECT_EQ(r.size(), 8u);
+    EXPECT_FALSE(store.exportSubject(kBob).has_value());
+}
+
+TEST_F(UsageStoreTest, FilesAndDirectoriesArePrivate) {
+    UsageStore store(config());
+    ASSERT_EQ(store.append(record(kAlice)), UsageStore::AppendResult::Stored);
+    EXPECT_EQ(modeOf(config().dir), 0700u);
+    EXPECT_EQ(modeOf(fs::path(config().dir) / kAlice), 0700u);
+    const auto fs_ = files(config().dir);
+    ASSERT_EQ(fs_.size(), 1u);
+    EXPECT_EQ(modeOf(fs_[0]), 0600u);
+    // No temp file left behind by the atomic write.
+    EXPECT_NE(fs_[0].filename().string().rfind(".tmp-", 0), 0u);
+}
+
+TEST_F(UsageStoreTest, ExistingDirectoryIsTightenedTo0700) {
+    fs::create_directories(config().dir);
+    ::chmod(config().dir.c_str(), 0755);
+    UsageStore store(config());
+    EXPECT_EQ(modeOf(config().dir), 0700u);
+}
+
+TEST_F(UsageStoreTest, InvalidSubjectWritesNothingAndNeverLeavesTheStore) {
+    UsageStore store(config());
+    for (const char* bad : {"../../../etc/passwd", "..", "../escape-escape-escape", "a/b/aaaaaaaaaaaaaaaaaaaa",
+                            "", "short", "/absolute/path/aaaaaaaaaaaa"}) {
+        EXPECT_EQ(store.append(record(bad)), UsageStore::AppendResult::Error) << bad;
+        EXPECT_FALSE(store.exportSubject(bad).has_value()) << bad;
+        EXPECT_EQ(store.eraseSubject(bad), 0u) << bad;
+    }
+    EXPECT_TRUE(files(dir_).empty());
+    EXPECT_FALSE(fs::exists(dir_ / "escape-escape-escape"));
+}
+
+TEST_F(UsageStoreTest, EraseRemovesOnlyThatSubject) {
+    UsageStore store(config());
+    store.append(record(kAlice, kNow));
+    store.append(record(kAlice, kNow + 1));
+    store.append(record(kBob, kNow));
+    const uint64_t before = store.totalBytes();
+
+    EXPECT_EQ(store.eraseSubject(kAlice), 2u);
+    EXPECT_FALSE(store.exportSubject(kAlice).has_value());
+    EXPECT_FALSE(fs::exists(fs::path(config().dir) / kAlice));
+    EXPECT_TRUE(store.exportSubject(kBob).has_value());
+    EXPECT_LT(store.totalBytes(), before);
+    EXPECT_GT(store.totalBytes(), 0u);
+    EXPECT_EQ(store.eraseSubject(kAlice), 0u);   // nothing left
+}
+
+TEST_F(UsageStoreTest, PurgeDropsRecordsPastRetentionAndEmptyDirectories) {
+    auto cfg = config();
+    cfg.retention_days = 90;
+    UsageStore store(cfg);
+    store.append(record(kAlice, kNow - 91 * kDayMs));
+    store.append(record(kAlice, kNow - 10 * kDayMs));
+    store.append(record(kBob, kNow - 120 * kDayMs));
+
+    EXPECT_EQ(store.purgeExpired(kNow), 2u);
+    const auto alice = store.exportSubject(kAlice);
+    ASSERT_TRUE(alice.has_value());
+    EXPECT_EQ((*alice)["records"].size(), 1u);
+    EXPECT_EQ((*alice)["records"][0]["timestamp_ms"], kNow - 10 * kDayMs);
+    EXPECT_FALSE(fs::exists(fs::path(cfg.dir) / kBob));   // empty directory gone too
+    EXPECT_EQ(store.purgeExpired(kNow), 0u);
+}
+
+TEST_F(UsageStoreTest, RetentionZeroKeepsEverything) {
+    auto cfg = config();
+    cfg.retention_days = 0;
+    UsageStore store(cfg);
+    store.append(record(kAlice, 1000));
+    EXPECT_EQ(store.purgeExpired(kNow), 0u);
+    EXPECT_TRUE(store.exportSubject(kAlice).has_value());
+}
+
+TEST_F(UsageStoreTest, StartupPurgeAndTimerRemoveExpiredRecords) {
+    auto cfg = config();
+    cfg.retention_days = 1;
+    cfg.purge_interval = std::chrono::seconds(1);
+    {
+        UsageStore seed(cfg);
+        seed.append(record(kAlice, 1000));   // 1970
+    }
+    UsageStore store(cfg);
+    store.startPurgeTimer();   // purges at once
+    EXPECT_FALSE(store.exportSubject(kAlice).has_value());
+
+    // A record that expires later is picked up by the timer.
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    store.append(record(kBob, now - 2 * kDayMs));
+    for (int i = 0; i < 40 && store.exportSubject(kBob).has_value(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_FALSE(store.exportSubject(kBob).has_value());
+}
+
+TEST_F(UsageStoreTest, SizeCapDropsNewRecordsWithoutWritingThem) {
+    UsageStore probe(config());
+    probe.append(record(kAlice));
+    const uint64_t one = probe.totalBytes();
+    EXPECT_EQ(one, 4096u);   // a small record still takes a block
+    probe.eraseSubject(kAlice);
+
+    auto cfg = config();
+    cfg.max_bytes = one * 2 + one / 2;   // room for two
+    UsageStore store(cfg);
+    EXPECT_EQ(store.append(record(kAlice, kNow)), UsageStore::AppendResult::Stored);
+    EXPECT_EQ(store.append(record(kBob, kNow)), UsageStore::AppendResult::Stored);
+    EXPECT_EQ(store.append(record(kAlice, kNow + 1)), UsageStore::AppendResult::Full);
+    EXPECT_EQ(files(cfg.dir).size(), 2u);
+    EXPECT_LE(store.totalBytes(), cfg.max_bytes);
+
+    // Deleting makes room again.
+    store.eraseSubject(kBob);
+    EXPECT_EQ(store.append(record(kAlice, kNow + 2)), UsageStore::AppendResult::Stored);
+}
+
+TEST_F(UsageStoreTest, ReopeningCountsExistingBytesAndRemovesLeftoverTempFiles) {
+    uint64_t bytes = 0;
+    {
+        UsageStore store(config());
+        store.append(record(kAlice));
+        bytes = store.totalBytes();
+    }
+    const fs::path orphan = fs::path(config().dir) / kAlice / ".tmp-0000000000001-abc.json";
+    std::ofstream(orphan) << "{partial";
+    ASSERT_TRUE(fs::exists(orphan));
+
+    UsageStore again(config());
+    EXPECT_EQ(again.totalBytes(), bytes);
+    EXPECT_FALSE(fs::exists(orphan));
+    EXPECT_TRUE(again.exportSubject(kAlice).has_value());
+}
+
+TEST_F(UsageStoreTest, ExportSkipsSymlinksAndFilesThatAreNotRecords) {
+    UsageStore store(config());
+    store.append(record(kAlice));
+    const fs::path secret = dir_ / "secret.json";
+    fs::create_directories(dir_);
+    std::ofstream(secret) << R"({"leak":true})";
+    fs::create_symlink(secret, fs::path(config().dir) / kAlice / "0000000000009-ffff.json");
+    std::ofstream(fs::path(config().dir) / kAlice / "notes.txt") << "x";
+
+    const auto out = store.exportSubject(kAlice);
+    ASSERT_TRUE(out.has_value());
+    ASSERT_EQ((*out)["records"].size(), 1u);
+    EXPECT_FALSE((*out)["records"][0].contains("leak"));
+}
+
+TEST_F(UsageStoreTest, UnusableDirectoryThrows) {
+    fs::create_directories(dir_);
+    std::ofstream(dir_ / "file") << "x";
+    UsageStore::Config c;
+    c.dir = (dir_ / "file" / "store").string();
+    EXPECT_THROW(UsageStore{c}, std::runtime_error);
+}
