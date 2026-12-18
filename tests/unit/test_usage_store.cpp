@@ -273,3 +273,23 @@ TEST_F(UsageStoreTest, UnusableDirectoryThrows) {
     c.dir = (dir_ / "file" / "store").string();
     EXPECT_THROW(UsageStore{c}, std::runtime_error);
 }
+
+TEST_F(UsageStoreTest, IoErrorsCarryNoPathAndSoNoSubject) {
+    if (::geteuid() == 0) GTEST_SKIP() << "root reads any directory";
+    UsageStore store(config());
+    ASSERT_EQ(store.append(record(kAlice)), UsageStore::AppendResult::Stored);
+    const fs::path subject_dir = fs::path(config().dir) / kAlice;
+    ASSERT_EQ(::chmod(subject_dir.c_str(), 0), 0);
+    std::string export_what, erase_what, purge_what;
+    try { store.exportSubject(kAlice); } catch (const std::exception& e) { export_what = e.what(); }
+    try { store.eraseSubject(kAlice); } catch (const std::exception& e) { erase_what = e.what(); }
+    EXPECT_NO_THROW(store.purgeExpired(kNow));   // an unreadable subject does not stop the purge
+    ::chmod(subject_dir.c_str(), 0700);
+
+    for (const std::string* what : {&export_what, &erase_what}) {
+        EXPECT_FALSE(what->empty());
+        EXPECT_EQ(what->find(kAlice), std::string::npos) << *what;
+        EXPECT_EQ(what->find(config().dir), std::string::npos) << *what;
+    }
+    EXPECT_TRUE(store.exportSubject(kAlice).has_value());
+}

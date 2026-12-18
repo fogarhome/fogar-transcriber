@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <filesystem>
@@ -172,4 +173,26 @@ TEST_F(HandleUsageDataTest, HandlerLogsNeverContainSubjectOrTexts) {
     EXPECT_EQ(logs.find("alice_subject"), std::string::npos) << logs;
     EXPECT_EQ(logs.find("passwd"), std::string::npos) << logs;
     EXPECT_EQ(logs.find("hello"), std::string::npos) << logs;
+}
+
+TEST_F(HandleUsageDataTest, AnUnreadableSubjectDirectoryIsA500AndNeverReachesTheLogs) {
+    if (::geteuid() == 0) GTEST_SKIP() << "root reads any directory";
+    const fs::path subject_dir = dir_ / kAlice;
+    ASSERT_EQ(::chmod(subject_dir.c_str(), 0), 0);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    const auto get = call(http::verb::get, "/v1/data/" + kAlice);
+    const auto del = call(http::verb::delete_, "/v1/data/" + kAlice);
+    const std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    ::chmod(subject_dir.c_str(), 0700);   // before any assertion: TearDown must be able to delete it
+
+    ASSERT_TRUE(get.has_value());
+    EXPECT_EQ(get->result(), http::status::internal_server_error);
+    EXPECT_EQ(get->body().find("alice"), std::string::npos);
+    ASSERT_TRUE(del.has_value());
+    EXPECT_EQ(del->result(), http::status::internal_server_error);   // a failed erase is not a 404
+    EXPECT_NE(logs.find("Usage data export failed"), std::string::npos) << "capture did not see the logs";
+    EXPECT_EQ(logs.find("alice"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find(dir_.string()), std::string::npos) << logs;
+    EXPECT_TRUE(store_->exportSubject(kAlice).has_value());   // readable again, and nothing was lost
 }

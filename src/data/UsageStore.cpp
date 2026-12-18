@@ -46,6 +46,43 @@ int64_t timestampOf(const std::string& name) {
     return digits > 0 && digits < name.size() && name[digits] == '-' ? v : -1;
 }
 
+/// What a failed filesystem call may say: nothing. fs::filesystem_error::what() carries the path, and
+/// the path carries the subject; no message from this class may reach a log or a client with it.
+[[noreturn]] void ioError() { throw std::runtime_error("usage store: I/O error"); }
+
+/// Runs `f`, turning anything it throws into the fixed ioError message (a std::runtime_error of this
+/// class passes as it is: its text is fixed already).
+template <class F>
+auto guarded(F&& f) -> decltype(f()) {
+    try {
+        return f();
+    } catch (const fs::filesystem_error&) {
+        ioError();
+    } catch (const std::runtime_error&) {
+        throw;
+    } catch (const std::exception&) {
+        ioError();
+    }
+}
+
+/// The entries of `dir`. Iterates with error codes all the way: operator++ throws filesystem_error
+/// (path included) when it fails half-way. False = the directory could not be read.
+bool listDirectory(const fs::path& dir, std::vector<fs::directory_entry>& out) {
+    std::error_code ec;
+    fs::directory_iterator it(dir, ec);
+    const fs::directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) out.push_back(*it);
+    return !ec;
+}
+
+/// Size of a file as the accounting sees it; if it cannot be read, the largest record there may be
+/// (never 0, never a wrapped-around error value).
+uint64_t fileBytes(const fs::path& p) {
+    std::error_code ec;
+    const auto n = fs::file_size(p, ec);
+    return ec ? kMaxRecordFileBytes : static_cast<uint64_t>(n);
+}
+
 bool isRealDirectory(const fs::path& p) {
     std::error_code ec;
     const auto st = fs::symlink_status(p, ec);
@@ -119,18 +156,24 @@ UsageStore::UsageStore(Config config) : cfg_(std::move(config)) {
     rng_.seed((static_cast<uint64_t>(rd()) << 32) ^ rd());
 
     // Count what is there; a temp file is the leftover of a write that never finished.
-    for (const auto& subject_dir : fs::directory_iterator(cfg_.dir, ec)) {
-        if (!isRealDirectory(subject_dir.path()) || !isValidSubject(subject_dir.path().filename().string())) continue;
-        std::error_code ec2;
-        for (const auto& f : fs::directory_iterator(subject_dir.path(), ec2)) {
-            const std::string name = f.path().filename().string();
-            if (isTempName(name)) {
-                fs::remove(f.path(), ec2);
-            } else if (isRecordName(name) && isRegularFile(f.path())) {
-                total_bytes_ += accounted(f.file_size(ec2));
+    guarded([&] {
+        std::vector<fs::directory_entry> subjects;
+        if (!listDirectory(cfg_.dir, subjects)) ioError();
+        for (const auto& subject_dir : subjects) {
+            if (!isRealDirectory(subject_dir.path()) || !isValidSubject(subject_dir.path().filename().string())) continue;
+            std::vector<fs::directory_entry> entries;
+            if (!listDirectory(subject_dir.path(), entries)) ioError();
+            for (const auto& f : entries) {
+                const std::string name = f.path().filename().string();
+                std::error_code ec2;
+                if (isTempName(name)) {
+                    fs::remove(f.path(), ec2);
+                } else if (isRecordName(name) && isRegularFile(f.path())) {
+                    total_bytes_ += accounted(fileBytes(f.path()));
+                }
             }
         }
-    }
+    });
 }
 
 UsageStore::~UsageStore() {
@@ -145,7 +188,11 @@ UsageStore::~UsageStore() {
 void UsageStore::startPurgeTimer() {
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
-    purgeExpired(now_ms);
+    try {
+        purgeExpired(now_ms);
+    } catch (const std::exception&) {
+        Log::error("Usage store purge failed");   // the timer retries
+    }
     purge_thread_ = std::thread([this] { purgeLoop(); });
 }
 
@@ -201,79 +248,95 @@ UsageStore::AppendResult UsageStore::append(const Record& r) {
 
 std::optional<json> UsageStore::exportSubject(const std::string& subject) {
     if (!isValidSubject(subject)) return std::nullopt;
-    std::lock_guard<std::mutex> lock(mutex_);
-    const fs::path dir = fs::path(cfg_.dir) / subject;
-    if (!isRealDirectory(dir)) return std::nullopt;
+    return guarded([&]() -> std::optional<json> {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const fs::path dir = fs::path(cfg_.dir) / subject;
+        if (!isRealDirectory(dir)) return std::nullopt;
 
-    std::vector<fs::path> files;
-    std::error_code ec;
-    for (const auto& f : fs::directory_iterator(dir, ec)) {
-        if (isRecordName(f.path().filename().string()) && isRegularFile(f.path())) files.push_back(f.path());
-    }
-    std::sort(files.begin(), files.end());   // the name starts with the timestamp
+        std::vector<fs::directory_entry> entries;
+        if (!listDirectory(dir, entries)) ioError();
+        std::vector<fs::path> files;
+        for (const auto& f : entries) {
+            if (isRecordName(f.path().filename().string()) && isRegularFile(f.path())) files.push_back(f.path());
+        }
+        std::sort(files.begin(), files.end());   // the name starts with the timestamp
 
-    json records = json::array();
-    for (const auto& path : files) {
-        if (fs::file_size(path, ec) > kMaxRecordFileBytes) continue;
-        std::ifstream in(path, std::ios::binary);
-        const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        json rec = json::parse(content, nullptr, /*allow_exceptions=*/false);
-        if (rec.is_object()) records.push_back(std::move(rec));
-    }
-    if (records.empty()) return std::nullopt;
-    return json{{"subject", subject}, {"records", std::move(records)}};
+        json records = json::array();
+        for (const auto& path : files) {
+            if (fileBytes(path) >= kMaxRecordFileBytes) continue;
+            std::ifstream in(path, std::ios::binary);
+            const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            json rec = json::parse(content, nullptr, /*allow_exceptions=*/false);
+            if (rec.is_object()) records.push_back(std::move(rec));
+        }
+        if (records.empty()) return std::nullopt;
+        return json{{"subject", subject}, {"records", std::move(records)}};
+    });
 }
 
 size_t UsageStore::eraseSubject(const std::string& subject) {
     if (!isValidSubject(subject)) return 0;
-    std::lock_guard<std::mutex> lock(mutex_);
-    const fs::path dir = fs::path(cfg_.dir) / subject;
-    if (!isRealDirectory(dir)) return 0;
+    return guarded([&]() -> size_t {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const fs::path dir = fs::path(cfg_.dir) / subject;
+        if (!isRealDirectory(dir)) return 0;
 
-    size_t removed = 0;
-    uint64_t bytes = 0;
-    std::error_code ec;
-    for (const auto& f : fs::directory_iterator(dir, ec)) {
-        if (isRecordName(f.path().filename().string()) && isRegularFile(f.path())) {
-            ++removed;
-            bytes += accounted(f.file_size(ec));
+        std::vector<fs::directory_entry> entries;
+        if (!listDirectory(dir, entries)) ioError();   // a failed erase must never look like "nothing stored"
+        size_t removed = 0;
+        uint64_t bytes = 0;
+        for (const auto& f : entries) {
+            if (isRecordName(f.path().filename().string()) && isRegularFile(f.path())) {
+                ++removed;
+                bytes += accounted(fileBytes(f.path()));
+            }
         }
-    }
-    fs::remove_all(dir, ec);   // does not follow symlinks
-    // A failed erase must never look like "nothing stored": the caller answers an error.
-    if (ec) throw std::runtime_error("usage store: could not delete the subject's records");
-    total_bytes_ -= std::min(total_bytes_, bytes);
-    return removed;
+        std::error_code ec;
+        fs::remove_all(dir, ec);   // does not follow symlinks
+        if (ec) ioError();
+        total_bytes_ -= std::min(total_bytes_, bytes);
+        return removed;
+    });
 }
 
 size_t UsageStore::purgeExpired(int64_t now_ms) {
     if (cfg_.retention_days <= 0) return 0;
     const int64_t cutoff = now_ms - static_cast<int64_t>(cfg_.retention_days) * kDayMs;
-    std::lock_guard<std::mutex> lock(mutex_);
+    return guarded([&]() -> size_t {
+        std::lock_guard<std::mutex> lock(mutex_);
 
-    size_t removed = 0;
-    std::error_code ec;
-    for (const auto& subject_dir : fs::directory_iterator(cfg_.dir, ec)) {
-        if (!isRealDirectory(subject_dir.path()) || !isValidSubject(subject_dir.path().filename().string())) continue;
-        std::error_code ec2;
-        for (const auto& f : fs::directory_iterator(subject_dir.path(), ec2)) {
-            const std::string name = f.path().filename().string();
-            if (isTempName(name)) {            // appends hold the mutex: this one is an orphan
-                fs::remove(f.path(), ec2);
-            } else if (isRecordName(name) && isRegularFile(f.path())) {
-                const int64_t ts = timestampOf(name);
-                if (ts < 0 || ts >= cutoff) continue;
-                const uint64_t size = accounted(f.file_size(ec2));
-                if (fs::remove(f.path(), ec2)) {
-                    total_bytes_ -= std::min(total_bytes_, size);
-                    ++removed;
+        size_t removed = 0;
+        bool unreadable = false;
+        std::vector<fs::directory_entry> subjects;
+        if (!listDirectory(cfg_.dir, subjects)) ioError();
+        for (const auto& subject_dir : subjects) {
+            if (!isRealDirectory(subject_dir.path()) || !isValidSubject(subject_dir.path().filename().string())) continue;
+            std::vector<fs::directory_entry> entries;
+            if (!listDirectory(subject_dir.path(), entries)) {   // keep purging the others
+                unreadable = true;
+                continue;
+            }
+            std::error_code ec;
+            for (const auto& f : entries) {
+                const std::string name = f.path().filename().string();
+                if (isTempName(name)) {            // appends hold the mutex: this one is an orphan
+                    fs::remove(f.path(), ec);
+                } else if (isRecordName(name) && isRegularFile(f.path())) {
+                    const int64_t ts = timestampOf(name);
+                    if (ts < 0 || ts >= cutoff) continue;
+                    const uint64_t size = accounted(fileBytes(f.path()));
+                    if (fs::remove(f.path(), ec)) {
+                        total_bytes_ -= std::min(total_bytes_, size);
+                        ++removed;
+                    }
                 }
             }
+            if (fs::is_empty(subject_dir.path(), ec)) fs::remove(subject_dir.path(), ec);
         }
-        if (fs::is_empty(subject_dir.path(), ec2)) fs::remove(subject_dir.path(), ec2);
-    }
-    if (removed > 0) Log::info("Usage store: purged " + std::to_string(removed) + " expired record(s)");
-    return removed;
+        if (removed > 0) Log::info("Usage store: purged " + std::to_string(removed) + " expired record(s)");
+        if (unreadable) Log::error("Usage store: a subject's directory could not be read during the purge");
+        return removed;
+    });
 }
 
 uint64_t UsageStore::totalBytes() const {

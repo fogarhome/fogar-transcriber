@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "data/UsageStore.h"
@@ -18,7 +19,7 @@
  * - Same Bearer token as the rest of the API, and the token is required: with auth off the
  *   routes answer 403 (the server does not start with the store and no token, so this is a
  *   second lock). Auth is checked before anything about the subject.
- * - GET: 200 {"subject", "records": [...]}, or 404 if nothing is stored.
+ * - GET: 200 {"subject", "records": [...]}, 404 if nothing is stored, 500 if it cannot be read.
  * - DELETE: 204, or 404 if nothing was stored (so a repeat is a 404, never an error).
  * - A subject that is not 16-128 characters of A-Za-z0-9_- is a 400, and never touches the disk.
  *
@@ -50,7 +51,14 @@ inline void handle(const http::request<http::string_body>& req, SendFn send, con
     }
 
     if (req.method() == http::verb::get) {
-        const auto data = store.exportSubject(subject);
+        std::optional<nlohmann::json> data;
+        try {
+            data = store.exportSubject(subject);
+        } catch (const std::exception&) {   // the message is fixed: never the path, which holds the subject
+            Log::error("Usage data export failed");
+            send(HandleCandidates::error(http::status::internal_server_error, "The data could not be read", v));
+            return;
+        }
         if (!data) {
             send(HandleCandidates::error(http::status::not_found, "No data for this subject", v));
             return;
@@ -63,7 +71,7 @@ inline void handle(const http::request<http::string_body>& req, SendFn send, con
         size_t removed = 0;
         try {
             removed = store.eraseSubject(subject);
-        } catch (const std::exception&) {
+        } catch (const std::exception&) {   // fixed message, see above
             Log::error("Usage data erase failed");
             send(HandleCandidates::error(http::status::internal_server_error, "The data could not be deleted", v));
             return;
