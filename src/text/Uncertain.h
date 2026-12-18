@@ -68,7 +68,8 @@ inline std::string phoneticKey(const std::string& word) {
     return out;
 }
 
-// Letters and digits only: a lone dash or symbol is no word to flag.
+// Letters and digits only: a lone ASCII dash or symbol is no word to flag. shortcut: non-ASCII
+// punctuation ("¿", "—") passes as a letter here (isWordByte); see groupWords.
 inline bool hasWordChar(const std::string& s) {
     return std::any_of(s.begin(), s.end(), [](char c) { return isWordByte(c); });
 }
@@ -135,6 +136,9 @@ inline size_t codePoints(const std::string& s, size_t from, size_t to) {
 /// Groups tokens into words: a word runs up to the next token that starts with a space, and its
 /// probability is the lowest among its tokens that hold a letter or a digit (a doubtful comma must not
 /// flag the word before it; a word with no such token keeps 1). Pure; the caller skips special tokens.
+// shortcut: a token with any non-ASCII byte counts as holding a letter (isWordByte), so non-ASCII
+// punctuation ("¿", "—", "€") can lower a word's probability or make a lone symbol a word. E3 used the
+// same rule, so the threshold matches it; revisit both together when E3 is repeated with real dictations.
 inline std::vector<WordProb> groupWords(const std::vector<TokenProb>& tokens) {
     std::vector<WordProb> words;
     for (const auto& t : tokens) {
