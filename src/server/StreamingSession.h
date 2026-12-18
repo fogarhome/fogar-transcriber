@@ -371,6 +371,7 @@ private:
             Log::info("Final (utterance=" + std::to_string(f.utterance) + ", len=" +
                       std::to_string(f.text.size()) + ", raw_len=" + std::to_string(f.raw_text.size()) +
                       ", edits=" + std::to_string(f.edits.size()) +
+                      ", uncertain=" + std::to_string(f.uncertain.size()) +
                       (f.reason.empty() ? "" : ", reason=" + f.reason) + ")",
                       session_id_);
             json msg = {{"type", "final"}, {"utterance", f.utterance}, {"text", f.text},
@@ -382,6 +383,7 @@ private:
                 msg["edits"] = std::move(edits);
             }
             if (!f.applied_replacements.empty()) msg["applied_replacements"] = f.applied_replacements;
+            if (!f.uncertain.empty()) msg["uncertain"] = uncertainJson(f.uncertain);
             sendMessage(msg);
         };
         cb.onBusy = [this](bool busy) {

@@ -36,6 +36,9 @@
  *   "decode_error" (Whisper failed on a chunk) or the reason the caller gave
  *   to markAudioLost ("buffer_full", "queue_full") when audio was lost.
  *
+ * With uncertain_threshold > 0 the final also lists the words Whisper was unsure of (`uncertain`,
+ * offsets in the final's text). It only marks: text, segments and partials are the same with it off.
+ *
  * Partials never delay a chunk of their own session (they run only with the
  * queue empty) and never take the last free inference slot (another session's
  * chunk may need it). A chunk that closes during a partial still waits for that
@@ -62,6 +65,7 @@ public:
         std::vector<std::string> vocabulary;                   // client terms, for the rules (personal data)
         std::shared_ptr<text::TextRefiner> refiner;            // optional LLM pass; null = rules only
         std::chrono::milliseconds refiner_timeout{800};        // past it the final keeps the rules' text
+        double uncertain_threshold = 0.0;                      // layer 5: flag words with p below it (0 = off)
         std::function<void()> before_text_rules;               // tests only: runs just before the text rules (may throw)
     };
 
@@ -76,6 +80,7 @@ public:
         bool complete = true;
         std::string reason;    // "" (commit), "endpointing", "silence_timeout", "gpu_timeout", "decode_error", "buffer_full", "queue_full"
         std::vector<std::string> applied_replacements;   // ids of the rules that changed `raw_text`
+        std::vector<text::UncertainWord> uncertain;      // doubtful words of `text` (layer 5); `text` is never changed by it
     };
 
     struct Callbacks {
@@ -151,6 +156,7 @@ private:
 
     // Worker-only state.
     std::string utterance_text_;
+    std::vector<text::WordProb> utterance_words_;   // only kept with uncertain_threshold > 0
     int utterance_index_ = 0;           // segments sent in the current utterance
     bool gpu_timeout_ = false;
     bool decode_error_ = false;

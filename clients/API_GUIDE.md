@@ -218,6 +218,13 @@ A guess for the **open chunk only**, not for the whole utterance. The next `part
  "edits": [{"kind": "self_correction"}], "complete": true}
 ```
 
+With a session `vocabulary` of `["Kubernetes"]`, a word Whisper was unsure of and that sounds like a term of it:
+
+```json
+{"type": "final", "utterance": 2, "text": "Despliega cubernetes en el clúster.", "raw_text": " Despliega cubernetes en el clúster.",
+ "uncertain": [{"start": 10, "end": 20, "p": 0.41, "suggestion": "Kubernetes"}], "complete": true}
+```
+
 | Field | Type | Description |
 |---|---|---|
 | `text` | string | The utterance's text, for the user. In `clean` mode (default) it is `raw_text` after the text rules; in `literal` mode it equals `raw_text`. **It may differ from the segments:** segments are confirmed text and are never rewritten, so a correction ("el lunes, no, el miércoles"), a filler or a number written out can only change the `final`. A client that shows segments live should replace them with `final.text` when the utterance ends. **In `clean` mode `text` is trimmed** (no leading or trailing space; the segments and `raw_text` keep Whisper's leading space), so a client that joins several finals must add its own space between them |
@@ -225,6 +232,7 @@ A guess for the **open chunk only**, not for the whole utterance. The next `part
 | `edits` | object[] | One `{"kind": "..."}` per change the text rules made, in order; `kind` is `self_correction`, `list`, `number`, `file`, `version`, `filler` or `punctuation`. Never any user text (privacy). Lists the rule edits only, not whitespace trimming or normalisation. Absent when nothing changed |
 | `complete` | bool | `false` when audio was lost (see `reason`) |
 | `reason` | string | Why the utterance ended or failed. Absent for a client `commit` |
+| `uncertain` | object[] | Words Whisper was unsure of, as `{"start", "end", "p", "suggestion"?}`, in order. Absent when there are none or the operator turned it off (`UNCERTAIN_P_THRESHOLD=0`). **`start`/`end` are offsets in `text`, counted in Unicode code points** (not bytes; for text without emoji they equal JavaScript's UTF-16 indices), `end` exclusive, covering the word without its surrounding punctuation (Python: `text[start:end]`). `p` is Whisper's lowest token probability for the word (0-1, rounded to 3 decimals): the lower, the less sure. `suggestion`, when present, is a term of the session `vocabulary` that sounds like the word (a rough Spanish phonetic match, single-word terms only); it is a hint for the UI, never applied. **This field only marks: it never changes `text`, `raw_text` or the segments.** A flag is kept only if the word reaches `text` unchanged: a word that the text rules, the replacements or the optional LLM pass rewrote, merged or removed loses its flag, so a corrected passage has none. In `literal` mode the flags are still reported, over the (replaced) raw text. Never on `segment` or `partial`. The default threshold comes from the E3 measurement (README, "Doubtful words"). **Do not show the marks by default** until the threshold is measured on real dictations: on real voice about 4 of 5 flags are not errors |
 | `applied_replacements` | string[] | Ids of the `replacements` that changed `raw_text` (the replacements run on the raw text, before the text rules; a match that wrote the same text does not count), each once. Absent when none applied. A client can send them back with the user's edits to detect a rule the user undid |
 
 `reason` values:
@@ -339,7 +347,7 @@ Transfer-Encoding: chunked                      (a Content-Length body works too
 
 Any other parameter is an error.
 
-**Response `200`:** `{"text": "...", "raw_text": "...", "edits"?: [{"kind"}], "segments": [{"start_ms", "end_ms", "text"}], "complete": true, "reason"?: "..."}`, with the same `text` / `raw_text` / `edits` / `reason` / `complete` contract as the WebSocket `final` (`text` may differ from the segments; `raw_text` is always there). The server closes the connection after answering. There are no partials, `busy` or `flow_control`: the client cannot read while it uploads, so back-pressure is TCP (the server stops reading while its decode queue is long).
+**Response `200`:** `{"text": "...", "raw_text": "...", "edits"?: [{"kind"}], "uncertain"?: [{"start", "end", "p", "suggestion"?}], "segments": [{"start_ms", "end_ms", "text"}], "complete": true, "reason"?: "..."}`, with the same `text` / `raw_text` / `edits` / `uncertain` / `reason` / `complete` contract as the WebSocket `final` (`text` may differ from the segments; `raw_text` is always there). The server closes the connection after answering. There are no partials, `busy` or `flow_control`: the client cannot read while it uploads, so back-pressure is TCP (the server stops reading while its decode queue is long).
 
 | Status | When |
 |---|---|

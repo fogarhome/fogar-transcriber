@@ -21,6 +21,7 @@ add_executable(unit_tests
     unit/test_text_rules.cpp
     unit/test_text_pipeline.cpp
     unit/test_text_refiner.cpp
+    unit/test_uncertain.cpp
     unit/test_candidates.cpp
     unit/test_whisper_log.cpp
     unit/test_session_handler.cpp
