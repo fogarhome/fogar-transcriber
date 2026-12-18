@@ -496,7 +496,11 @@ int main(int argc, char* argv[]) {
                 Log::error(std::string("Usage data store unavailable: ") + e.what());
                 return 1;
             }
-            usage_store->startPurgeTimer();
+            try {
+                usage_store->startPurgeTimer();
+            } catch (const std::exception&) {   // e.g. no thread: the store still works, only the hourly purge is missing
+                Log::error("Usage store purge timer could not start; expired records are purged at the next start");
+            }
             Log::info("Usage data: stored with consent (retention " + std::to_string(config.usage_data_retention_days) +
                       " days, max " + std::to_string(config.usage_data_max_bytes) + " bytes, dir " + config.usage_data_dir + ")");
         }
