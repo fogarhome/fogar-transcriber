@@ -82,15 +82,10 @@ TEST(UsageStoreSubject, AcceptsOpaqueIdsOnly) {
     EXPECT_FALSE(UsageStore::isValidSubject("aaaaaaaaaaaaaaañ"));
 }
 
-TEST(UsageStoreSubject, StoreNeedsAuthentication) {
+TEST(UsageStoreSubject, OffMeansNothingToCheck) {
     UsageStore::Config off;
-    EXPECT_EQ(UsageStore::startupError(off, false), "");   // off: nothing to check
-    UsageStore::Config on;
-    on.dir = "/tmp/x";
-    EXPECT_NE(UsageStore::startupError(on, false), "");
-    EXPECT_EQ(UsageStore::startupError(on, true), "");
-    on.retention_days = -1;
-    EXPECT_NE(UsageStore::startupError(on, true), "");
+    off.retention_days = -1;
+    EXPECT_EQ(UsageStore::startupError(off), "");
 }
 
 TEST_F(UsageStoreTest, StoresOneRecordPerAppendWithoutAudioAndExportsIt) {
@@ -329,15 +324,15 @@ TEST(UsageStoreSubject, AbsurdLimitsAreRefusedAtStartup) {
     c.dir = "/tmp/x";
     for (int days : {-1, 36501}) {
         c.retention_days = days;
-        EXPECT_NE(UsageStore::startupError(c, true), "") << days;
+        EXPECT_NE(UsageStore::startupError(c), "") << days;
     }
     c.retention_days = 90;
     for (uint64_t bytes : {uint64_t(1), uint64_t(4095), uint64_t(1) << 51, ~uint64_t(0), static_cast<uint64_t>(-5)}) {
         c.max_bytes = bytes;   // the last two are what "-1" and "-5" become when parsed as unsigned
-        EXPECT_NE(UsageStore::startupError(c, true), "") << bytes;
+        EXPECT_NE(UsageStore::startupError(c), "") << bytes;
     }
     for (uint64_t bytes : {uint64_t(0), uint64_t(4096), uint64_t(1) << 30, uint64_t(1) << 50}) {
         c.max_bytes = bytes;
-        EXPECT_EQ(UsageStore::startupError(c, true), "") << bytes;
+        EXPECT_EQ(UsageStore::startupError(c), "") << bytes;
     }
 }

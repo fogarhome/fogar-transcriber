@@ -130,12 +130,8 @@ bool UsageStore::isValidSubject(const std::string& subject) {
 }
 
 // static
-std::string UsageStore::startupError(const Config& config, bool auth_enabled) {
+std::string UsageStore::startupError(const Config& config) {
     if (config.dir.empty()) return "";
-    if (!auth_enabled) {
-        return "USAGE_DATA_DIR needs AUTH_TOKEN: the data endpoints would export and delete users' "
-               "texts for anyone who reaches the port.";
-    }
     if (config.retention_days < 0 || config.retention_days > 36500) {
         return "Invalid USAGE_DATA_RETENTION_DAYS: must be 0 (keep forever) to 36500";
     }

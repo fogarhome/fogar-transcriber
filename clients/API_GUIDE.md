@@ -392,7 +392,7 @@ Errors: `401` (token), `400` (not a JSON object, wrong types, too many `applied`
 
 ## Usage data (opt-in): GET and DELETE /v1/data/{subject}
 
-Off unless the operator sets `USAGE_DATA_DIR` (a directory on its own volume). The server then **refuses to start without `AUTH_TOKEN`**. Meant for the gateway; the transcriber holds no identity of its own.
+Off unless the operator sets `USAGE_DATA_DIR` (a directory on its own volume). The server then **refuses to start without `USAGE_DATA_TOKEN`** (32+ characters, different from `AUTH_TOKEN`, environment only). Meant for the gateway; the transcriber holds no identity of its own.
 
 **What is stored**, only for sessions whose `start` has `data_consent: true` **and** a valid `subject`: one record per `final` that has text, **never audio**:
 
@@ -405,7 +405,7 @@ Off unless the operator sets `USAGE_DATA_DIR` (a directory on its own volume). T
 
 **Operator settings:** `USAGE_DATA_DIR` (empty = off), `USAGE_DATA_RETENTION_DAYS` (default 90, `0` = keep forever; purged at startup and every hour), `USAGE_DATA_MAX_BYTES` (default 1 GiB, `0` = unlimited; counted in 4 KiB blocks per record, as on disk; once reached, new records are dropped and counted in `transcription_rejected_total{reason="usage_store_full"}`, with no subject). Files are mode 0600 in directories 0700, written atomically, one directory per subject.
 
-**Endpoints** (same `Authorization: Bearer <token>`; the token is required, with auth off they answer `403`; it is checked before the subject):
+**Endpoints** (`Authorization: Bearer <USAGE_DATA_TOKEN>`; the clients' `AUTH_TOKEN` does **not** open them, so a leaked dictation token cannot read or erase anybody's texts; without a configured token they answer `403`; the token is checked before the subject):
 
 | Request | Answer |
 |---|---|

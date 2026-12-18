@@ -16,9 +16,10 @@
  * access and of erasure over the texts stored with the user's consent (data/UsageStore.h). They
  * are for the gateway, which maps its users to subjects; there is no other way in.
  *
- * - Same Bearer token as the rest of the API, and the token is required: with auth off the
- *   routes answer 403 (the server does not start with the store and no token, so this is a
- *   second lock). Auth is checked before anything about the subject.
+ * - Their own Bearer token, USAGE_DATA_TOKEN: AUTH_TOKEN (the one clients dictate with) does not
+ *   open them, so a leaked client token cannot read or erase anybody's texts. Without a configured
+ *   token the routes answer 403 (the server does not start in that case: a second lock). The token
+ *   is checked before anything about the subject.
  * - GET: 200 {"subject", "records": [...]}, 404 if nothing is stored, 500 if it cannot be read.
  * - DELETE: 204, or 404 if nothing was stored (so a repeat is a 404, never an error).
  * - A subject that is not 16-128 characters of A-Za-z0-9_- is a 400, and never touches the disk.
@@ -29,15 +30,38 @@ namespace HandleUsageData {
 
 constexpr const char* kPrefix = "/v1/data/";
 
-inline void handle(const http::request<http::string_body>& req, SendFn send, const ServerConfig&,
-                   const std::shared_ptr<AuthManager>& auth, UsageStore& store) {
+/// The store's settings as the operator gave them.
+inline UsageStore::Config storeConfig(const ServerConfig& cfg) {
+    UsageStore::Config c;
+    c.dir = cfg.usage_data_dir;
+    c.retention_days = cfg.usage_data_retention_days;
+    c.max_bytes = cfg.usage_data_max_bytes;
+    return c;
+}
+
+/// Why the usage store cannot run with this configuration, or "" if it can (or is off). The token
+/// protects the export and erase of every user's texts: required, long, and not the clients' token.
+inline std::string startupError(const ServerConfig& cfg) {
+    if (cfg.usage_data_dir.empty()) return "";
+    if (cfg.usage_data_token.size() < AuthManager::kMinTokenLength) {
+        return "USAGE_DATA_DIR needs USAGE_DATA_TOKEN of at least " + std::to_string(AuthManager::kMinTokenLength) +
+               " characters (openssl rand -hex 32): it guards the export and erasure of users' texts.";
+    }
+    if (AuthManager::constantTimeEqual(cfg.usage_data_token, cfg.auth_token)) {
+        return "USAGE_DATA_TOKEN must differ from AUTH_TOKEN: the clients' token must not open the data endpoints.";
+    }
+    return UsageStore::startupError(storeConfig(cfg));
+}
+
+inline void handle(const http::request<http::string_body>& req, SendFn send, const ServerConfig& cfg,
+                   const std::shared_ptr<AuthManager>&, UsageStore& store) {
     const unsigned v = req.version();
-    if (!auth || !auth->isAuthEnabled()) {
-        send(HandleCandidates::error(http::status::forbidden, "The data endpoints require authentication", v));
+    if (cfg.usage_data_token.empty()) {
+        send(HandleCandidates::error(http::status::forbidden, "The data endpoints are not configured", v));
         return;
     }
     const std::string token = AuthManager::bearerToken(std::string(req[http::field::authorization]));
-    if (!auth->validate(token)) {
+    if (!AuthManager::constantTimeEqual(token, cfg.usage_data_token)) {
         send(HandleCandidates::error(http::status::unauthorized, "Invalid or missing authorization token", v));
         return;
     }

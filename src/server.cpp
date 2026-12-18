@@ -22,6 +22,7 @@
 #include "server/SessionTracker.h"
 #include "server/Routes.h"
 #include "data/UsageStore.h"
+#include "server/handlers/HandleUsageData.h"
 #include "log/Log.h"
 #include "log/WhisperLog.h"
 
@@ -199,6 +200,9 @@ ServerConfig configFromEnv() {
     if (auto v = env("USAGE_DATA_DIR"); !v.empty())
         cfg.usage_data_dir = v;
 
+    if (auto v = env("USAGE_DATA_TOKEN"); !v.empty())
+        cfg.usage_data_token = v;   // env only: an argument would show in ps
+
     if (auto v = env("USAGE_DATA_RETENTION_DAYS"); !v.empty())
         cfg.usage_data_retention_days = std::stoi(v);
 
@@ -257,7 +261,7 @@ void printUsage(const char* binary) {
     std::cout << "  ENABLE_HTTP_API (default false), ENABLE_METRICS (default true)" << std::endl;
     std::cout << "  ENABLE_VOCABULARY_API (default false), COMMON_WORDS_PATH" << std::endl;
     std::cout << "  TEXT_LLM_URL (default empty = off), TEXT_LLM_TIMEOUT_MS (default 800)" << std::endl;
-    std::cout << "  USAGE_DATA_DIR (default empty = off; needs AUTH_TOKEN), USAGE_DATA_RETENTION_DAYS (default 90, 0 = forever)," << std::endl;
+    std::cout << "  USAGE_DATA_DIR (default empty = off; needs USAGE_DATA_TOKEN), USAGE_DATA_RETENTION_DAYS (default 90, 0 = forever)," << std::endl;
     std::cout << "  USAGE_DATA_MAX_BYTES (default 1073741824, 0 = unlimited)" << std::endl;
     std::cout << "  LOG_LEVEL=debug (also print whisper.cpp/ggml INFO and DEBUG lines)" << std::endl;
     std::cout << "CLI arguments override environment variables." << std::endl;
@@ -425,11 +429,8 @@ int main(int argc, char* argv[]) {
             // Never log the URL: it may carry credentials.
             Log::warn("TEXT_LLM_URL is set but the LLM client is not implemented yet; ignored");
         }
-        UsageStore::Config usage_config;
-        usage_config.dir = config.usage_data_dir;
-        usage_config.retention_days = config.usage_data_retention_days;
-        usage_config.max_bytes = config.usage_data_max_bytes;
-        if (auto err = UsageStore::startupError(usage_config, !config.auth_token.empty()); !err.empty()) {
+        const UsageStore::Config usage_config = HandleUsageData::storeConfig(config);
+        if (auto err = HandleUsageData::startupError(config); !err.empty()) {
             Log::error(err);
             return 1;
         }

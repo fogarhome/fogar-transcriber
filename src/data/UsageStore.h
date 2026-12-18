@@ -62,9 +62,8 @@ public:
     /// 16-128 characters of A-Z a-z 0-9 _ - : an HMAC in base64url or hex fits.
     static bool isValidSubject(const std::string& subject);
 
-    /// Why the store cannot run with this configuration, or "" if it can. A store without
-    /// authentication would export and delete personal data for anyone who reaches the port.
-    static std::string startupError(const Config& config, bool auth_enabled);
+    /// Why the store cannot run with these settings, or "" if it can (or is off).
+    static std::string startupError(const Config& config);
 
     /// Creates the directory (0700), removes leftovers of an interrupted write and counts what is
     /// stored. Throws std::runtime_error if the directory is unusable: an operator who asked for

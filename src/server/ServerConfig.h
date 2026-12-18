@@ -63,8 +63,9 @@ struct ServerConfig {
     std::string common_words_path;        // one lowercase word per line; empty = no replacement candidates
 
     // Usage data (text pairs kept only with the user's consent, see data/UsageStore.h). Empty
-    // directory = off: nothing is stored and /v1/data/{subject} does not exist. Needs AUTH_TOKEN.
+    // directory = off: nothing is stored and /v1/data/{subject} does not exist. Needs USAGE_DATA_TOKEN.
     std::string usage_data_dir;
+    std::string usage_data_token;   // Bearer token of /v1/data/ only (32+ chars, not AUTH_TOKEN); never logged
     int usage_data_retention_days = usage_defaults::kRetentionDays;   // 0 = keep forever
     uint64_t usage_data_max_bytes = usage_defaults::kMaxBytes;        // 0 = unlimited
 

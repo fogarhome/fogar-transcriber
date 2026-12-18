@@ -18,7 +18,8 @@ using json = nlohmann::json;
 
 namespace {
 
-const std::string kToken = "0123456789abcdef0123456789abcdef-token";
+const std::string kToken = "0123456789abcdef0123456789abcdef-token";          // USAGE_DATA_TOKEN: the gateway's
+const std::string kClientToken = "fedcba9876543210fedcba9876543210-client";   // AUTH_TOKEN: what clients dictate with
 const std::string kAlice = "alice_subject_0123456789abcdef";
 const std::string kBob = "bob-subject-0123456789abcdefghij";
 
@@ -32,8 +33,9 @@ protected:
         c.dir = dir_.string();
         store_ = std::make_shared<UsageStore>(c);
         cfg_.usage_data_dir = c.dir;
-        cfg_.auth_token = kToken;
-        auth_ = std::make_shared<AuthManager>(kToken);
+        cfg_.usage_data_token = kToken;
+        cfg_.auth_token = kClientToken;
+        auth_ = std::make_shared<AuthManager>(kClientToken);
         router_ = buildRouter(cfg_, std::make_shared<ConnectionLimiter>(8, 2, 8), store_);
         put(kAlice, "hello raw", "hello");
         put(kBob, "other raw", "other");
@@ -92,14 +94,39 @@ TEST_F(HandleUsageDataTest, AuthIsCheckedBeforeTheSubject) {
     EXPECT_EQ(call(http::verb::get, "/v1/data/" + kBob + "x", "")->result(), http::status::unauthorized);
 }
 
-TEST_F(HandleUsageDataTest, WithoutAuthConfiguredTheEndpointsRefuse) {
-    http::request<http::string_body> req{http::verb::get, "/v1/data/" + kAlice, 11};
-    for (const auto& auth : {std::shared_ptr<AuthManager>(), std::make_shared<AuthManager>("")}) {
-        std::optional<http::status> got;
-        HandleUsageData::handle(req, [&](http::response<http::string_body> r) { got = r.result(); }, cfg_, auth, *store_);
-        EXPECT_EQ(got, http::status::forbidden);
+TEST_F(HandleUsageDataTest, TheClientsTokenDoesNotOpenTheDataEndpoints) {
+    for (auto verb : {http::verb::get, http::verb::delete_}) {
+        EXPECT_EQ(call(verb, "/v1/data/" + kAlice, kClientToken)->result(), http::status::unauthorized);
     }
     EXPECT_TRUE(store_->exportSubject(kAlice).has_value());
+}
+
+TEST_F(HandleUsageDataTest, WithoutAConfiguredTokenTheEndpointsRefuseEvenAnEmptyOne) {
+    cfg_.usage_data_token.clear();
+    for (const char* bearer : {"", "x"}) {
+        for (auto verb : {http::verb::get, http::verb::delete_}) {
+            EXPECT_EQ(call(verb, "/v1/data/" + kAlice, bearer)->result(), http::status::forbidden);
+        }
+    }
+    EXPECT_TRUE(store_->exportSubject(kAlice).has_value());
+}
+
+TEST(HandleUsageDataStartup, NeedsItsOwnLongTokenDifferentFromTheClientsOne) {
+    ServerConfig cfg;
+    EXPECT_EQ(HandleUsageData::startupError(cfg), "");   // store off: nothing to check
+    cfg.usage_data_dir = "/tmp/x";
+    cfg.auth_token = kClientToken;
+    EXPECT_NE(HandleUsageData::startupError(cfg), "");   // no token
+    cfg.usage_data_token = std::string(AuthManager::kMinTokenLength - 1, 'a');
+    EXPECT_NE(HandleUsageData::startupError(cfg), "");   // too short
+    cfg.usage_data_token = kClientToken;
+    EXPECT_NE(HandleUsageData::startupError(cfg), "");   // the same as AUTH_TOKEN
+    cfg.usage_data_token = kToken;
+    EXPECT_EQ(HandleUsageData::startupError(cfg), "");
+    cfg.auth_token.clear();                              // clients without a token: the data token still stands alone
+    EXPECT_EQ(HandleUsageData::startupError(cfg), "");
+    cfg.usage_data_max_bytes = 5;                        // and the store's own settings are checked too
+    EXPECT_NE(HandleUsageData::startupError(cfg), "");
 }
 
 TEST_F(HandleUsageDataTest, ExportReturnsTheSubjectsRecordsOnly) {
