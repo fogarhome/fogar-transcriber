@@ -1,5 +1,11 @@
 # Changelog
 
+## [5.3.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.2.0...v5.3.0) (2026-12-18)
+
+### Features
+
+* **text:** deterministic Spanish text pipeline for the final (X1-X3) ([#139](https://github.com/fogarhome/fogar-transcriber/issues/139)) ([c5cf16e](https://github.com/fogarhome/fogar-transcriber/commit/c5cf16ef343ab7a532f29e6abacea3701533429e))
+
 ## [5.2.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.1.4...v5.2.0) (2026-12-15)
 
 ### Features
