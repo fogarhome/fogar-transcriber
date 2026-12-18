@@ -1,5 +1,11 @@
 # Changelog
 
+## [5.4.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.3.0...v5.4.0) (2026-12-18)
+
+### Features
+
+* **text:** mark doubtful words in the final (X4, layer 5) ([#140](https://github.com/fogarhome/fogar-transcriber/issues/140)) ([3d0c635](https://github.com/fogarhome/fogar-transcriber/commit/3d0c63513c64d6a9a520bf73338b09855c39b98c))
+
 ## [5.3.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.2.0...v5.3.0) (2026-12-18)
 
 ### Features
