@@ -6,6 +6,7 @@
 #include "server/HttpRouter.h"
 
 class ConnectionLimiter;
+class UsageStore;
 
 namespace SessionHandler {
     // Request body cap when POST /v1/audio/transcriptions is off: no other route takes a body.
@@ -26,5 +27,6 @@ namespace SessionHandler {
                        const ServerConfig& config,
                        const std::shared_ptr<AuthManager>& auth_manager,
                        std::shared_ptr<boost::asio::ssl::context> ssl_ctx,
-                       const HttpRouter& router);
+                       const HttpRouter& router,
+                       const std::shared_ptr<UsageStore>& usage_store = nullptr);
 }

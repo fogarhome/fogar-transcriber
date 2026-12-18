@@ -5,6 +5,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <nlohmann/json.hpp>
 #include "server/StreamingSession.h"
+#include "data/UsageStore.h"
 #include "server/AuthManager.h"
 #include "server/ServerConfig.h"
 #include "server/SessionTracker.h"
@@ -21,6 +22,7 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <unistd.h>
 
 using namespace std::chrono_literals;
 
@@ -190,7 +192,7 @@ protected:
                     http::request<http::string_body> req;
                     http::read(s, buffer, req);
                     websocket::stream<tcp::socket> ws(std::move(s));
-                    auto session = std::make_shared<StreamingSession<websocket::stream<tcp::socket>>>(std::move(ws), cfg_, auth_);
+                    auto session = std::make_shared<StreamingSession<websocket::stream<tcp::socket>>>(std::move(ws), cfg_, auth_, usage_store_);
                     session->setTimingsForTesting(max_silence_ms_, chunk_slot_timeout_);
                     session->run(req);
                 } catch (...) {}
@@ -215,6 +217,7 @@ protected:
     int max_silence_ms_ = 60000;
     std::chrono::milliseconds chunk_slot_timeout_{10000};
     std::vector<float> jfk_;
+    std::shared_ptr<UsageStore> usage_store_;   // null = the store is off
 
 private:
     std::shared_ptr<AuthManager> auth_;
@@ -957,4 +960,221 @@ TEST(InitialPrompt, WithoutAStylePromptNothingChanges) {
     EXPECT_EQ(composeInitialPrompt("Srv.", "", "Cli.", "Glosario: a."), "Srv. Cli. Glosario: a.");
     EXPECT_EQ(composeInitialPrompt("", "", "", "Glosario: a."), "Glosario: a.");
     EXPECT_EQ(composeInitialPrompt("Srv.", "", "", ""), "Srv.");
+}
+
+// ── Usage data (X5): text pairs kept only with consent ──────────────────────
+
+namespace {
+const std::string kSubject = "zq7subject_0123456789ABCDEF-xyz";   // 31 chars, unmistakable in a log
+
+std::vector<std::filesystem::path> storedFiles(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> out;
+    if (!std::filesystem::exists(root)) return out;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(root)) {
+        if (e.is_regular_file()) out.push_back(e.path());
+    }
+    return out;
+}
+}  // namespace
+
+class UsageDataSessionTest : public StreamingSessionTest {
+protected:
+    void SetUp() override {
+        StreamingSessionTest::SetUp();
+        static int n = 0;
+        dir_ = std::filesystem::temp_directory_path() / ("x5-session-" + std::to_string(::getpid()) + "-" + std::to_string(n++));
+        std::filesystem::remove_all(dir_);
+    }
+    void TearDown() override {
+        StreamingSessionTest::TearDown();
+        usage_store_.reset();
+        std::filesystem::remove_all(dir_);
+    }
+    void openStore(uint64_t max_bytes = 1ull << 30) {
+        UsageStore::Config c;
+        c.dir = dir_.string();
+        c.max_bytes = max_bytes;
+        usage_store_ = std::make_shared<UsageStore>(c);
+    }
+    /// One utterance of jfk.wav, committed; returns the final.
+    json dictate(WsTestClient& client) {
+        client.sendAudio(jfk_);
+        client.sendJson({{"type", "commit"}});
+        return client.recvUntilFinals(1).back();
+    }
+    /// Waits for the worker thread to write the record that follows the final.
+    bool waitForRecords(size_t n) {
+        for (int i = 0; i < 50; ++i) {
+            if (storedFiles(dir_).size() >= n) return true;
+            std::this_thread::sleep_for(100ms);
+        }
+        return false;
+    }
+    std::filesystem::path dir_;
+};
+
+TEST_F(UsageDataSessionTest, ConsentAndSubjectStoreOneRecordPerFinalWithoutAudio) {
+    useRealModel();
+    openStore();
+    auto client = connect(startServer());
+    client.sendJson({{"type", "start"}, {"protocol", 2}, {"language", "en"}, {"partials", false},
+                     {"subject", kSubject}, {"data_consent", true}, {"vocabulary", {"Zorbalux"}}});
+    const auto ready = client.recvJson();
+    ASSERT_EQ(ready["type"], "ready") << ready.dump();
+    EXPECT_EQ(ready["config"]["data_collection"], true);
+    EXPECT_EQ(ready.dump().find(kSubject), std::string::npos);   // the subject is never echoed
+
+    const json f1 = dictate(client);
+    ASSERT_FALSE(f1["raw_text"].get<std::string>().empty());
+    const json f2 = dictate(client);
+    ASSERT_TRUE(waitForRecords(2));
+    std::this_thread::sleep_for(200ms);
+    EXPECT_EQ(storedFiles(dir_).size(), 2u);
+
+    const auto out = usage_store_->exportSubject(kSubject);
+    ASSERT_TRUE(out.has_value());
+    ASSERT_EQ((*out)["records"].size(), 2u);
+    const auto& r = (*out)["records"][0];
+    EXPECT_EQ(r["raw_text"], f1["raw_text"]);
+    EXPECT_EQ(r["text"], f1["text"]);
+    EXPECT_EQ(r["vocabulary_used"], 1);
+    EXPECT_EQ(r["subject"], kSubject);
+    EXPECT_GT(r["timestamp_ms"].get<int64_t>(), 1'700'000'000'000);
+    EXPECT_EQ(r["complete"], true);
+    EXPECT_TRUE(r["edits"].is_array());
+    for (const char* key : {"audio", "pcm", "wav", "samples", "vocabulary"}) EXPECT_FALSE(r.contains(key)) << key;
+    EXPECT_EQ((*out)["records"][1]["raw_text"], f2["raw_text"]);
+}
+
+TEST_F(UsageDataSessionTest, NothingIsStoredWithoutConsentSubjectOrStore) {
+    useRealModel();
+    openStore();
+    const auto port = startServer();
+    const std::vector<json> variants = {
+        {{"subject", kSubject}},                                   // no consent
+        {{"subject", kSubject}, {"data_consent", false}},          // consent refused
+        {{"data_consent", true}},                                  // consent but no subject
+    };
+    for (const auto& extra : variants) {
+        auto client = connect(port);
+        json start = {{"language", "en"}, {"partials", false}};
+        start.update(extra);
+        client.start(start);
+        dictate(client);
+    }
+    std::this_thread::sleep_for(500ms);
+    EXPECT_TRUE(storedFiles(dir_).empty());
+
+    // Store off: consent and subject alone do nothing, and ready says so.
+    usage_store_.reset();
+    auto client = connect(port);
+    client.sendJson({{"type", "start"}, {"protocol", 2}, {"language", "en"}, {"partials", false},
+                     {"subject", kSubject}, {"data_consent", true}});
+    const auto ready = client.recvJson();
+    ASSERT_EQ(ready["type"], "ready");
+    EXPECT_EQ(ready["config"]["data_collection"], false);
+    dictate(client);
+    std::this_thread::sleep_for(300ms);
+    EXPECT_TRUE(storedFiles(dir_).empty());
+}
+
+TEST_F(UsageDataSessionTest, ReadyEchoesFalseByDefault) {
+    openStore();
+    auto client = connect(startServer());
+    client.sendJson({{"type", "start"}, {"protocol", 2}, {"subject", kSubject}});
+    const auto ready = client.recvJson();
+    ASSERT_EQ(ready["type"], "ready") << ready.dump();
+    EXPECT_EQ(ready["config"]["data_collection"], false);
+}
+
+TEST_F(UsageDataSessionTest, InvalidSubjectOrConsentIsRejectedAndNothingIsCreated) {
+    openStore();
+    auto client = connect(startServer());
+    const std::vector<json> bad = {
+        {{"subject", "../../../../etc/passwd"}, {"data_consent", true}},
+        {{"subject", "../" + std::string(20, 'a')}, {"data_consent", true}},
+        {{"subject", std::string(20, 'a') + "/" + std::string(20, 'b')}},
+        {{"subject", "short"}},
+        {{"subject", ""}},
+        {{"subject", std::string(129, 'a')}},
+        {{"subject", std::string(15, 'a')}},
+        {{"subject", 12345678901234567LL}},
+        {{"subject", nullptr}},
+        {{"subject", {std::string(20, 'a')}}},
+        {{"subject", std::string(20, 'a') + "\n"}},
+        {{"subject", std::string(20, 'a') + ".json"}},
+        {{"subject", kSubject}, {"data_consent", "true"}},
+        {{"subject", kSubject}, {"data_consent", 1}},
+        {{"subject", kSubject}, {"data_consent", nullptr}},
+    };
+    for (const auto& extra : bad) {
+        json msg = {{"type", "start"}, {"protocol", 2}};
+        msg.update(extra);
+        client.sendJson(msg);
+        const auto reply = client.recvJson();
+        EXPECT_EQ(reply["code"], "INVALID_CONFIG") << extra.dump();
+    }
+    EXPECT_TRUE(storedFiles(dir_).empty());
+    EXPECT_FALSE(std::filesystem::exists(dir_.parent_path() / "etc"));
+    client.start({{"subject", std::string(16, 'a')}, {"data_consent", true}});   // the edge is valid
+}
+
+// C7: neither the subject, nor the texts, nor the vocabulary or the replacements reach the logs.
+TEST_F(UsageDataSessionTest, LogsNeverContainSubjectTextsVocabularyOrReplacements) {
+    useRealModel();
+    openStore();
+    const auto port = startServer();
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    json final_msg;
+    {
+        auto client = connect(port);
+        client.sendJson({{"type", "start"}, {"protocol", 2}, {"language", "en"}, {"partials", false},
+                         {"subject", kSubject}, {"data_consent", true},
+                         {"vocabulary", {"Zorbalux"}},
+                         {"replacements", {{{"id", "r1"}, {"from", "Americans"}, {"to", "Qwertyuiops"}}}}});
+        ASSERT_EQ(client.recvJson()["type"], "ready");
+        final_msg = dictate(client);
+        ASSERT_TRUE(waitForRecords(1));
+    }
+    std::this_thread::sleep_for(200ms);
+    // A rejected subject too: the error and the log must not echo it.
+    {
+        auto client = connect(port);
+        client.sendJson({{"type", "start"}, {"protocol", 2}, {"subject", "zq9bad/../subject-with-more-text"}});
+        EXPECT_EQ(client.recvJson()["code"], "INVALID_CONFIG");
+    }
+    const std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find("Final ("), std::string::npos) << "capture did not see the session logs";
+    EXPECT_NE(logs.find("data_collection=on"), std::string::npos);
+    EXPECT_EQ(logs.find(kSubject), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("zq7subject"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("zq9bad"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("Zorbalux"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find("Qwertyuiops"), std::string::npos) << logs;
+    ASSERT_FALSE(final_msg["raw_text"].get<std::string>().empty());
+    for (const char* word : {"fellow", "country", "Qwerty"}) {
+        if (final_msg["raw_text"].get<std::string>().find(word) != std::string::npos) {
+            EXPECT_EQ(logs.find(word), std::string::npos) << word << "\n" << logs;
+        }
+    }
+    EXPECT_EQ(logs.find(final_msg["raw_text"].get<std::string>().substr(0, 20)), std::string::npos) << logs;
+}
+
+TEST_F(UsageDataSessionTest, FullStoreDropsTheRecordAndCountsItWithoutTheSubject) {
+    useRealModel();
+    openStore(/*max_bytes=*/10);   // nothing fits
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false}, {"subject", kSubject}, {"data_consent", true}});
+    const std::string before = InferenceStats::instance().getMetrics();
+    dictate(client);
+    std::string metrics;
+    for (int i = 0; i < 50; ++i) {
+        metrics = InferenceStats::instance().getMetrics();
+        if (metrics != before && metrics.find("usage_store_full") != std::string::npos) break;
+        std::this_thread::sleep_for(100ms);
+    }
+    EXPECT_NE(metrics.find("transcription_rejected_total{reason=\"usage_store_full\"}"), std::string::npos) << metrics;
+    EXPECT_EQ(metrics.find(kSubject), std::string::npos);
+    EXPECT_TRUE(storedFiles(dir_).empty());
 }

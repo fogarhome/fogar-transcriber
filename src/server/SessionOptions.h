@@ -41,6 +41,8 @@ struct SessionOptions {
     std::string prompt;
     int endpoint_ms = 0;   // 0 = the client ends utterances
     std::string text_mode = "clean";   // "clean" | "literal": what the final's text goes through
+    std::string subject;               // the gateway's opaque pseudonym for the user (a valid UsageStore subject); never logged
+    bool data_consent = false;         // the user agreed to keep their text pairs (needs a subject and the store)
     std::vector<std::string> vocabulary;            // most important first; personal data, never logged
     std::vector<text::Replacement> replacements;    // personal data, never logged
 

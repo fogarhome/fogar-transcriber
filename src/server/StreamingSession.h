@@ -21,6 +21,7 @@
 #include "whisper/SpeechSegmenter.h"
 #include "whisper/TranscriptionPipeline.h"
 #include "whisper/InferenceStats.h"
+#include "data/UsageStore.h"
 #include "server/SessionTracker.h"
 #include "server/ServerConfig.h"
 #include "server/SessionOptions.h"
@@ -48,8 +49,10 @@ class StreamingSession : public std::enable_shared_from_this<StreamingSession<St
 public:
     static constexpr int kProtocol = 2;
 
-    StreamingSession(StreamType&& ws, const ServerConfig& config, std::shared_ptr<AuthManager> auth_manager)
-        : ws_(std::move(ws)), cfg_(config), auth_manager_(std::move(auth_manager)) {
+    StreamingSession(StreamType&& ws, const ServerConfig& config, std::shared_ptr<AuthManager> auth_manager,
+                     std::shared_ptr<UsageStore> usage_store = nullptr)
+        : ws_(std::move(ws)), cfg_(config), auth_manager_(std::move(auth_manager)),
+          usage_store_(std::move(usage_store)) {
         session_id_ = generateSessionId();
         Log::info("Session created", session_id_);
         SessionTracker::instance().add(this);
@@ -224,6 +227,17 @@ private:
             if (!msg["text_mode"].is_string()) return "'text_mode' must be \"clean\" or \"literal\"";
             opts.text_mode = msg["text_mode"];
         }
+        // Strict on purpose, with or without consent or a store: a malformed subject is a gateway bug.
+        if (msg.contains("subject")) {
+            if (!msg["subject"].is_string() || !UsageStore::isValidSubject(msg["subject"].get_ref<const std::string&>())) {
+                return "'subject' must be 16-128 characters of A-Z a-z 0-9 _ -";
+            }
+            opts.subject = msg["subject"];
+        }
+        if (msg.contains("data_consent")) {
+            if (!msg["data_consent"].is_boolean()) return "'data_consent' must be true or false";
+            opts.data_consent = msg["data_consent"];
+        }
         if (msg.contains("endpointing") && !msg["endpointing"].is_null()) {
             const json& e = msg["endpointing"];
             if (!e.is_object() || !e.contains("silence_ms") || !e["silence_ms"].is_number_integer()) {
@@ -319,12 +333,17 @@ private:
             return;
         }
 
+        // Records are kept only with consent and a subject and a store: all three, else nothing.
+        collect_ = opts.data_consent && !opts.subject.empty() && usage_store_ != nullptr;
+        if (collect_) subject_ = opts.subject;
+
         try {
             if (cfg_.vad_model_path.empty()) throw std::runtime_error("no VAD model configured (--vad-model)");
             whisper_context* ctx = ModelCache::instance().acquire(cfg_.model_path);
             model_acquired_ = true;
             auto pipeline = makePipeline(cfg_, ctx, opts, pipelineCallbacks(), max_silence_ms_, chunk_slot_timeout_,
                                          &vocabulary_used);
+            vocabulary_used_ = vocabulary_used;   // before any audio: the worker reads it at the first final
             {
                 std::lock_guard<std::mutex> lock(pipeline_mutex_);
                 pipeline_ = std::move(pipeline);
@@ -344,7 +363,8 @@ private:
                   ", endpointing_ms=" + std::to_string(opts.endpoint_ms) +
                   ", text_mode=" + opts.text_mode +   // validated: "clean" or "literal"
                   ", vocabulary=" + std::to_string(vocabulary_used) +
-                  ", replacements=" + std::to_string(opts.replacements.size()) + ")", session_id_);
+                  ", replacements=" + std::to_string(opts.replacements.size()) +
+                  ", data_collection=" + (collect_ ? "on" : "off") + ")", session_id_);
         json config = {{"language", opts.language},
                        {"sample_rate", 16000},
                        {"partials", opts.partials},
@@ -353,7 +373,9 @@ private:
                        {"endpointing", opts.endpoint_ms > 0 ? json{{"silence_ms", opts.endpoint_ms}} : json(nullptr)},
                        // Tell the client what was applied: an older server ignores unknown fields.
                        {"vocabulary_used", vocabulary_used},
-                       {"replacements_used", opts.replacements.size()}};
+                       {"replacements_used", opts.replacements.size()},
+                       // Whether this session's texts are being stored (never the subject itself).
+                       {"data_collection", collect_}};
         sendMessage({{"type", "ready"}, {"protocol", kProtocol}, {"session_id", session_id_}, {"config", config}});
     }
 
@@ -383,12 +405,35 @@ private:
             }
             if (!f.applied_replacements.empty()) msg["applied_replacements"] = f.applied_replacements;
             sendMessage(msg);
+            if (collect_ && !f.raw_text.empty()) storeUsage(f);
         };
         cb.onBusy = [this](bool busy) {
             if (busy) sendMessage({{"type", "status"}, {"state", "busy"}, {"reason", "gpu_saturated"}});
             else sendMessage({{"type", "status"}, {"state", "ok"}});
         };
         return cb;
+    }
+
+    /// One text pair into the usage store (consent given: see handleStart). Worker thread. Never
+    /// audio, never logged: a full store or an error only moves a counter.
+    void storeUsage(const TranscriptionPipeline::Final& f) {
+        UsageStore::Record r;
+        r.subject = subject_;
+        r.timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        r.raw_text = f.raw_text;
+        r.text = f.text;
+        r.edits = f.edits;
+        r.vocabulary_used = vocabulary_used_;
+        r.complete = f.complete;
+        switch (usage_store_->append(r)) {
+            case UsageStore::AppendResult::Stored: break;
+            case UsageStore::AppendResult::Full: InferenceStats::instance().addRejected("usage_store_full"); break;
+            case UsageStore::AppendResult::Error:
+                InferenceStats::instance().addRejected("usage_store_error");
+                Log::warn("Usage record not stored (write error)", session_id_);
+                break;
+        }
     }
 
     void handleBinaryMessage(const beast::flat_buffer& buffer) {
@@ -557,6 +602,12 @@ private:
     const ServerConfig cfg_;
     std::shared_ptr<AuthManager> auth_manager_;
     std::string session_id_;
+
+    // Usage data: set by handleStart before the pipeline exists, read by the worker thread.
+    std::shared_ptr<UsageStore> usage_store_;
+    bool collect_ = false;
+    std::string subject_;              // personal data: never logged
+    int vocabulary_used_ = 0;
 
     // The read thread writes pipeline_ once (start) and the watchdog reads it: guarded.
     std::mutex pipeline_mutex_;

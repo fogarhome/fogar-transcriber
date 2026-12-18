@@ -21,6 +21,7 @@
 #include "whisper/InferenceLimiter.h"
 #include "server/SessionTracker.h"
 #include "server/Routes.h"
+#include "data/UsageStore.h"
 #include "log/Log.h"
 #include "log/WhisperLog.h"
 
@@ -195,6 +196,15 @@ ServerConfig configFromEnv() {
     if (auto v = env("COMMON_WORDS_PATH"); !v.empty())
         cfg.common_words_path = v;
 
+    if (auto v = env("USAGE_DATA_DIR"); !v.empty())
+        cfg.usage_data_dir = v;
+
+    if (auto v = env("USAGE_DATA_RETENTION_DAYS"); !v.empty())
+        cfg.usage_data_retention_days = std::stoi(v);
+
+    if (auto v = env("USAGE_DATA_MAX_BYTES"); !v.empty())
+        cfg.usage_data_max_bytes = std::stoull(v);
+
     if (auto v = env("TEXT_LLM_URL"); !v.empty())
         cfg.text_llm_url = v;
 
@@ -225,7 +235,8 @@ void printUsage(const char* binary) {
               << " [--max-audio-duration-sec N]"
               << " [--enable-http-api] [--disable-metrics]"
               << " [--enable-vocabulary-api] [--common-words PATH]"
-              << " [--text-llm-url URL] [--text-llm-timeout-ms N]" << std::endl;
+              << " [--text-llm-url URL] [--text-llm-timeout-ms N]"
+              << " [--usage-data-dir PATH] [--usage-data-retention-days N] [--usage-data-max-bytes N]" << std::endl;
     std::cout << "  --vad-model PATH           VAD (Silero) model file (default: third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin)\n"
               << "  --vad-threshold F          VAD speech probability threshold (default: 0.5)\n"
               << "  --vad-min-speech-ms N      min speech segment duration (default: 250)\n"
@@ -246,6 +257,8 @@ void printUsage(const char* binary) {
     std::cout << "  ENABLE_HTTP_API (default false), ENABLE_METRICS (default true)" << std::endl;
     std::cout << "  ENABLE_VOCABULARY_API (default false), COMMON_WORDS_PATH" << std::endl;
     std::cout << "  TEXT_LLM_URL (default empty = off), TEXT_LLM_TIMEOUT_MS (default 800)" << std::endl;
+    std::cout << "  USAGE_DATA_DIR (default empty = off; needs AUTH_TOKEN), USAGE_DATA_RETENTION_DAYS (default 90, 0 = forever)," << std::endl;
+    std::cout << "  USAGE_DATA_MAX_BYTES (default 1073741824, 0 = unlimited)" << std::endl;
     std::cout << "  LOG_LEVEL=debug (also print whisper.cpp/ggml INFO and DEBUG lines)" << std::endl;
     std::cout << "CLI arguments override environment variables." << std::endl;
 }
@@ -357,6 +370,12 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.enable_vocabulary_api = true;
         } else if (arg == "--common-words" && i + 1 < argc) {
             config.common_words_path = argv[++i];
+        } else if (arg == "--usage-data-dir" && i + 1 < argc) {
+            config.usage_data_dir = argv[++i];
+        } else if (arg == "--usage-data-retention-days" && i + 1 < argc) {
+            config.usage_data_retention_days = std::stoi(argv[++i]);
+        } else if (arg == "--usage-data-max-bytes" && i + 1 < argc) {
+            config.usage_data_max_bytes = std::stoull(argv[++i]);
         } else if (arg == "--text-llm-url" && i + 1 < argc) {
             config.text_llm_url = argv[++i];
         } else if (arg == "--text-llm-timeout-ms" && i + 1 < argc) {
@@ -405,6 +424,14 @@ int main(int argc, char* argv[]) {
         if (!config.text_llm_url.empty()) {
             // Never log the URL: it may carry credentials.
             Log::warn("TEXT_LLM_URL is set but the LLM client is not implemented yet; ignored");
+        }
+        UsageStore::Config usage_config;
+        usage_config.dir = config.usage_data_dir;
+        usage_config.retention_days = config.usage_data_retention_days;
+        usage_config.max_bytes = config.usage_data_max_bytes;
+        if (auto err = UsageStore::startupError(usage_config, !config.auth_token.empty()); !err.empty()) {
+            Log::error(err);
+            return 1;
         }
         if (config.auth_token.empty() && !AuthManager::isLoopback(config.bind_address)) {
             Log::warn("ALLOW_NO_AUTH: listening on " + config.bind_address +
@@ -459,6 +486,20 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // The store holds personal data (with consent): if it was asked for and cannot run, stop.
+        std::shared_ptr<UsageStore> usage_store;
+        if (!config.usage_data_dir.empty()) {
+            try {
+                usage_store = std::make_shared<UsageStore>(usage_config);
+            } catch (const std::exception& e) {
+                Log::error(std::string("Usage data store unavailable: ") + e.what());
+                return 1;
+            }
+            usage_store->startPurgeTimer();
+            Log::info("Usage data: stored with consent (retention " + std::to_string(config.usage_data_retention_days) +
+                      " days, max " + std::to_string(config.usage_data_max_bytes) + " bytes, dir " + config.usage_data_dir + ")");
+        }
+
         boost::asio::io_context ioc;
         auto bind_address = boost::asio::ip::make_address(config.bind_address);
         tcp::acceptor acceptor(ioc, tcp::endpoint(bind_address, config.port));
@@ -504,7 +545,7 @@ int main(int argc, char* argv[]) {
             SessionTracker::instance().shutdownAll();
         });
 
-        HttpRouter router = buildRouter(config, limiter);
+        HttpRouter router = buildRouter(config, limiter, usage_store);
 
         while (acceptor.is_open()) {
             tcp::socket socket(ioc);
@@ -534,9 +575,9 @@ int main(int argc, char* argv[]) {
             try {
                 auto done = std::make_shared<std::atomic<bool>>(false);
                 std::thread t([s = std::move(socket), &limiter, client_ip, &config, &auth_manager,
-                               &ssl_ctx, &router, done]() mutable {
+                               &ssl_ctx, &router, &usage_store, done]() mutable {
                     SessionHandler::handleSession(std::move(s), limiter, client_ip, config,
-                                                  auth_manager, ssl_ctx, router);
+                                                  auth_manager, ssl_ctx, router, usage_store);
                     *done = true;
                 });
                 session_threads.push_back({std::move(t), done});
