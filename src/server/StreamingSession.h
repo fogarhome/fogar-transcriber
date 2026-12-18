@@ -334,7 +334,7 @@ private:
         }
 
         // Records are kept only with consent and a subject and a store: all three, else nothing.
-        collect_ = opts.data_consent && !opts.subject.empty() && usage_store_ != nullptr;
+        collect_ = shouldCollect(opts, usage_store_.get());
         if (collect_) {
             subject_ = opts.subject;
             usage_session_start_ms_ = UsageStore::nowMs();

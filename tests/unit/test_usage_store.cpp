@@ -7,6 +7,7 @@
 #include <fstream>
 
 #include "data/UsageStore.h"
+#include "server/SessionOptions.h"
 
 namespace fs = std::filesystem;
 
@@ -335,4 +336,22 @@ TEST(UsageStoreSubject, AbsurdLimitsAreRefusedAtStartup) {
         c.max_bytes = bytes;
         EXPECT_EQ(UsageStore::startupError(c), "") << bytes;
     }
+}
+
+// The consent condition, without a model or a socket (the session tests skip without ggml-base.bin).
+TEST_F(UsageStoreTest, OnlyConsentSubjectAndStoreTogetherCollect) {
+    UsageStore store(config());
+    for (const bool consent : {false, true}) {
+        for (const bool has_subject : {false, true}) {
+            for (const bool has_store : {false, true}) {
+                SessionOptions opts;
+                opts.data_consent = consent;
+                if (has_subject) opts.subject = kAlice;
+                const bool expected = consent && has_subject && has_store;
+                EXPECT_EQ(shouldCollect(opts, has_store ? &store : nullptr), expected)
+                    << "consent=" << consent << " subject=" << has_subject << " store=" << has_store;
+            }
+        }
+    }
+    EXPECT_FALSE(SessionOptions{}.data_consent);   // off by default
 }

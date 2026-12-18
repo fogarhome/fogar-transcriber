@@ -15,6 +15,8 @@
 #include "whisper/SpeechSegmenter.h"
 #include "whisper/TranscriptionPipeline.h"
 
+class UsageStore;
+
 /// Options of one streaming session, shared by the WebSocket `start` message and
 /// the query of POST /v1/audio/stream, and the one way to build its pipeline.
 struct SessionOptions {
@@ -91,6 +93,12 @@ struct SessionOptions {
         return "";
     }
 };
+
+/// Whether this session's texts are kept: only with the user's consent, a subject to file them under and a
+/// store to put them in (USAGE_DATA_DIR). All three, else nothing is written. Pure: tested without a model.
+inline bool shouldCollect(const SessionOptions& opts, const UsageStore* store) {
+    return opts.data_consent && !opts.subject.empty() && store != nullptr;
+}
 
 /// How the session's audio is cut. The forced cut is 20 s with or without partials:
 /// shorter chunks make Whisper drop words at their edges (see whisper-realtime/pipeline.md).
