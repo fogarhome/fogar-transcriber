@@ -3,8 +3,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 #include "data/UsageStore.h"
 #include "server/SessionOptions.h"
@@ -354,4 +356,68 @@ TEST_F(UsageStoreTest, OnlyConsentSubjectAndStoreTogetherCollect) {
         }
     }
     EXPECT_FALSE(SessionOptions{}.data_consent);   // off by default
+}
+
+TEST_F(UsageStoreTest, PurgeKeepsTheTempFileOfAnAppendInFlightAndRemovesStaleOnes) {
+    UsageStore store(config());
+    ASSERT_EQ(store.append(record(kAlice, kNow - 365 * kDayMs)), UsageStore::AppendResult::Stored);   // keeps the directory
+    const fs::path fresh = fs::path(config().dir) / kAlice / ".tmp-0000000000001-fresh.json";
+    const fs::path stale = fs::path(config().dir) / kAlice / ".tmp-0000000000001-stale.json";
+    std::ofstream(fresh) << "{partial";
+    std::ofstream(stale) << "{partial";
+    fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(2));
+
+    store.purgeExpired(kNow);
+    EXPECT_TRUE(fs::exists(fresh));    // an append may be writing it right now
+    EXPECT_FALSE(fs::exists(stale));   // nobody is
+}
+
+TEST_F(UsageStoreTest, ConcurrentAppendsNeverOvershootTheCap) {
+    auto cfg = config();
+    cfg.max_bytes = 20 * 4096;   // twenty records
+    UsageStore store(cfg);
+    std::atomic<int> stored{0}, full{0}, other{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&, t] {
+            const std::string subject = "thread-" + std::to_string(t) + "-subject-0123456789";
+            for (int i = 0; i < 10; ++i) {
+                switch (store.append(record(subject, kNow + i))) {
+                    case UsageStore::AppendResult::Stored: ++stored; break;
+                    case UsageStore::AppendResult::Full: ++full; break;
+                    default: ++other; break;
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    EXPECT_EQ(stored.load(), 20);
+    EXPECT_EQ(full.load(), 60);
+    EXPECT_EQ(other.load(), 0);
+    EXPECT_EQ(files(cfg.dir).size(), 20u);
+    EXPECT_EQ(store.totalBytes(), 20u * 4096);
+    for (const auto& f : files(cfg.dir)) EXPECT_NE(f.filename().string().rfind(".tmp-", 0), 0u) << f;   // no temp left
+}
+
+TEST_F(UsageStoreTest, ExportRunsAlongsideAppendsAndErasesWithoutErrors) {
+    UsageStore store(config());
+    for (int i = 0; i < 20; ++i) store.append(record(kAlice, kNow + i));
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        for (int i = 0; !stop && i < 300; ++i) {
+            auto r = record(kAlice, kNow + 100 + i);
+            r.session_start_ms = kNow + 1'000'000;   // later than every erase below: not refused
+            store.append(r);
+            if (i % 50 == 49) store.eraseSubject(kAlice, kNow + 100 + i);
+        }
+    });
+    int exports = 0;
+    for (int i = 0; i < 200; ++i) {
+        EXPECT_NO_THROW(store.exportSubject(kAlice));   // a file erased after it was listed is skipped, not an error
+        ++exports;
+    }
+    stop = true;
+    writer.join();
+    EXPECT_EQ(exports, 200);
+    EXPECT_EQ(store.totalBytes(), files(config().dir).size() * 4096u);   // the accounting survived the races
 }

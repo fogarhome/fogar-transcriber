@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -96,10 +97,9 @@ bool isRegularFile(const fs::path& p) {
     return !ec && fs::is_regular_file(st);
 }
 
-/// Temp file with mode 0600 in the same directory, then rename: a reader or a crash never sees half a record.
-bool writeAtomically(const fs::path& dir, const std::string& name, const std::string& content) {
-    const fs::path tmp = dir / (std::string(kTempPrefix) + name);
-    const fs::path dst = dir / name;
+/// Writes a temp file with mode 0600 and fsyncs it. Called outside the store's lock (the slow part of an
+/// append); the rename that publishes it happens under the lock.
+bool writeTemp(const fs::path& tmp, const std::string& content) {
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return false;
     bool ok = true;
@@ -114,9 +114,23 @@ bool writeAtomically(const fs::path& dir, const std::string& name, const std::st
     }
     ok = ok && ::fsync(fd) == 0;
     ok = (::close(fd) == 0) && ok;
-    ok = ok && ::rename(tmp.c_str(), dst.c_str()) == 0;
     if (!ok) ::unlink(tmp.c_str());
     return ok;
+}
+
+/// Makes the removals in `dir` durable: an erase the user was told succeeded must survive a crash.
+void syncDirectory(const fs::path& dir) {
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    ::fsync(fd);
+    ::close(fd);
+}
+
+/// A temp file this old belongs to no running append (those take milliseconds).
+constexpr time_t kOrphanTempSeconds = 3600;
+bool isOrphanTemp(const fs::path& p) {
+    struct stat st {};
+    return ::lstat(p.c_str(), &st) == 0 && std::time(nullptr) - st.st_mtime > kOrphanTempSeconds;
 }
 
 }  // namespace
@@ -219,6 +233,14 @@ void UsageStore::purgeLoop() {
 
 UsageStore::AppendResult UsageStore::append(const Record& r) {
     if (!isValidSubject(r.subject)) return AppendResult::Error;
+    const auto erased = [this, &r] {   // mutex_ held
+        const auto it = erased_at_ms_.find(r.subject);
+        return it != erased_at_ms_.end() && r.session_start_ms <= it->second;
+    };
+
+    fs::path dir, tmp, dst;
+    std::string content;
+    uint64_t cost = 0;
     try {
         json edits = json::array();
         for (const auto& kind : r.edits) edits.push_back(kind);
@@ -230,51 +252,76 @@ UsageStore::AppendResult UsageStore::append(const Record& r) {
                           {"edits", std::move(edits)},
                           {"vocabulary_used", r.vocabulary_used},
                           {"complete", r.complete}};
-        const std::string content = rec.dump(-1, ' ', false, json::error_handler_t::replace);
+        content = rec.dump(-1, ' ', false, json::error_handler_t::replace);
+        cost = accounted(content.size());
+        dir = fs::path(cfg_.dir) / r.subject;
+        char name[48];
 
+        // 1. Under the lock, briefly: is it allowed, and reserve its size so concurrent appends cannot overshoot.
         std::lock_guard<std::mutex> lock(mutex_);
-        if (const auto erased = erased_at_ms_.find(r.subject);
-            erased != erased_at_ms_.end() && r.session_start_ms <= erased->second) {
-            return AppendResult::Erased;
-        }
-        const uint64_t cost = accounted(content.size());
+        if (erased()) return AppendResult::Erased;
         if (cfg_.max_bytes > 0 && total_bytes_ + cost > cfg_.max_bytes) return AppendResult::Full;
-
-        const fs::path dir = fs::path(cfg_.dir) / r.subject;
         if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return AppendResult::Error;
         if (!isRealDirectory(dir)) return AppendResult::Error;
-
-        char name[48];
         std::snprintf(name, sizeof(name), "%013lld-%016llx.json",
                       static_cast<long long>(std::max<int64_t>(r.timestamp_ms, 0)),
                       static_cast<unsigned long long>(rng_()));
-        if (!writeAtomically(dir, name, content)) return AppendResult::Error;
+        dst = dir / name;
+        tmp = dir / (std::string(kTempPrefix) + name);
         total_bytes_ += cost;
-        return AppendResult::Stored;
     } catch (const std::exception&) {
-        return AppendResult::Error;
+        return AppendResult::Error;   // nothing reserved yet: the reservation is the last statement above
     }
+
+    // 2. Outside the lock: the file I/O and its fsync, which can take milliseconds.
+    bool ok = false;
+    try {
+        ::mkdir(dir.c_str(), 0700);   // a purge may have removed the still-empty directory meanwhile
+        ok = writeTemp(tmp, content);
+    } catch (const std::exception&) {
+    }
+
+    // 3. Under the lock again: publish it, unless the subject was erased in the meantime.
+    std::lock_guard<std::mutex> lock(mutex_);
+    AppendResult result = AppendResult::Stored;
+    if (!ok) {
+        result = AppendResult::Error;
+    } else if (erased()) {
+        ::unlink(tmp.c_str());
+        result = AppendResult::Erased;
+    } else if (::rename(tmp.c_str(), dst.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        result = AppendResult::Error;
+    }
+    if (result != AppendResult::Stored) {
+        total_bytes_ -= std::min(total_bytes_, cost);
+        ::rmdir(dir.c_str());   // only if empty: a directory this append (re)created for nothing
+    }
+    return result;
 }
 
 std::optional<json> UsageStore::exportSubject(const std::string& subject) {
     if (!isValidSubject(subject)) return std::nullopt;
     return guarded([&]() -> std::optional<json> {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const fs::path dir = fs::path(cfg_.dir) / subject;
-        if (!isRealDirectory(dir)) return std::nullopt;
-
-        std::vector<fs::directory_entry> entries;
-        if (!listDirectory(dir, entries)) ioError();
+        // The names under the lock, the reading outside it: a large export must not stall every session's appends.
         std::vector<fs::path> files;
-        for (const auto& f : entries) {
-            if (isRecordName(f.path().filename().string()) && isRegularFile(f.path())) files.push_back(f.path());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const fs::path dir = fs::path(cfg_.dir) / subject;
+            if (!isRealDirectory(dir)) return std::nullopt;
+            std::vector<fs::directory_entry> entries;
+            if (!listDirectory(dir, entries)) ioError();
+            for (const auto& f : entries) {
+                if (isRecordName(f.path().filename().string()) && isRegularFile(f.path())) files.push_back(f.path());
+            }
         }
         std::sort(files.begin(), files.end());   // the name starts with the timestamp
 
         json records = json::array();
         for (const auto& path : files) {
-            if (fileBytes(path) >= kMaxRecordFileBytes) continue;
+            if (fileBytes(path) >= kMaxRecordFileBytes) continue;   // also a file that an erase or purge just removed
             std::ifstream in(path, std::ios::binary);
+            if (!in) continue;                                       // ENOENT: gone since it was listed
             const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             json rec = json::parse(content, nullptr, /*allow_exceptions=*/false);
             if (rec.is_object()) records.push_back(std::move(rec));
@@ -295,17 +342,19 @@ size_t UsageStore::eraseSubject(const std::string& subject, int64_t now_ms) {
         std::vector<fs::directory_entry> entries;
         if (!listDirectory(dir, entries)) ioError();   // a failed erase must never look like "nothing stored"
         size_t removed = 0;
-        uint64_t bytes = 0;
+        std::error_code ec;
         for (const auto& f : entries) {
             if (isRecordName(f.path().filename().string()) && isRegularFile(f.path())) {
+                const uint64_t size = accounted(fileBytes(f.path()));
+                if (!fs::remove(f.path(), ec) || ec) ioError();
                 ++removed;
-                bytes += accounted(fileBytes(f.path()));
+                total_bytes_ -= std::min(total_bytes_, size);
             }
         }
-        std::error_code ec;
-        fs::remove_all(dir, ec);   // does not follow symlinks
+        syncDirectory(dir);
+        fs::remove_all(dir, ec);   // what is left (temp files of appends in flight); does not follow symlinks
         if (ec) ioError();
-        total_bytes_ -= std::min(total_bytes_, bytes);
+        syncDirectory(cfg_.dir);
         return removed;
     });
 }
@@ -317,7 +366,7 @@ size_t UsageStore::purgeExpired(int64_t now_ms) {
         std::lock_guard<std::mutex> lock(mutex_);
 
         size_t removed = 0;
-        bool unreadable = false;
+        bool unreadable = false, changed = false;
         std::vector<fs::directory_entry> subjects;
         if (!listDirectory(cfg_.dir, subjects)) ioError();
         for (const auto& subject_dir : subjects) {
@@ -328,10 +377,11 @@ size_t UsageStore::purgeExpired(int64_t now_ms) {
                 continue;
             }
             std::error_code ec;
+            bool removed_here = false;
             for (const auto& f : entries) {
                 const std::string name = f.path().filename().string();
-                if (isTempName(name)) {            // appends hold the mutex: this one is an orphan
-                    fs::remove(f.path(), ec);
+                if (isTempName(name)) {            // an append in flight owns a fresh one: only a stale one is an orphan
+                    if (isOrphanTemp(f.path())) fs::remove(f.path(), ec);
                 } else if (isRecordName(name) && isRegularFile(f.path())) {
                     const int64_t ts = timestampOf(name);
                     if (ts < 0 || ts >= cutoff) continue;
@@ -339,11 +389,15 @@ size_t UsageStore::purgeExpired(int64_t now_ms) {
                     if (fs::remove(f.path(), ec)) {
                         total_bytes_ -= std::min(total_bytes_, size);
                         ++removed;
+                        removed_here = true;
                     }
                 }
             }
-            if (fs::is_empty(subject_dir.path(), ec)) fs::remove(subject_dir.path(), ec);
+            if (removed_here) syncDirectory(subject_dir.path());
+            if (fs::is_empty(subject_dir.path(), ec) && fs::remove(subject_dir.path(), ec)) removed_here = true;
+            changed = changed || removed_here;
         }
+        if (changed) syncDirectory(cfg_.dir);
         if (removed > 0) Log::info("Usage store: purged " + std::to_string(removed) + " expired record(s)");
         if (unreadable) Log::error("Usage store: a subject's directory could not be read during the purge");
         return removed;
