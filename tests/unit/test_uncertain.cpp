@@ -139,6 +139,33 @@ TEST(UncertainTest, ATextFarFromTheWordsKeepsNoFlagsInsteadOfGuessingThem) {
     EXPECT_TRUE(markUncertain("otra cosa distinta", {{" uno", 0.1f}, {" dos", 0.1f}}, 0.5, {}).empty());
 }
 
+TEST(UncertainTest, GroupWordsCutsAtTokensThatStartWithASpace) {
+    // " con" "fig" "ur" "ación" " nueva": a word spread over four tokens, then another.
+    const auto w = text::groupWords({{" con", 0.9f}, {"fig", 0.8f}, {"ur", 0.7f}, {"ación", 0.95f}, {" nueva", 0.6f}});
+    ASSERT_EQ(w.size(), 2u);
+    EXPECT_EQ(w[0].text, " configuración");
+    EXPECT_EQ(w[1].text, " nueva");
+    EXPECT_FLOAT_EQ(w[1].p, 0.6f);
+    EXPECT_TRUE(text::groupWords({}).empty());
+}
+
+TEST(UncertainTest, GroupWordsTakesTheMinimumOverTheLettersAndDigits) {
+    const auto w = text::groupWords({{" ser", 0.9f}, {"ver", 0.3f}, {"5", 0.6f}});
+    ASSERT_EQ(w.size(), 1u);
+    EXPECT_FLOAT_EQ(w[0].p, 0.3f);
+    const auto n = text::groupWords({{" ñ", 0.5f}, {"á", 0.4f}});   // non-ASCII letters count
+    EXPECT_FLOAT_EQ(n[0].p, 0.4f);
+}
+
+TEST(UncertainTest, GroupWordsIgnoresPunctuationTokensWhenTakingTheMinimum) {
+    const auto w = text::groupWords({{" hola", 0.9f}, {",", 0.01f}, {" mundo", 0.8f}, {".", 0.02f}, {" -", 0.05f}});
+    ASSERT_EQ(w.size(), 3u);
+    EXPECT_EQ(w[0].text, " hola,");
+    EXPECT_FLOAT_EQ(w[0].p, 0.9f);   // the comma's 0.01 does not lower "hola"
+    EXPECT_FLOAT_EQ(w[1].p, 0.8f);
+    EXPECT_FLOAT_EQ(w[2].p, 1.0f);   // a word of only punctuation keeps 1: nothing to flag
+}
+
 TEST(UncertainTest, JsonHasOffsetsRoundedProbabilityAndSuggestionOnlyWhenThereIsOne) {
     std::vector<UncertainWord> v(2);
     v[0].start = 1; v[0].end = 4; v[0].p = 0.123456f;

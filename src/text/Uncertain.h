@@ -19,6 +19,12 @@ struct WordProb {
     float p = 1.0f;
 };
 
+/// One decoded token: its text (a word's first token starts with a space) and Whisper's probability.
+struct TokenProb {
+    std::string text;
+    float p = 1.0f;
+};
+
 struct UncertainWord {
     size_t start = 0;         // offsets in the final text, in Unicode code points (not bytes)
     size_t end = 0;           // exclusive
@@ -122,6 +128,21 @@ inline size_t codePoints(const std::string& s, size_t from, size_t to) {
 }
 
 }  // namespace uncertain_detail
+
+/// Groups tokens into words: a word runs up to the next token that starts with a space, and its
+/// probability is the lowest among its tokens that hold a letter or a digit (a doubtful comma must not
+/// flag the word before it; a word with no such token keeps 1). Pure; the caller skips special tokens.
+inline std::vector<WordProb> groupWords(const std::vector<TokenProb>& tokens) {
+    std::vector<WordProb> words;
+    for (const auto& t : tokens) {
+        if (t.text.empty()) continue;
+        if (words.empty() || t.text[0] == ' ') words.push_back({"", 1.0f});
+        WordProb& w = words.back();
+        w.text += t.text;
+        if (std::any_of(t.text.begin(), t.text.end(), [](char c) { return isWordByte(c); })) w.p = std::min(w.p, t.p);
+    }
+    return words;
+}
 
 /// Marks the words of `text` whose probability is below `threshold` (0 = off). `words` are
 /// Whisper's words for the same utterance; `text` is what the client gets, after replacements,
