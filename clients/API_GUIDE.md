@@ -183,7 +183,7 @@ All server messages are JSON **text WebSocket frames**.
 }
 ```
 
-`config` echoes the active settings; `endpointing` is `null` when it is off. `vocabulary_used` is how many `vocabulary` terms fit in the prompt; `replacements_used` how many rules are active. `data_collection` is `true` only when this session's texts are being stored (consent given, a valid `subject` and a server store); it never carries the subject. An older server omits it, so a client that must be sure nothing is stored should treat a missing field as unknown, not as `false`.
+`config` echoes the active settings; `endpointing` is `null` when it is off. `vocabulary_used` is how many `vocabulary` terms fit in the prompt; `replacements_used` how many rules are active. `data_collection` is `true` when this session's texts are being stored: consent given, a valid `subject` and a server store. It stays `true` even if the store is full (or the subject was erased meanwhile) and a record is dropped for that; it never carries the subject. An older server omits it, so a client that must be sure nothing is stored should treat a missing field as unknown, not as `false`.
 
 ---
 
@@ -403,20 +403,20 @@ Off unless the operator sets `USAGE_DATA_DIR` (a directory on its own volume). T
 
 `edits` are kinds only; the vocabulary terms and the replacements are never stored. The format is open on purpose: readers must ignore unknown fields. The text the user finally sent (what teaches the vocabulary) is known only to the gateway; a later version will add it as a `sent` field next to `text`. Nothing in this server writes it yet.
 
-**Operator settings:** `USAGE_DATA_DIR` (empty = off), `USAGE_DATA_RETENTION_DAYS` (default 90, `0` = keep forever; purged at startup and every hour), `USAGE_DATA_MAX_BYTES` (default 1 GiB, `0` = unlimited; counted in 4 KiB blocks per record, as on disk; once reached, new records are dropped and counted in `transcription_rejected_total{reason="usage_store_full"}`, with no subject). Files are mode 0600 in directories 0700, written atomically, one directory per subject.
+**Operator settings:** `USAGE_DATA_DIR` (empty = off), `USAGE_DATA_RETENTION_DAYS` (default 90, `0` = keep forever; purged at startup and every hour), `USAGE_DATA_MAX_BYTES` (default 1 GiB, `0` = unlimited; counted in 4 KiB blocks per record, as on disk, but not the directories (one per subject): size the volume above the cap; once reached, new records are dropped and counted in `transcription_rejected_total{reason="usage_store_full"}`, with no subject; records refused because their subject was erased go to `reason="usage_store_erased"`). Files are mode 0600 in directories 0700, written atomically, one directory per subject.
 
 **Endpoints** (`Authorization: Bearer <USAGE_DATA_TOKEN>`; the clients' `AUTH_TOKEN` does **not** open them, so a leaked dictation token cannot read or erase anybody's texts; without a configured token they answer `403`; the token is checked before the subject):
 
 | Request | Answer |
 |---|---|
-| `GET /v1/data/{subject}` | `200` `{"subject", "records": [...]}`, oldest first (`Cache-Control: no-store`), or `404` if nothing is stored |
-| `DELETE /v1/data/{subject}` | `204`, or `404` if nothing was stored (a repeat is a `404`); `500` if the records could not be deleted, and then they are still there |
+| `GET /v1/data/{subject}` | `200` `{"subject", "records": [...]}`, oldest first, `404` if nothing is stored, `500` if it could not be read |
+| `DELETE /v1/data/{subject}` | `204`, or `404` if nothing was stored (a repeat is a `404`); `500` if the deletion failed: **some records may still be there, retry the `DELETE`** |
 
-A `{subject}` that is not 16–128 characters of `A-Z a-z 0-9 _ -` is a `400`; a missing or wrong token is a `401`.
+A `{subject}` that is not 16–128 characters of `A-Z a-z 0-9 _ -` is a `400`; a missing or wrong token is a `401`. Every answer, errors and `204` included, carries `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 
 **Contract for the gateway:**
 - `subject` = HMAC(key, user id) in base64url or hex, at least 16 characters; the key never leaves the gateway. **Rotating the key unlinks every stored record at once** (they can no longer be exported or erased by user, only by retention): do it on purpose.
-- Send `data_consent: true` only after the user's explicit, revocable opt-in. To revoke: stop sending it and `DELETE` the subject. A session that is already open keeps storing until it ends, so close the user's sessions first, then `DELETE`.
+- Send `data_consent: true` only after the user's explicit, revocable opt-in. To revoke: stop sending it and `DELETE` the subject. A `DELETE` is final even for a session that is already open: the transcriber remembers when each subject was erased (in memory, until it restarts) and refuses the records of sessions that started before it; a session started after it stores again. Still close the user's sessions first, then `DELETE`, so nothing keeps dictating into a void.
 - `GET` answers the right of access; the whole history comes in one response, bounded by the retention and the store size.
 - Not part of this server: the user-facing endpoints and the consent screen (gateway). `POST /v1/audio/stream` takes no `subject` and stores nothing.
 
