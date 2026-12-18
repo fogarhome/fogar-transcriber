@@ -290,7 +290,8 @@ The `final` may carry `uncertain`: `[{"start", "end", "p", "suggestion"?}]`, the
 probability `p` (the lowest among the word's tokens) is below `UNCERTAIN_P_THRESHOLD` (default `0.65`, `0` = off).
 **It only marks: `text` never changes.** `start`/`end` are offsets in `text` in Unicode code points (not bytes). If a flagged
 word sounds like a single-word term of the session `vocabulary` (a small Spanish phonetic key: silent `h`, `v`=`b`, `ll`=`y`,
-`c`/`z`=`s` before `e`/`i`, `qu`/`k`/`c`=`k`, `g`=`j` before `e`/`i`...), the term goes in `suggestion`. A word that the text rules,
+`z`=`s`, `c`=`s` before `e`/`i`, `qu`/`k`/`c`=`k` otherwise, `g`=`j` before `e`/`i`...), the term goes in `suggestion`. The key is
+Spanish-only: on English terms it can suggest wrongly («vas» → «Bash») or miss («Git»). A word that the text rules,
 the replacements or the LLM pass rewrote or removed loses its flag. In `literal` mode the flags are still reported. `segment`
 and `partial` never carry it. Details: `clients/API_GUIDE.md`.
 

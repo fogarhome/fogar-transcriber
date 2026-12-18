@@ -36,6 +36,9 @@ namespace uncertain_detail {
 
 namespace d = pipeline_detail;
 
+// shortcut: the key is Spanish-only. English terms get false suggestions (a flagged "vas" suggests
+// "Bash": both give "bas") and some are never matched ("Git": "guit" gives "git", "Git" gives "jit").
+// A suggestion is only a hint for the UI, so no per-language table until real dictations show it matters.
 /// A rough Spanish phonetic key: words that sound alike share it ("kubernetes"/"cubernetes",
 /// "bacup"/"vacup", "hasta"/"asta"). Lowercase, no accents, silent h, v = b, ll = y,
 /// c(e,i) and z = s, qu/k/c = k, g(e,i) = j, gu(e,i) = g, doubled letters collapsed.
