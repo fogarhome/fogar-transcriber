@@ -12,6 +12,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "data/UsageDefaults.h"
+
 /**
  * @brief On-disk store of dictation text pairs, kept only with the user's explicit consent.
  *
@@ -35,8 +37,8 @@ class UsageStore {
 public:
     struct Config {
         std::string dir;                              // empty = the store is off
-        int retention_days = 90;                      // records older than this are purged; 0 = keep forever
-        uint64_t max_bytes = 1ull << 30;              // disk size of the records (4 KiB blocks); 0 = unlimited
+        int retention_days = usage_defaults::kRetentionDays;   // records older than this are purged; 0 = keep forever
+        uint64_t max_bytes = usage_defaults::kMaxBytes;        // disk size of the records (4 KiB blocks); 0 = unlimited
         std::chrono::seconds purge_interval{3600};    // how often the timer purges
     };
 
