@@ -215,7 +215,14 @@ A guess for the **open chunk only**, not for the whole utterance. The next `part
 
 ```json
 {"type": "final", "utterance": 1, "text": "Quedamos el miércoles.", "raw_text": "Quedamos el lunes, no, no, el miércoles.",
- "edits": [{"kind": "self_correction"}], "uncertain": [{"start": 12, "end": 21, "p": 0.41, "suggestion": "miércoles"}], "complete": true}
+ "edits": [{"kind": "self_correction"}], "complete": true}
+```
+
+With a session `vocabulary` of `["Kubernetes"]`, a word Whisper was unsure of and that sounds like a term of it:
+
+```json
+{"type": "final", "utterance": 2, "text": "Despliega cubernetes en el clúster.", "raw_text": " Despliega cubernetes en el clúster.",
+ "uncertain": [{"start": 10, "end": 20, "p": 0.41, "suggestion": "Kubernetes"}], "complete": true}
 ```
 
 | Field | Type | Description |
