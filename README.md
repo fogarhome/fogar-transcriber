@@ -154,6 +154,8 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--disable-metrics` | off (`/metrics` on) | Stop serving `/metrics` |
 | `--enable-vocabulary-api` | off | Serve `POST /v1/vocabulary/candidates` (`ENABLE_VOCABULARY_API`) |
 | `--common-words PATH` | none | Common-word list for that endpoint, one lowercase word per line (`COMMON_WORDS_PATH`); without it, no replacement candidates |
+| `--text-llm-url URL` | empty (off) | Optional LLM pass over each `final` text (`TEXT_LLM_URL`). Empty: no refiner is built and nothing goes over the network. The HTTP client is not implemented yet: a set URL is currently ignored (the server logs a warning). Whatever the refiner does, a slow, failing or absent one leaves the rules' text, with no error |
+| `--text-llm-timeout-ms N` | `800` | Most a `final` waits for that pass (`TEXT_LLM_TIMEOUT_MS`), 1-10000; past it the rules' text is used |
 | `--env-file PATH` | — | Load `KEY=VALUE` pairs from a file into the environment (existing variables win) |
 | `--max-connections N` | `256` | Open sockets (technical cap). See [Limits](#limits) |
 | `--max-connections-per-ip N` | `32` | Connections per IP that have not authenticated yet |
@@ -169,6 +171,7 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--max-concurrent-inference N` | `4` | Max simultaneous Whisper decodes |
 | `--model-cache-ttl N` | `300` | Seconds to keep model loaded after last session (-1 = forever) |
 | `--whisper-initial-prompt TEXT` | — | Decoder initial prompt for vocabulary guidance |
+| `--whisper-style-prompt TEXT` | — | Short example of the written style, used only in sessions with a `vocabulary` (`WHISPER_STYLE_PROMPT`) |
 | `--whisper-temperature F` | `0.0` | Initial sampling temperature (`0.0` = greedy, fastest for streaming) |
 | `--whisper-temperature-inc F` | `0.0` | Temperature increment on repetition fallback, WS path (`0.0` disables fallback) |
 | `--whisper-temperature-inc-http F` | `0.2` | Same, but for `POST /v1/audio/transcriptions` only — whisper.cpp's own upstream default |

@@ -156,7 +156,9 @@ TEST_F(PipelineTest, EachChunkIsDecodedOnceInOrderAndTheFinalConcatenatesThem) {
     EXPECT_EQ(sink_.segment_indices, (std::vector<int>{0, 1}));
     const auto& f = sink_.finals[0];
     EXPECT_EQ(f.utterance, 1);
-    EXPECT_EQ(f.text, sink_.segments[0].second + sink_.segments[1].second);
+    // raw_text is what the segments add up to; text is that, cleaned (here: without the leading space).
+    EXPECT_EQ(f.raw_text, sink_.segments[0].second + sink_.segments[1].second);
+    EXPECT_EQ(f.text, "c22 c18");
     EXPECT_TRUE(f.complete);
     EXPECT_EQ(f.reason, "");
 }
@@ -341,11 +343,171 @@ TEST_F(PipelineTest, ReplacementsApplyToSegmentsAndOnceToTheWholeFinal) {
     p->commit();
     ASSERT_TRUE(sink_.waitFinals(1));
     EXPECT_EQ(sink_.segmentTexts(), (std::vector<std::string>{" sobre main pul", " request hecho"}));
-    EXPECT_EQ(sink_.finals[0].text, " sobre main pull request hecho");
+    EXPECT_EQ(sink_.finals[0].raw_text, " sobre main pull request hecho");
+    EXPECT_EQ(sink_.finals[0].text, "sobre main pull request hecho");
     EXPECT_EQ(sink_.finals[0].applied_replacements, (std::vector<std::string>{"r1", "r2"}));
     std::lock_guard<std::mutex> l(log_->m);
     ASSERT_EQ(log_->prompts.size(), 2u);
     EXPECT_EQ(log_->prompts[1], " sobre Mine pul");   // raw, as Whisper wrote it
+}
+
+// The text rules run on the final only: the confirmed segments are never rewritten, so
+// final.text may differ from them. raw_text is what the segments (plus replacements) add up to.
+TEST_F(PipelineTest, TheFinalIsCleanedButSegmentsAndRawTextStayAsWhisperWroteThem) {
+    log_->respond = [](size_t, int) { return std::string("Quedamos el lunes, no, no, el miércoles."); };
+    auto p = make({}, noPartials());
+    feedLive(*p, tone(2.0));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.segmentTexts(), (std::vector<std::string>{"Quedamos el lunes, no, no, el miércoles."}));
+    const auto& f = sink_.finals[0];
+    EXPECT_EQ(f.text, "Quedamos el miércoles.");
+    EXPECT_EQ(f.raw_text, "Quedamos el lunes, no, no, el miércoles.");
+    EXPECT_EQ(f.edits, (std::vector<std::string>{"self_correction"}));
+}
+
+TEST_F(PipelineTest, LiteralModeKeepsTheFinalEqualToRawTextAndRawTextIsAlwaysSet) {
+    log_->respond = [](size_t, int) { return std::string("Quedamos el lunes, no, no, el miércoles."); };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.text_mode = "literal";
+    auto p = make({}, cfg);
+    feedLive(*p, tone(2.0));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    const auto& f = sink_.finals[0];
+    EXPECT_EQ(f.text, "Quedamos el lunes, no, no, el miércoles.");
+    EXPECT_EQ(f.raw_text, f.text);
+    EXPECT_TRUE(f.edits.empty());
+}
+
+// raw_text is there even when nothing changed (and for an empty utterance), and it already
+// carries the client's replacements.
+TEST_F(PipelineTest, RawTextIsAlwaysSetAndHoldsTheReplacements) {
+    log_->respond = [](size_t, int) { return std::string("Hola, buenos días."); };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.replacements = text::Replacements({{"r1", "buenos", "felices"}});
+    auto p = make({}, cfg);
+    feedLive(*p, tone(2.0));
+    p->commit();
+    p->commit();   // an empty utterance
+    ASSERT_TRUE(sink_.waitFinals(2));
+    EXPECT_EQ(sink_.finals[0].raw_text, "Hola, felices días.");
+    EXPECT_EQ(sink_.finals[0].text, "Hola, felices días.");
+    EXPECT_TRUE(sink_.finals[0].edits.empty());
+    EXPECT_EQ(sink_.finals[1].raw_text, "");
+    EXPECT_EQ(sink_.finals[1].text, "");
+}
+
+namespace {
+struct FakeRefiner : text::TextRefiner {
+    std::function<std::string(const std::string&)> fn;
+    std::atomic<int> calls{0};
+    std::string refine(const std::string& t, const std::vector<std::string>&) override {
+        ++calls;
+        return fn ? fn(t) : t;
+    }
+};
+}  // namespace
+
+// The optional LLM layer: absent, slow or failing, the final is the rules' text, with no
+// error and no wait beyond the timeout.
+TEST_F(PipelineTest, WithoutARefinerTheFinalIsTheRulesOutput) {
+    log_->respond = [](size_t, int) { return std::string("Quedamos el lunes, no, no, el miércoles."); };
+    auto p = make({}, noPartials());   // refiner left null, as with an empty TEXT_LLM_URL
+    feedLive(*p, tone(2.0));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.finals[0].text, "Quedamos el miércoles.");
+}
+
+TEST_F(PipelineTest, ARefinerSlowerThanTheTimeoutIsLeftBehind) {
+    log_->respond = [](size_t, int) { return std::string("Quedamos el lunes, no, no, el miércoles."); };
+    auto refiner = std::make_shared<FakeRefiner>();
+    refiner->fn = [](const std::string&) { std::this_thread::sleep_for(1500ms); return std::string("slow text"); };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.refiner = refiner;
+    cfg.refiner_timeout = 100ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(2.0));
+    const auto t0 = std::chrono::steady_clock::now();
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    EXPECT_LT(took, 1200ms) << "the final waited for the slow refiner";
+    EXPECT_EQ(sink_.finals[0].text, "Quedamos el miércoles.");
+    EXPECT_EQ(sink_.finals[0].raw_text, "Quedamos el lunes, no, no, el miércoles.");
+    EXPECT_TRUE(sink_.finals[0].complete);
+    EXPECT_TRUE(sink_.finals[0].reason.empty());
+    EXPECT_EQ(refiner->calls, 1);
+}
+
+TEST_F(PipelineTest, ARefinerThatThrowsLeavesTheRulesOutput) {
+    log_->respond = [](size_t, int) { return std::string("Quedamos el lunes, no, no, el miércoles."); };
+    auto refiner = std::make_shared<FakeRefiner>();
+    refiner->fn = [](const std::string&) -> std::string { throw std::runtime_error("llm down"); };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.refiner = refiner;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(2.0));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.finals[0].text, "Quedamos el miércoles.");
+    EXPECT_TRUE(sink_.finals[0].complete);
+    EXPECT_EQ(refiner->calls, 1);
+}
+
+TEST_F(PipelineTest, ARefinersTextBecomesTheFinalAndRawTextIsUntouched) {
+    log_->respond = [](size_t, int) { return std::string("Quedamos el lunes, no, no, el miércoles."); };
+    auto refiner = std::make_shared<FakeRefiner>();
+    auto seen = std::make_shared<std::string>();   // the refiner's thread may outlive this frame
+    auto seen_mutex = std::make_shared<std::mutex>();
+    refiner->fn = [seen, seen_mutex](const std::string& t) {
+        std::lock_guard<std::mutex> l(*seen_mutex);
+        *seen = t;
+        return std::string("Quedamos el miércoles, gracias.");
+    };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.refiner = refiner;
+    cfg.refiner_timeout = 5000ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(2.0));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1, 10000ms));
+    EXPECT_EQ(sink_.finals[0].text, "Quedamos el miércoles, gracias.");
+    EXPECT_EQ(sink_.finals[0].raw_text, "Quedamos el lunes, no, no, el miércoles.");
+    std::lock_guard<std::mutex> l(*seen_mutex);
+    EXPECT_EQ(*seen, "Quedamos el miércoles.");   // it refines the rules' output
+}
+
+// A failure in the text rules themselves must not lose the final: the client gets raw_text.
+TEST_F(PipelineTest, AFailureInTheTextRulesStillDeliversTheFinalWithRawText) {
+    log_->respond = [](size_t, int) { return std::string("Quedamos el lunes, no, no, el miércoles."); };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.before_text_rules = [] { throw std::runtime_error("rules blew up"); };
+    auto p = make({}, cfg);
+    feedLive(*p, tone(2.0));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    const auto& f = sink_.finals[0];
+    EXPECT_EQ(f.text, "Quedamos el lunes, no, no, el miércoles.");
+    EXPECT_EQ(f.raw_text, f.text);
+    EXPECT_TRUE(f.edits.empty());
+    EXPECT_TRUE(f.complete);
+}
+
+TEST_F(PipelineTest, LiteralModeNeverReachesTheRefiner) {
+    log_->respond = [](size_t, int) { return std::string("hola"); };
+    auto refiner = std::make_shared<FakeRefiner>();
+    refiner->fn = [](const std::string&) { return std::string("changed"); };
+    TranscriptionPipeline::Config cfg = noPartials();
+    cfg.text_mode = "literal";
+    cfg.refiner = refiner;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(2.0));
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.finals[0].text, "hola");
+    EXPECT_EQ(refiner->calls, 0);
 }
 
 TEST_F(PipelineTest, AChunkThatReadsBackTheVocabularyPromptIsDropped) {
@@ -358,7 +520,7 @@ TEST_F(PipelineTest, AChunkThatReadsBackTheVocabularyPromptIsDropped) {
     feedLive(*p, audio);
     p->commit();
     ASSERT_TRUE(sink_.waitFinals(1));
-    EXPECT_EQ(sink_.finals[0].text, " hola");
+    EXPECT_EQ(sink_.finals[0].text, "hola");
 }
 
 TEST_F(PipelineTest, AHallucinatedLastChunkIsDroppedAndTheFinalStaysComplete) {
@@ -371,7 +533,7 @@ TEST_F(PipelineTest, AHallucinatedLastChunkIsDroppedAndTheFinalStaysComplete) {
     feedLive(*p, audio);
     p->commit();
     ASSERT_TRUE(sink_.waitFinals(1));
-    EXPECT_EQ(sink_.finals[0].text, " hola");
+    EXPECT_EQ(sink_.finals[0].text, "hola");
     EXPECT_TRUE(sink_.finals[0].complete);
     EXPECT_EQ(sink_.segmentTexts(), (std::vector<std::string>{" hola"}));
 }
@@ -389,7 +551,7 @@ TEST_F(PipelineTest, ADecodeErrorMakesTheFinalIncompleteWithItsOwnReason) {
     feedLive(*p, tone(1.5));
     p->commit();
     ASSERT_TRUE(sink_.waitFinals(2));
-    EXPECT_EQ(sink_.finals[0].text, " ok");
+    EXPECT_EQ(sink_.finals[0].text, "ok");
     EXPECT_FALSE(sink_.finals[0].complete);
     EXPECT_EQ(sink_.finals[0].reason, "decode_error");
     EXPECT_TRUE(sink_.finals[1].complete);  // the next utterance starts clean

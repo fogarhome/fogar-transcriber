@@ -27,6 +27,7 @@ struct ServerConfig {
     int max_concurrent_inference = 4;   // Max simultaneous whisper decodes
     int model_cache_ttl = 300;          // seconds to keep model after last session (0 = immediate, -1 = forever)
     std::string whisper_initial_prompt; // optional initial prompt for decoder guidance
+    std::string whisper_style_prompt;   // optional writing-style example; used only with a session vocabulary
 
     // Whisper inference quality/speed tuning
     float whisper_temperature = 0.0f;       // initial sampling temperature (0.0=greedy, fastest for streaming)
@@ -58,4 +59,9 @@ struct ServerConfig {
     bool enable_metrics  = true;  // GET /metrics (aggregate counters only)
     bool enable_vocabulary_api = false;   // POST /v1/vocabulary/candidates (text only, no GPU)
     std::string common_words_path;        // one lowercase word per line; empty = no replacement candidates
+
+    // Optional LLM pass over the final text (TEXT_LLM_URL). Empty = off: no refiner is built and
+    // nothing goes over the network. Past the timeout, or on any error, the final keeps the rules' text.
+    std::string text_llm_url;
+    int text_llm_timeout_ms = 800;
 };

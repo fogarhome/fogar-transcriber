@@ -113,10 +113,10 @@ Pipeline: `SpeechSegmenter` → `TranscriptionPipeline` → `ChunkDecoder`.
 Full reference: `clients/API_GUIDE.md`.
 
 1. Client connects (WS or WSS)
-2. Client sends `{"type":"start","protocol":2,"language":"en","token":"TOKEN"}` (`token` only when auth is enabled; optional `partials`, `prompt`, `endpointing`; server answers `ready`)
+2. Client sends `{"type":"start","protocol":2,"language":"en","token":"TOKEN"}` (`token` only when auth is enabled; optional `partials`, `prompt`, `endpointing`, `text_mode` (`clean` | `literal`; `null` is rejected on purpose); server answers `ready`)
 3. Client streams binary frames: raw PCM float32 little-endian, 16 kHz, mono (int16 is not accepted)
 4. Server sends `segment` (confirmed, never changes) and, while a chunk is open, `partial` (provisional, replaced by the next `partial` or `segment`)
-5. Client sends `{"type":"commit"}` to end the utterance → last `segment` and a `final` (`text` = concatenation of the segments; `reason` absent for a commit, else `endpointing`, `silence_timeout`, `gpu_timeout`, `decode_error`, `buffer_full` or `queue_full`; `complete:false` means audio was lost). The connection stays open for the next utterance; the client ends the session by closing the WebSocket, and audio after the last commit is discarded
+5. Client sends `{"type":"commit"}` to end the utterance → last `segment` and a `final` (`raw_text` = concatenation of the segments with the replacements applied, always present; `text` = `raw_text` after the text rules of `src/text/` in `text_mode` `clean` (default), equal to it in `literal`, so it may differ from the segments, which are never rewritten; in `clean` mode `text` is trimmed (no leading space), so a client joining finals must add its own space; `edits` = kinds of rule edits only, never whitespace; `applied_replacements` = rules applied to `raw_text`; an optional LLM pass, `TEXT_LLM_URL`, off by default and currently ignored (no client yet), will fall back to the rules' text on timeout or error; `reason` absent for a commit, else `endpointing`, `silence_timeout`, `gpu_timeout`, `decode_error`, `buffer_full` or `queue_full`; `complete:false` means audio was lost). The connection stays open for the next utterance; the client ends the session by closing the WebSocket, and audio after the last commit is discarded
 
 ### Linking — important
 
