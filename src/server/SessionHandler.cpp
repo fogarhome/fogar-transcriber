@@ -24,7 +24,7 @@ namespace {
 template <class Stream>
 void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, ConnectionGuard& guard,
            const ServerConfig& config, const std::shared_ptr<AuthManager>& auth_manager,
-           const HttpRouter& router) {
+           const HttpRouter& router, const std::shared_ptr<UsageStore>& usage_store) {
     boost::beast::flat_buffer buffer;
     http::request_parser<http::empty_body> header;
     // Each route enforces its own body limit below; Beast's default (1 MiB, checked
@@ -36,7 +36,7 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
         // From here the session's own watchdog takes over (#68, #81).
         handshake_watchdog.disarm();
         websocket::stream<Stream> ws(std::move(stream));
-        auto session = std::make_shared<StreamingSession<websocket::stream<Stream>>>(std::move(ws), config, auth_manager);
+        auto session = std::make_shared<StreamingSession<websocket::stream<Stream>>>(std::move(ws), config, auth_manager, usage_store);
         session->setOnAuthenticated([&guard](const std::string& c) { return guard.authenticate(c); });
         session->run(header.get());
         return;
@@ -92,7 +92,8 @@ void handleSession(tcp::socket socket,
                    const ServerConfig& config,
                    const std::shared_ptr<AuthManager>& auth_manager,
                    std::shared_ptr<ssl::context> ssl_ctx,
-                   const HttpRouter& router) {
+                   const HttpRouter& router,
+                   const std::shared_ptr<UsageStore>& usage_store) {
     ConnectionGuard guard(limiter, client_ip);
 
     // The ConnectionGuard slot above is held from here on. Before the
@@ -110,9 +111,9 @@ void handleSession(tcp::socket socket,
         if (ssl_ctx) {
             ssl::stream<tcp::socket> ssl_stream(std::move(socket), *ssl_ctx);
             ssl_stream.handshake(ssl::stream_base::server);
-            serve(ssl_stream, fd, handshake_watchdog, guard, config, auth_manager, router);
+            serve(ssl_stream, fd, handshake_watchdog, guard, config, auth_manager, router, usage_store);
         } else {
-            serve(socket, fd, handshake_watchdog, guard, config, auth_manager, router);
+            serve(socket, fd, handshake_watchdog, guard, config, auth_manager, router, usage_store);
         }
     } catch (std::exception& e) {
         Log::error("Session exception from " + client_ip + ": " + e.what());

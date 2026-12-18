@@ -78,3 +78,12 @@ TEST(AuthManagerTest, ConstantTimeEqualComparesWholeStrings) {
     EXPECT_FALSE(AuthManager::constantTimeEqual("abc", "abd"));
     EXPECT_FALSE(AuthManager::constantTimeEqual("abc", "ab"));
 }
+
+TEST(AuthManagerTest, BearerTokenIsWhatFollowsTheSchemeAndNothingElse) {
+    EXPECT_EQ(AuthManager::bearerToken("Bearer abc"), "abc");
+    EXPECT_EQ(AuthManager::bearerToken("Bearer "), "");
+    EXPECT_EQ(AuthManager::bearerToken("Bearer  abc"), " abc");   // not trimmed: the token must match exactly
+    for (const char* other : {"", "Bearer", "bearer abc", "Basic abc", "Token Bearer abc", " Bearer abc"}) {
+        EXPECT_EQ(AuthManager::bearerToken(other), "") << other;
+    }
+}

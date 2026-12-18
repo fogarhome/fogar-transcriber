@@ -25,6 +25,9 @@ services:
     ]
     volumes:
       - ./models:/app/models
+      # Usage data store (USAGE_DATA_DIR=/app/usage-data): its own volume, never the models or the logs.
+      # The container runs as appuser, which must own it.
+      # - usage-data:/app/usage-data
       # Mount SSL certs if needed
       # - ./server.crt:/app/server.crt
       # - ./server.key:/app/server.key
@@ -43,3 +46,8 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [ gpu ]
+
+# Usage data: uncomment this block together with the usage-data mount above, and set USAGE_DATA_DIR=/app/usage-data
+# and USAGE_DATA_TOKEN in .env. A named volume starts out owned by appuser, as /app/usage-data is in the image.
+# volumes:
+#   usage-data:

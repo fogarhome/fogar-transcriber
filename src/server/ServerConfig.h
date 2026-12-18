@@ -1,6 +1,8 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <cfloat>
+#include "data/UsageDefaults.h"
 
 struct ServerConfig {
     std::string model_path = "third_party/whisper.cpp/models/ggml-small.bin";
@@ -66,6 +68,13 @@ struct ServerConfig {
     bool enable_metrics  = true;  // GET /metrics (aggregate counters only)
     bool enable_vocabulary_api = false;   // POST /v1/vocabulary/candidates (text only, no GPU)
     std::string common_words_path;        // one lowercase word per line; empty = no replacement candidates
+
+    // Usage data (text pairs kept only with the user's consent, see data/UsageStore.h). Empty
+    // directory = off: nothing is stored and /v1/data/{subject} does not exist. Needs USAGE_DATA_TOKEN.
+    std::string usage_data_dir;
+    std::string usage_data_token;   // Bearer token of /v1/data/ only (32+ chars, not AUTH_TOKEN); never logged
+    int usage_data_retention_days = usage_defaults::kRetentionDays;   // 0 = keep forever
+    uint64_t usage_data_max_bytes = usage_defaults::kMaxBytes;        // 0 = unlimited
 
     // Optional LLM pass over the final text (TEXT_LLM_URL). Empty = off: no refiner is built and
     // nothing goes over the network. Past the timeout, or on any error, the final keeps the rules' text.

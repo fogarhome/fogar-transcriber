@@ -43,27 +43,12 @@ ENV LIBRARY_PATH="/usr/local/cuda/lib64/stubs:${LIBRARY_PATH}"
 # succeeds.
 COPY third_party/ third_party/
 COPY CMakeLists.txt .
-# CMake checks that sources exist at configure time; create empty stubs so
-# configuration passes without src/ yet (they are overwritten later).
-RUN mkdir -p src/whisper src/server src/server/handlers src/audio && \
-    touch src/whisper/VadGate.cpp \
-          src/whisper/SpeechSegmenter.cpp \
-          src/whisper/ChunkDecoder.cpp \
-          src/whisper/TranscriptionPipeline.cpp \
-          src/server.cpp \
-          src/server/SessionHandler.cpp \
-          src/server/StreamingSession.cpp \
-          src/server/AuthManager.cpp \
-          src/server/ConnectionLimiter.cpp \
-          src/server/ConnectionGuard.cpp \
-          src/audio/AudioDecoder.cpp \
-          src/server/MultipartParser.cpp \
-          src/server/HttpRouter.cpp \
-          src/server/Routes.cpp \
-          src/server/handlers/HandleHealth.cpp \
-          src/server/handlers/HandleReady.cpp \
-          src/server/handlers/HandleMetrics.cpp \
-          src/server/handlers/HandleTranscribe.cpp
+# CMake checks that sources exist at configure time; create empty stubs for every
+# src/*.cpp that CMakeLists.txt lists, so configuration passes without src/ yet
+# (they are overwritten later). Derived from CMakeLists.txt so a new file never
+# breaks this step.
+RUN grep -oE 'src/[A-Za-z0-9_/]+\.cpp' CMakeLists.txt | sort -u | \
+    while read -r f; do mkdir -p "$(dirname "$f")" && touch "$f"; done
 RUN cmake -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SERVER=ON \
@@ -113,7 +98,8 @@ WORKDIR /app
 COPY --from=builder /app/build/fogar-transcriber /app/fogar-transcriber
 COPY scripts/generate_certs.sh /app/generate_certs.sh
 
-RUN mkdir -p /app/models && chown -R appuser:appuser /app
+# /app/usage-data: mount point of the usage store (USAGE_DATA_DIR); a named volume copies this ownership.
+RUN mkdir -p /app/models /app/usage-data && chown -R appuser:appuser /app
 USER appuser
 
 EXPOSE 8003

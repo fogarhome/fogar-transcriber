@@ -27,11 +27,14 @@ add_executable(unit_tests
     unit/test_session_handler.cpp
     unit/test_handle_stream.cpp
     unit/test_auth_manager.cpp
+    unit/test_usage_store.cpp
+    unit/test_handle_usage_data.cpp
     # Fuentes del servidor que no tienen dependencias de Boost/OpenSSL
     ${CMAKE_SOURCE_DIR}/src/audio/AudioDecoder.cpp
     ${CMAKE_SOURCE_DIR}/src/server/ConnectionLimiter.cpp
     ${CMAKE_SOURCE_DIR}/src/server/ConnectionGuard.cpp
     ${CMAKE_SOURCE_DIR}/src/server/AuthManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/data/UsageStore.cpp
     ${CMAKE_SOURCE_DIR}/src/server/MultipartParser.cpp
     ${CMAKE_SOURCE_DIR}/src/server/HttpRouter.cpp
     ${CMAKE_SOURCE_DIR}/src/server/Routes.cpp

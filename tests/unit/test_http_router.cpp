@@ -90,3 +90,20 @@ TEST(HttpRouterTest, MatchesFirstRegisteredRoute) {
     router.dispatch(req, [](auto){}, ServerConfig{}, nullptr);
     EXPECT_EQ(call_count, 1); // only first match fires
 }
+TEST(HttpRouterTest, PrefixRouteMatchesWhatFollowsAndOnlyItsMethod) {
+    HttpRouter router;
+    int calls = 0;
+    router.addPrefix(http::verb::get, "/v1/data/",
+        [&](const auto&, SendFn, const ServerConfig&, const std::shared_ptr<AuthManager>&) { ++calls; });
+
+    auto dispatch = [&](http::verb verb, const char* target) {
+        http::request<http::string_body> req{verb, target, 11};
+        return router.dispatch(req, [](auto) {}, ServerConfig{}, nullptr);
+    };
+    EXPECT_TRUE(dispatch(http::verb::get, "/v1/data/abc"));
+    EXPECT_TRUE(dispatch(http::verb::get, "/v1/data/"));
+    EXPECT_FALSE(dispatch(http::verb::delete_, "/v1/data/abc"));
+    EXPECT_FALSE(dispatch(http::verb::get, "/v1/data"));
+    EXPECT_FALSE(dispatch(http::verb::get, "/v1/dat"));
+    EXPECT_EQ(calls, 2);
+}

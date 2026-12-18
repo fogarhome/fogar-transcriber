@@ -156,6 +156,9 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--common-words PATH` | none | Common-word list for that endpoint, one lowercase word per line (`COMMON_WORDS_PATH`); without it, no replacement candidates |
 | `--text-llm-url URL` | empty (off) | Optional LLM pass over each `final` text (`TEXT_LLM_URL`). Empty: no refiner is built and nothing goes over the network. The HTTP client is not implemented yet: a set URL is currently ignored (the server logs a warning). Whatever the refiner does, a slow, failing or absent one leaves the rules' text, with no error |
 | `--text-llm-timeout-ms N` | `800` | Most a `final` waits for that pass (`TEXT_LLM_TIMEOUT_MS`), 1-10000; past it the rules' text is used |
+| `--usage-data-dir PATH` | empty (off) | Keep dictated text pairs, only for sessions with the user's consent (`USAGE_DATA_DIR`). Needs `USAGE_DATA_TOKEN` (environment only, 32+ characters, different from `AUTH_TOKEN`): the Bearer token of `/v1/data/`, which `AUTH_TOKEN` does not open. Turns on `GET`/`DELETE /v1/data/{subject}`. Text only, never audio; use a volume of its own. See [clients/API_GUIDE.md](clients/API_GUIDE.md#usage-data-opt-in-get-and-delete-v1datasubject) |
+| `--usage-data-retention-days N` | `90` | Days a record is kept (`USAGE_DATA_RETENTION_DAYS`), `0` = forever |
+| `--usage-data-max-bytes N` | `1073741824` | Cap on the store's size (`USAGE_DATA_MAX_BYTES`), `0` = unlimited; beyond it new records are dropped |
 | `--env-file PATH` | — | Load `KEY=VALUE` pairs from a file into the environment (existing variables win) |
 | `--max-connections N` | `256` | Open sockets (technical cap). See [Limits](#limits) |
 | `--max-connections-per-ip N` | `32` | Connections per IP that have not authenticated yet |
@@ -323,6 +326,7 @@ The same port serves both WebSocket and HTTP (see [Secure defaults](#secure-defa
 | `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503) based on inference capacity |
 | `GET /metrics` | Prometheus text format — active inferences, connections, model load state. On by default; `ENABLE_METRICS=false` turns it off |
 | `POST /v1/vocabulary/candidates` | Vocabulary and replacement candidates from a user's corrections (text only, no GPU, stateless). Off unless `ENABLE_VOCABULARY_API=true`; see `clients/API_GUIDE.md` |
+| `GET /v1/data/{subject}`, `DELETE /v1/data/{subject}` | Export or erase the texts stored with a user's consent, for the gateway only (Bearer token required). Exist only with `USAGE_DATA_DIR`; see `clients/API_GUIDE.md` |
 | `POST /v1/audio/transcriptions` | OpenAI-compatible file transcription (`multipart/form-data`). Off by default; `ENABLE_HTTP_API=true` turns it on |
 | `POST /v1/audio/stream` | Streaming upload of raw float32 audio (chunked), transcribed while it arrives by the same pipeline as the WebSocket; the whole text comes back at the end. Off by default, same switch. See [clients/API_GUIDE.md](clients/API_GUIDE.md#http-alternative-post-v1audiostream) |
 

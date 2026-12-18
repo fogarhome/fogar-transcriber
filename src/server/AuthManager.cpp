@@ -10,6 +10,12 @@ AuthManager::AuthManager(std::string static_token)
 }
 
 // static
+std::string AuthManager::bearerToken(const std::string& header) {
+    static const std::string prefix = "Bearer ";
+    return header.compare(0, prefix.size(), prefix) == 0 ? header.substr(prefix.size()) : std::string();
+}
+
+// static
 bool AuthManager::constantTimeEqual(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
     volatile int diff = 0;
