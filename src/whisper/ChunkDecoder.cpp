@@ -20,6 +20,7 @@ WhisperChunkDecoder::~WhisperChunkDecoder() {
 }
 
 std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const std::string& prompt, bool partial) {
+    words_.clear();
     if (audio.empty()) return {};
 
     whisper_full_params p = whisper_full_default_params(
@@ -69,5 +70,22 @@ std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const s
     for (int i = 0; i < n; ++i) {
         if (const char* t = whisper_full_get_segment_text_from_state(state_, i)) text += t;
     }
+    if (!partial) collectWords(n);
     return text;
+}
+
+// Special tokens (timestamps, end of text) are not text and are skipped; the rest is grouped into
+// words with their probabilities by text::groupWords.
+void WhisperChunkDecoder::collectWords(int n_segments) {
+    const whisper_token eot = whisper_token_eot(ctx_);
+    std::vector<text::TokenProb> tokens;
+    for (int s = 0; s < n_segments; ++s) {
+        const int nt = whisper_full_n_tokens_from_state(state_, s);
+        for (int t = 0; t < nt; ++t) {
+            const whisper_token_data d = whisper_full_get_token_data_from_state(state_, s, t);
+            const char* piece = whisper_full_get_token_text_from_state(ctx_, state_, s, t);
+            if (d.id < eot && piece) tokens.push_back({piece, d.p});
+        }
+    }
+    words_ = text::groupWords(tokens);
 }

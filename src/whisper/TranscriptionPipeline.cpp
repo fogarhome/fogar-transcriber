@@ -195,6 +195,10 @@ void TranscriptionPipeline::decodeChunk(const Job& job) {
     }
     // The raw text feeds the prompt and the final; the client sees it with its rules applied.
     utterance_text_ += text;
+    if (cfg_.uncertain_threshold > 0.0) {
+        const auto& w = decoder_->lastWords();
+        utterance_words_.insert(utterance_words_.end(), w.begin(), w.end());
+    }
     const std::string shown = cfg_.replacements.apply(text).text;
     safeCall("onSegment", cb_.onSegment, job.utterance, utterance_index_, shown,
              job.chunk.start_sample / 16, job.chunk.end_sample / 16);
@@ -219,10 +223,12 @@ void TranscriptionPipeline::finish(const Job& job) {
     try {
         if (cfg_.before_text_rules) cfg_.before_text_rules();
         text::FinalText ft = text::buildFinalText(replaced.text, cfg_.text_mode, cfg_.vocabulary, cfg_.refiner,
-                                                  cfg_.refiner_timeout);
+                                                  cfg_.refiner_timeout, utterance_words_,
+                                                  cfg_.uncertain_threshold);
         f.text = std::move(ft.text);
         f.raw_text = std::move(ft.raw);
         f.edits = std::move(ft.kinds);
+        f.uncertain = std::move(ft.uncertain);
     } catch (...) {
         Log::warn("Text rules failed");   // fixed string: the text is personal data
         f.text = replaced.text;
@@ -238,6 +244,7 @@ void TranscriptionPipeline::finish(const Job& job) {
     else if (job.reason == EndReason::SilenceTimeout) f.reason = "silence_timeout";
 
     utterance_text_.clear();
+    utterance_words_.clear();
     utterance_index_ = 0;
     gpu_timeout_ = false;
     decode_error_ = false;

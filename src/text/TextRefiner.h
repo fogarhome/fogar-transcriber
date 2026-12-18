@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "text/TextPipeline.h"
+#include "text/Uncertain.h"
 
 // Optional second pass over the rules' output (an LLM, behind TEXT_LLM_URL; off by default).
 // The contract is what matters here, not the refiner: whatever it does (absent, slower than
@@ -69,14 +70,18 @@ struct FinalText {
     std::string text;                // what the client shows
     std::string raw;                 // before cleaning (Whisper + replacements)
     std::vector<std::string> kinds;  // one per edit; never the user's text
+    std::vector<UncertainWord> uncertain;   // layer 5: marks over `text`, which it never changes
 };
 
 /// The final's text: `replaced` (Whisper's text after the client's replacements) cleaned
 /// by the rules (mode "clean"), then optionally refined. Mode "literal" changes nothing
-/// and never reaches the refiner. Pure apart from the refiner's own thread.
+/// and never reaches the refiner. With `uncertain_threshold` > 0 and the utterance's word
+/// probabilities, the doubtful words of the final text are marked (also in "literal": over the
+/// replaced text). Pure apart from the refiner's own thread.
 inline FinalText buildFinalText(const std::string& replaced, const std::string& mode,
                                 const std::vector<std::string>& vocabulary,
-                                const std::shared_ptr<TextRefiner>& refiner, std::chrono::milliseconds timeout) {
+                                const std::shared_ptr<TextRefiner>& refiner, std::chrono::milliseconds timeout,
+                                const std::vector<WordProb>& words = {}, double uncertain_threshold = 0.0) {
     TextInput in;
     in.raw = replaced;
     in.vocabulary = vocabulary;
@@ -87,6 +92,7 @@ inline FinalText buildFinalText(const std::string& replaced, const std::string& 
     f.text = std::move(out.text);
     for (const auto& e : out.edits) f.kinds.push_back(e.kind);
     if (mode != "literal") f.text = refineOrFallback(refiner, f.text, vocabulary, timeout);
+    f.uncertain = markUncertain(f.text, words, uncertain_threshold, vocabulary);
     return f;
 }
 

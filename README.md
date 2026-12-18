@@ -178,6 +178,7 @@ docker compose up -d --build     # builds fogar-transcriber:latest and starts th
 | `--whisper-temperature F` | `0.0` | Initial sampling temperature (`0.0` = greedy, fastest for streaming) |
 | `--whisper-temperature-inc F` | `0.0` | Temperature increment on repetition fallback, WS path (`0.0` disables fallback) |
 | `--whisper-temperature-inc-http F` | `0.2` | Same, but for `POST /v1/audio/transcriptions` only — whisper.cpp's own upstream default |
+| `--uncertain-p-threshold F` | `0.65` | Words with a Whisper probability below this go in `final.uncertain` (`UNCERTAIN_P_THRESHOLD`; `0` = off). Marks only, never changes the text; see "Doubtful words" |
 | `--whisper-no-speech-thold F` | `0.3` | Probability threshold to reject non-speech segments |
 | `--whisper-logprob-thold F` | `-0.7` | Log-prob threshold to reject low-confidence segments (`-1.0` disables) |
 | `--max-upload-bytes N` | `26214400` (25 MB) | Max body size for the HTTP API (`/v1/audio/transcriptions`, `/v1/audio/stream`) |
@@ -285,6 +286,35 @@ ws.send(float_samples.tobytes())
 ```
 
 The server decodes the last chunk and sends its `segment` and the `final`; the connection stays open for the next utterance. There is no end-of-session message: the client closes the WebSocket, and audio sent after the last `commit` is discarded.
+
+### Doubtful words
+
+The `final` may carry `uncertain`: `[{"start", "end", "p", "suggestion"?}]`, the words of `final.text` whose Whisper
+probability `p` (the lowest among the word's tokens) is below `UNCERTAIN_P_THRESHOLD` (default `0.65`, `0` = off).
+**It only marks: `text` never changes.** `start`/`end` are offsets in `text` in Unicode code points (not bytes). If a flagged
+word sounds like a single-word term of the session `vocabulary` (a small Spanish phonetic key: silent `h`, `v`=`b`, `ll`=`y`,
+`z`=`s`, `c`=`s` before `e`/`i`, `qu`/`k`/`c`=`k` otherwise, `g`=`j` before `e`/`i`...), the term goes in `suggestion`. The key is
+Spanish-only: on English terms it can suggest wrongly («vas» → «Bash») or miss («Git»). A word that the text rules,
+the replacements or the LLM pass rewrote or removed loses its flag. In `literal` mode the flags are still reported. `segment`
+and `partial` never carry it. Details: `clients/API_GUIDE.md`.
+
+The threshold comes from the E3 measurement (production model, turbo q8_0 with beam 5, on CPU; 25 real-voice FLEURS clips and 40
+synthetic technical clips, 2307 words, 96 of them wrong). The combined figures are pulled up by the synthetic clips, so **read the
+real-voice rows**:
+
+| `UNCERTAIN_P_THRESHOLD` | flags per 100 words | wrong words caught | flags that were real errors |
+|---|---|---|---|
+| **0.65, real voice only (FLEURS)** | **2.6** | **22 %** | **20 %** |
+| 0.65, synthetic technical clips only | 11.8 | 73 % | 63 % |
+| 0.65, both (65 clips) | 4.7 | 51 % | 45 % |
+| 0.5, both | 2.0 | 30 % | 63 % |
+| 0.7, both | 5.5 | 55 % | 42 % |
+| 0.8, both | 7.7 | 60 % | 33 % |
+
+**On real voice, about 4 of 5 flags at 0.65 are not errors, and only about a fifth of the wrong words are flagged.** Flags follow
+the errors, and the technical clips are synthetic voices with many English terms; the sample is small (41 wrong words on real
+voice). **Clients should not show the marks by default** until the threshold is measured on real dictations. The bench scripts and the full tables live outside the repo
+(`fogar-bench/e3` on the build host).
 
 ## HTTP Endpoints
 

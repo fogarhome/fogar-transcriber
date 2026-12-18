@@ -37,6 +37,13 @@ struct ServerConfig {
     float whisper_no_speech_thold = 0.3f;   // probability threshold to reject non-speech segments
     float whisper_logprob_thold = -0.7f;    // log-prob threshold to reject low-confidence segments (-1.0=disabled)
 
+    // Final text, layer 5: words whose probability is below this go in final.uncertain
+    // (0 = off). Marks only, never changes the text. 0.65 comes from the E3 bench (README, "Doubtful
+    // words"): about 5 flags per 100 words over a mixed bench, but on real voice alone 2.6 per 100
+    // with ~22 % of the wrong words caught and ~20 % precision (4 of 5 flags are not errors). Clients
+    // should not show the marks by default until it is measured on real dictations.
+    float uncertain_p_threshold = 0.65f;
+
     // VAD silence gating (Silero, via whisper.cpp public API)
     std::string vad_model_path = "third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin";
     float vad_threshold       = 0.5f;

@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "text/Uncertain.h"
+
 struct whisper_context;
 struct whisper_state;
 
@@ -15,6 +17,13 @@ public:
     /// `prompt` is the text that precedes the chunk (may be empty). `partial` marks a
     /// throwaway guess over the open chunk. Throws on failure.
     virtual std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial) = 0;
+
+    /// Per-word probabilities of the last decode() that returned, in order, so that the words
+    /// joined are its text. Empty if the decoder has none (the default). Personal data.
+    virtual const std::vector<text::WordProb>& lastWords() const { return no_words_; }
+
+private:
+    inline static const std::vector<text::WordProb> no_words_{};
 };
 
 /// Whisper decoder: one pass per chunk, with the full 30 s encoder context.
@@ -40,12 +49,17 @@ public:
 
     std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial) override;
 
+    const std::vector<text::WordProb>& lastWords() const override { return words_; }
+
     /// Language actually used: "auto" is locked to the one detected in the first chunk
     /// (never in a partial, which may hold too little speech).
     const std::string& language() const { return params_.language; }
 
 private:
+    void collectWords(int n_segments);
+
     whisper_context* ctx_;
     whisper_state* state_ = nullptr;
     Params params_;
+    std::vector<text::WordProb> words_;
 };
