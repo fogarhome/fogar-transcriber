@@ -8,6 +8,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -50,9 +51,10 @@ public:
         std::vector<std::string> edits;    // kinds of rule edits only
         int vocabulary_used = 0;           // how many session terms went into the prompt (a count, never the terms)
         bool complete = true;
+        int64_t session_start_ms = 0;      // when the session that produced it started (Unix epoch)
     };
 
-    enum class AppendResult { Stored, Full, Error };
+    enum class AppendResult { Stored, Full, Erased, Error };
 
     static constexpr size_t kMinSubjectLength = 16;
     static constexpr size_t kMaxSubjectLength = 128;
@@ -76,15 +78,20 @@ public:
     /// Purges expired records now and then on a timer, until the destructor. Call once.
     void startPurgeTimer();
 
-    /// Stores one record. Full = it would pass max_bytes (dropped); Error = invalid subject or I/O error.
+    static int64_t nowMs();
+
+    /// Stores one record. Full = it would pass max_bytes (dropped); Erased = the subject was erased at or
+    /// after the start of the session that produced it (dropped: an erase is final, even for a session
+    /// that was already open); Error = invalid subject or I/O error.
     AppendResult append(const Record& record);
 
     /// Every record of the subject as {"subject", "records":[...]} (oldest first), or nullopt if none.
     std::optional<nlohmann::json> exportSubject(const std::string& subject);
 
-    /// Deletes the subject's records. Returns how many were removed (0 = there were none).
-    /// Throws std::runtime_error if they could not be deleted.
-    size_t eraseSubject(const std::string& subject);
+    /// Deletes the subject's records and remembers when (`now_ms`): from then on, records of sessions that
+    /// started before it are refused (AppendResult::Erased), whether or not anything was stored. Returns how
+    /// many records were removed (0 = there were none). Throws std::runtime_error if they could not be deleted.
+    size_t eraseSubject(const std::string& subject, int64_t now_ms = nowMs());
 
     /// Deletes the records older than the retention, as of `now_ms`. Returns how many.
     size_t purgeExpired(int64_t now_ms);
@@ -97,6 +104,10 @@ private:
     const Config cfg_;
     mutable std::mutex mutex_;
     uint64_t total_bytes_ = 0;      // guarded by mutex_
+    // subject -> when it was erased. Memory only, one entry per erased subject (bounded by the number of
+    // erasures); a restart ends every open session, so nothing older than the restart can still append.
+    // shortcut: never pruned.
+    std::unordered_map<std::string, int64_t> erased_at_ms_;   // guarded by mutex_
     std::mt19937_64 rng_;           // guarded by mutex_
 
     std::thread purge_thread_;

@@ -335,7 +335,10 @@ private:
 
         // Records are kept only with consent and a subject and a store: all three, else nothing.
         collect_ = opts.data_consent && !opts.subject.empty() && usage_store_ != nullptr;
-        if (collect_) subject_ = opts.subject;
+        if (collect_) {
+            subject_ = opts.subject;
+            usage_session_start_ms_ = UsageStore::nowMs();
+        }
 
         try {
             if (cfg_.vad_model_path.empty()) throw std::runtime_error("no VAD model configured (--vad-model)");
@@ -426,9 +429,11 @@ private:
         r.edits = f.edits;
         r.vocabulary_used = vocabulary_used_;
         r.complete = f.complete;
+        r.session_start_ms = usage_session_start_ms_;
         switch (usage_store_->append(r)) {
             case UsageStore::AppendResult::Stored: break;
             case UsageStore::AppendResult::Full: InferenceStats::instance().addRejected("usage_store_full"); break;
+            case UsageStore::AppendResult::Erased: InferenceStats::instance().addRejected("usage_store_erased"); break;
             case UsageStore::AppendResult::Error:
                 InferenceStats::instance().addRejected("usage_store_error");
                 Log::warn("Usage record not stored (write error)", session_id_);
@@ -607,6 +612,7 @@ private:
     std::shared_ptr<UsageStore> usage_store_;
     bool collect_ = false;
     std::string subject_;              // personal data: never logged
+    int64_t usage_session_start_ms_ = 0;
     int vocabulary_used_ = 0;
 
     // The read thread writes pipeline_ once (start) and the watchdog reads it: guarded.

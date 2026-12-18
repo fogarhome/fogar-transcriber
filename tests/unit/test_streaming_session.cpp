@@ -1178,3 +1178,29 @@ TEST_F(UsageDataSessionTest, FullStoreDropsTheRecordAndCountsItWithoutTheSubject
     EXPECT_EQ(metrics.find(kSubject), std::string::npos);
     EXPECT_TRUE(storedFiles(dir_).empty());
 }
+
+TEST_F(UsageDataSessionTest, AnEraseWhileTheSessionIsOpenStopsItsRecordsAndANewSessionStoresAgain) {
+    useRealModel();
+    openStore();
+    const auto port = startServer();
+    auto client = connect(port);
+    client.start({{"language", "en"}, {"partials", false}, {"subject", kSubject}, {"data_consent", true}});
+    dictate(client);
+    ASSERT_TRUE(waitForRecords(1));
+
+    usage_store_->eraseSubject(kSubject);   // what DELETE /v1/data/{subject} does
+    EXPECT_TRUE(storedFiles(dir_).empty());
+    const std::string before = InferenceStats::instance().getMetrics();
+    dictate(client);                         // the same open session, consent still on
+    for (int i = 0; i < 50 && InferenceStats::instance().getMetrics() == before; ++i) std::this_thread::sleep_for(100ms);
+    EXPECT_TRUE(storedFiles(dir_).empty());
+    const std::string metrics = InferenceStats::instance().getMetrics();
+    EXPECT_NE(metrics.find("transcription_rejected_total{reason=\"usage_store_erased\"}"), std::string::npos) << metrics;
+    EXPECT_EQ(metrics.find(kSubject), std::string::npos);
+
+    std::this_thread::sleep_for(20ms);
+    auto fresh = connect(port);
+    fresh.start({{"language", "en"}, {"partials", false}, {"subject", kSubject}, {"data_consent", true}});
+    dictate(fresh);
+    EXPECT_TRUE(waitForRecords(1));
+}

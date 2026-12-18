@@ -141,6 +141,11 @@ std::string UsageStore::startupError(const Config& config, bool auth_enabled) {
     return "";
 }
 
+// static
+int64_t UsageStore::nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 UsageStore::UsageStore(Config config) : cfg_(std::move(config)) {
     if (cfg_.dir.empty()) throw std::runtime_error("usage store: no directory");
     std::error_code ec;
@@ -227,6 +232,10 @@ UsageStore::AppendResult UsageStore::append(const Record& r) {
         const std::string content = rec.dump(-1, ' ', false, json::error_handler_t::replace);
 
         std::lock_guard<std::mutex> lock(mutex_);
+        if (const auto erased = erased_at_ms_.find(r.subject);
+            erased != erased_at_ms_.end() && r.session_start_ms <= erased->second) {
+            return AppendResult::Erased;
+        }
         const uint64_t cost = accounted(content.size());
         if (cfg_.max_bytes > 0 && total_bytes_ + cost > cfg_.max_bytes) return AppendResult::Full;
 
@@ -274,10 +283,11 @@ std::optional<json> UsageStore::exportSubject(const std::string& subject) {
     });
 }
 
-size_t UsageStore::eraseSubject(const std::string& subject) {
+size_t UsageStore::eraseSubject(const std::string& subject, int64_t now_ms) {
     if (!isValidSubject(subject)) return 0;
     return guarded([&]() -> size_t {
         std::lock_guard<std::mutex> lock(mutex_);
+        erased_at_ms_[subject] = now_ms;   // first, and even if nothing is stored: sessions already open must stop too
         const fs::path dir = fs::path(cfg_.dir) / subject;
         if (!isRealDirectory(dir)) return 0;
 

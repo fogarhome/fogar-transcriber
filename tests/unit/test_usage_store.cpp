@@ -293,3 +293,33 @@ TEST_F(UsageStoreTest, IoErrorsCarryNoPathAndSoNoSubject) {
     }
     EXPECT_TRUE(store.exportSubject(kAlice).has_value());
 }
+
+TEST_F(UsageStoreTest, AnEraseIsFinalForSessionsThatWereOpenBeforeIt) {
+    UsageStore store(config());
+    auto from_session = [&](const std::string& subject, int64_t session_start) {
+        auto r = record(subject, kNow + 5000);
+        r.session_start_ms = session_start;
+        return r;
+    };
+    ASSERT_EQ(store.append(from_session(kAlice, kNow - 1000)), UsageStore::AppendResult::Stored);
+
+    EXPECT_EQ(store.eraseSubject(kAlice, kNow), 1u);   // the DELETE
+    // The same session keeps dictating: refused, and nothing comes back to the disk.
+    EXPECT_EQ(store.append(from_session(kAlice, kNow - 1000)), UsageStore::AppendResult::Erased);
+    EXPECT_EQ(store.append(from_session(kAlice, kNow)), UsageStore::AppendResult::Erased);   // same millisecond: refused
+    EXPECT_FALSE(fs::exists(fs::path(config().dir) / kAlice));
+    EXPECT_TRUE(files(config().dir).empty());
+    // Another user is not affected, and a session that started after the erase stores again.
+    EXPECT_EQ(store.append(from_session(kBob, kNow - 1000)), UsageStore::AppendResult::Stored);
+    EXPECT_EQ(store.append(from_session(kAlice, kNow + 1)), UsageStore::AppendResult::Stored);
+    EXPECT_TRUE(store.exportSubject(kAlice).has_value());
+}
+
+TEST_F(UsageStoreTest, EraseBlocksOpenSessionsEvenWhenNothingWasStored) {
+    UsageStore store(config());
+    EXPECT_EQ(store.eraseSubject(kAlice, kNow), 0u);
+    auto r = record(kAlice);
+    r.session_start_ms = kNow - 1;
+    EXPECT_EQ(store.append(r), UsageStore::AppendResult::Erased);
+    EXPECT_TRUE(files(config().dir).empty());
+}
