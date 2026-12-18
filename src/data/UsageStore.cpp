@@ -24,6 +24,7 @@ constexpr const char* kTempPrefix = ".tmp-";
 constexpr size_t kMaxRecordFileBytes = 16u * 1024 * 1024;   // a bigger file is not ours: not read
 constexpr int64_t kDayMs = 24ll * 60 * 60 * 1000;
 constexpr uint64_t kBlockBytes = 4096;
+constexpr uint64_t kMaxBytesLimit = 1ull << 50;   // 1 PiB
 
 /// What a file of `bytes` costs on disk, which is what USAGE_DATA_MAX_BYTES is meant to bound:
 /// a 300-byte record still takes a block.
@@ -137,6 +138,10 @@ std::string UsageStore::startupError(const Config& config, bool auth_enabled) {
     }
     if (config.retention_days < 0 || config.retention_days > 36500) {
         return "Invalid USAGE_DATA_RETENTION_DAYS: must be 0 (keep forever) to 36500";
+    }
+    // A negative number parsed as unsigned wraps to something enormous; one below a block holds nothing.
+    if (config.max_bytes != 0 && (config.max_bytes < kBlockBytes || config.max_bytes > kMaxBytesLimit)) {
+        return "Invalid USAGE_DATA_MAX_BYTES: must be 0 (unlimited) or between 4096 and 1 PiB";
     }
     return "";
 }

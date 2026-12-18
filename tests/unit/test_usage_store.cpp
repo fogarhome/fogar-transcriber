@@ -323,3 +323,21 @@ TEST_F(UsageStoreTest, EraseBlocksOpenSessionsEvenWhenNothingWasStored) {
     EXPECT_EQ(store.append(r), UsageStore::AppendResult::Erased);
     EXPECT_TRUE(files(config().dir).empty());
 }
+
+TEST(UsageStoreSubject, AbsurdLimitsAreRefusedAtStartup) {
+    UsageStore::Config c;
+    c.dir = "/tmp/x";
+    for (int days : {-1, 36501}) {
+        c.retention_days = days;
+        EXPECT_NE(UsageStore::startupError(c, true), "") << days;
+    }
+    c.retention_days = 90;
+    for (uint64_t bytes : {uint64_t(1), uint64_t(4095), uint64_t(1) << 51, ~uint64_t(0), static_cast<uint64_t>(-5)}) {
+        c.max_bytes = bytes;   // the last two are what "-1" and "-5" become when parsed as unsigned
+        EXPECT_NE(UsageStore::startupError(c, true), "") << bytes;
+    }
+    for (uint64_t bytes : {uint64_t(0), uint64_t(4096), uint64_t(1) << 30, uint64_t(1) << 50}) {
+        c.max_bytes = bytes;
+        EXPECT_EQ(UsageStore::startupError(c, true), "") << bytes;
+    }
+}
