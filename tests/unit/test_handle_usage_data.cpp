@@ -142,6 +142,25 @@ TEST_F(HandleUsageDataTest, ExportReturnsTheSubjectsRecordsOnly) {
     EXPECT_EQ(res->body().find("other"), std::string::npos);
 }
 
+TEST_F(HandleUsageDataTest, EveryResponseIsUncachedAndNotSniffable) {
+    const std::vector<std::pair<http::verb, std::string>> requests = {
+        {http::verb::get, "/v1/data/" + kAlice},                  // 200
+        {http::verb::get, "/v1/data/" + std::string(30, 'z')},    // 404
+        {http::verb::get, "/v1/data/short"},                      // 400
+        {http::verb::delete_, "/v1/data/" + kBob},                // 204
+    };
+    for (const auto& [verb, target] : requests) {
+        const auto res = call(verb, target);
+        ASSERT_TRUE(res.has_value()) << target;
+        EXPECT_EQ((*res)[http::field::cache_control], "no-store") << target;
+        EXPECT_EQ((*res)["X-Content-Type-Options"], "nosniff") << target;
+    }
+    const auto unauthorized = call(http::verb::get, "/v1/data/" + kAlice, "wrong");
+    EXPECT_EQ(unauthorized->result(), http::status::unauthorized);
+    EXPECT_EQ((*unauthorized)[http::field::cache_control], "no-store");
+    EXPECT_EQ((*unauthorized)["X-Content-Type-Options"], "nosniff");
+}
+
 TEST_F(HandleUsageDataTest, ExportOfAnUnknownSubjectIs404) {
     EXPECT_EQ(call(http::verb::get, "/v1/data/" + std::string(30, 'z'))->result(), http::status::not_found);
 }

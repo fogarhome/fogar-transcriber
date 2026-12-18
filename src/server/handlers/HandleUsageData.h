@@ -24,6 +24,7 @@
  * - DELETE: 204, or 404 if nothing was stored (so a repeat is a 404, never an error).
  * - A subject that is not 16-128 characters of A-Za-z0-9_- is a 400, and never touches the disk.
  *
+ * Every response carries Cache-Control: no-store and X-Content-Type-Options: nosniff.
  * The subject and the texts are never logged: only the number of records.
  */
 namespace HandleUsageData {
@@ -53,9 +54,15 @@ inline std::string startupError(const ServerConfig& cfg) {
     return UsageStore::startupError(storeConfig(cfg));
 }
 
-inline void handle(const http::request<http::string_body>& req, SendFn send, const ServerConfig& cfg,
+inline void handle(const http::request<http::string_body>& req, SendFn plain_send, const ServerConfig& cfg,
                    const std::shared_ptr<AuthManager>&, UsageStore& store) {
     const unsigned v = req.version();
+    // Every answer, errors and 204 included: personal data must not be cached or sniffed into another type.
+    const auto send = [&plain_send](http::response<http::string_body> res) {
+        res.set(http::field::cache_control, "no-store");
+        res.set("X-Content-Type-Options", "nosniff");
+        plain_send(std::move(res));
+    };
     if (cfg.usage_data_token.empty()) {
         send(HandleCandidates::error(http::status::forbidden, "The data endpoints are not configured", v));
         return;
@@ -88,9 +95,7 @@ inline void handle(const http::request<http::string_body>& req, SendFn send, con
             return;
         }
         Log::info("Usage data exported (records=" + std::to_string((*data)["records"].size()) + ")");
-        auto res = HandleCandidates::reply(http::status::ok, *data, v);
-        res.set(http::field::cache_control, "no-store");
-        send(std::move(res));
+        send(HandleCandidates::reply(http::status::ok, *data, v));
     } else {   // DELETE: the router only sends these two methods here
         size_t removed = 0;
         try {
