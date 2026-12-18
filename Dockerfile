@@ -113,7 +113,8 @@ WORKDIR /app
 COPY --from=builder /app/build/fogar-transcriber /app/fogar-transcriber
 COPY scripts/generate_certs.sh /app/generate_certs.sh
 
-RUN mkdir -p /app/models && chown -R appuser:appuser /app
+# /app/usage-data: mount point of the usage store (USAGE_DATA_DIR); a named volume copies this ownership.
+RUN mkdir -p /app/models /app/usage-data && chown -R appuser:appuser /app
 USER appuser
 
 EXPOSE 8003

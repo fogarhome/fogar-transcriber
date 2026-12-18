@@ -46,3 +46,8 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [ gpu ]
+
+# Usage data: uncomment this block together with the usage-data mount above, and set USAGE_DATA_DIR=/app/usage-data
+# and USAGE_DATA_TOKEN in .env. A named volume starts out owned by appuser, as /app/usage-data is in the image.
+# volumes:
+#   usage-data:
