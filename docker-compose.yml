@@ -25,6 +25,9 @@ services:
     ]
     volumes:
       - ./models:/app/models
+      # Usage data store (USAGE_DATA_DIR=/app/usage-data): its own volume, never the models or the logs.
+      # The container runs as appuser, which must own it.
+      # - usage-data:/app/usage-data
       # Mount SSL certs if needed
       # - ./server.crt:/app/server.crt
       # - ./server.key:/app/server.key

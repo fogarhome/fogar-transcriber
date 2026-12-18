@@ -92,6 +92,8 @@ Must be the **first message** of the session. The server does not accept audio u
 | `vocabulary` | string[] | no | Up to 100 terms of 1–40 bytes, most important first (names, technical words). The server turns them into a Whisper prompt (`Glosario: a, b, c.`) and keeps as many as fit in 140 tokens, dropping from the end of the list; `ready.config.vocabulary_used` says how many. It goes after `prompt`, right before the context Whisper gets from the utterance so far: Whisper keeps only the last ~223 prompt tokens, so a long `prompt` is cut from its start, never the vocabulary. The operator's style prompt (`--whisper-style-prompt`), if set, goes before the client's `prompt` and only when there is a vocabulary; it is not counted in the 140 tokens and is among the first things cut when the prompt is too long |
 | `replacements` | object[] | no | Up to 200 rules `{"id", "from", "to"}`: `from` and `to` 1–60 bytes, `id` 1–64 characters of `A-Z a-z 0-9 _ -`. Applied to `segment`, `partial` and `final` text: whole words, case-insensitive (also for accented capitals), longest `from` first (equal length: first in the list), `to` written exactly as given. Literal text, never regular expressions. Word boundaries are checked only around the match, so a `from` starting or ending with punctuation can match next to more punctuation |
 | `text_mode` | string | no | `"clean"` (default) or `"literal"`; anything else, including `null`, gives `INVALID_CONFIG` (on purpose: omit the field for the default). In `clean` mode the **`final` text only** goes through deterministic text rules (see `final`): self-corrections, fillers, spoken numbers, dictated punctuation and lists. `literal` leaves it as Whisper wrote it (plus `replacements`). Echoed in `ready.config.text_mode`. An older server ignores the field, so check the echo |
+| `subject` | string | no | An opaque pseudonym for the user, computed by the **gateway** (an HMAC with a key only it holds, no personal data): 16–128 characters of `A-Z a-z 0-9 _ -`. Anything else, including `null` and an empty string, gives `INVALID_CONFIG`. The transcriber has no other identity: it uses this only as the key of the stored data (see [Usage data](#usage-data-opt-in-get-and-delete-v1datasubject)), never as a metrics label and never in a log |
+| `data_consent` | bool | no | Default `false`. `true` = the user agreed that this session's texts are kept. With a `subject` and a server store (`USAGE_DATA_DIR`), every `final` with text is stored; otherwise nothing is. Echoed as `ready.config.data_collection`. Not a boolean gives `INVALID_CONFIG` |
 
 `vocabulary` and `replacements` are personal data: the server never logs them, only how many there are. An older server ignores unknown `start` fields, so check `ready.config.vocabulary_used` and `replacements_used` before relying on them.
 
@@ -175,12 +177,13 @@ All server messages are JSON **text WebSocket frames**.
     "endpointing": {"silence_ms": 1200},
     "text_mode": "clean",
     "vocabulary_used": 0,
-    "replacements_used": 0
+    "replacements_used": 0,
+    "data_collection": false
   }
 }
 ```
 
-`config` echoes the active settings; `endpointing` is `null` when it is off. `vocabulary_used` is how many `vocabulary` terms fit in the prompt; `replacements_used` how many rules are active.
+`config` echoes the active settings; `endpointing` is `null` when it is off. `vocabulary_used` is how many `vocabulary` terms fit in the prompt; `replacements_used` how many rules are active. `data_collection` is `true` only when this session's texts are being stored (consent given, a valid `subject` and a server store); it never carries the subject. An older server omits it, so a client that must be sure nothing is stored should treat a missing field as unknown, not as `false`.
 
 ---
 
@@ -303,7 +306,7 @@ Sent when this session's chunks are waiting for a free inference slot.
 | `AUTH_FAILED` | yes | The token is wrong |
 | `NOT_STARTED` | no | Audio, `commit` (or any other message) was sent before `start` |
 | `ALREADY_STARTED` | no | A second `start` |
-| `INVALID_CONFIG` | no | A `start` field has the wrong type or value (`language`, `partials`, `prompt`, `endpointing`, `text_mode`, `vocabulary`, `replacements`). The client may send `start` again |
+| `INVALID_CONFIG` | no | A `start` field has the wrong type or value (`language`, `partials`, `prompt`, `endpointing`, `text_mode`, `subject`, `data_consent`, `vocabulary`, `replacements`). The client may send `start` again |
 | `INVALID_MESSAGE` | no | JSON without a string `type` field |
 | `UNKNOWN_TYPE` | no | `type` field with an unknown value |
 | `PARSE_ERROR` | no | The text received is not valid JSON |
@@ -386,6 +389,36 @@ The whole body may be at most 24 KB (8 KB if this endpoint is off); a larger bod
 - At most 10 candidates, each pair once per request. `confidence` is the sound similarity, 0–1, truncated to 2 decimals.
 
 Errors: `401` (token), `400` (not a JSON object, wrong types, too many `applied`), `413` (a text over 2048 bytes). Error messages never echo the client's text, and the server never logs it.
+
+## Usage data (opt-in): GET and DELETE /v1/data/{subject}
+
+Off unless the operator sets `USAGE_DATA_DIR` (a directory on its own volume). The server then **refuses to start without `AUTH_TOKEN`**. Meant for the gateway; the transcriber holds no identity of its own.
+
+**What is stored**, only for sessions whose `start` has `data_consent: true` **and** a valid `subject`: one record per `final` that has text, **never audio**:
+
+```json
+{"v": 1, "subject": "…", "timestamp_ms": 1800000000000, "raw_text": "…", "text": "…",
+ "edits": ["self_correction"], "vocabulary_used": 3, "complete": true}
+```
+
+`edits` are kinds only; the vocabulary terms and the replacements are never stored. The format is open on purpose: readers must ignore unknown fields. The text the user finally sent (what teaches the vocabulary) is known only to the gateway; a later version will add it as a `sent` field next to `text`. Nothing in this server writes it yet.
+
+**Operator settings:** `USAGE_DATA_DIR` (empty = off), `USAGE_DATA_RETENTION_DAYS` (default 90, `0` = keep forever; purged at startup and every hour), `USAGE_DATA_MAX_BYTES` (default 1 GiB, `0` = unlimited; counted in 4 KiB blocks per record, as on disk; once reached, new records are dropped and counted in `transcription_rejected_total{reason="usage_store_full"}`, with no subject). Files are mode 0600 in directories 0700, written atomically, one directory per subject.
+
+**Endpoints** (same `Authorization: Bearer <token>`; the token is required, with auth off they answer `403`; it is checked before the subject):
+
+| Request | Answer |
+|---|---|
+| `GET /v1/data/{subject}` | `200` `{"subject", "records": [...]}`, oldest first (`Cache-Control: no-store`), or `404` if nothing is stored |
+| `DELETE /v1/data/{subject}` | `204`, or `404` if nothing was stored (a repeat is a `404`); `500` if the records could not be deleted, and then they are still there |
+
+A `{subject}` that is not 16–128 characters of `A-Z a-z 0-9 _ -` is a `400`; a missing or wrong token is a `401`.
+
+**Contract for the gateway:**
+- `subject` = HMAC(key, user id) in base64url or hex, at least 16 characters; the key never leaves the gateway. **Rotating the key unlinks every stored record at once** (they can no longer be exported or erased by user, only by retention): do it on purpose.
+- Send `data_consent: true` only after the user's explicit, revocable opt-in. To revoke: stop sending it and `DELETE` the subject. A session that is already open keeps storing until it ends, so close the user's sessions first, then `DELETE`.
+- `GET` answers the right of access; the whole history comes in one response, bounded by the retention and the store size.
+- Not part of this server: the user-facing endpoints and the consent screen (gateway). `POST /v1/audio/stream` takes no `subject` and stores nothing.
 
 ## Minimal Python example
 
