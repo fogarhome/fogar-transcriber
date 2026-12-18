@@ -3,10 +3,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "server/ServerConfig.h"
 #include "text/TextRefiner.h"
@@ -125,6 +128,17 @@ inline std::string composeInitialPrompt(const std::string& server, const std::st
     return out;
 }
 
+/// final.uncertain: [{start, end, p, suggestion?}], offsets in Unicode code points of final.text.
+inline nlohmann::json uncertainJson(const std::vector<text::UncertainWord>& words) {
+    nlohmann::json out = nlohmann::json::array();
+    for (const auto& w : words) {
+        nlohmann::json j = {{"start", w.start}, {"end", w.end}, {"p", std::round(w.p * 1000.0) / 1000.0}};
+        if (!w.suggestion.empty()) j["suggestion"] = w.suggestion;
+        out.push_back(std::move(j));
+    }
+    return out;
+}
+
 /// The pipeline for one session: Silero segmenter, Whisper decoder with the server's
 /// parameters plus the client's prompt. `ctx` is the shared model (ModelCache).
 inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& cfg, whisper_context* ctx,
@@ -161,6 +175,7 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
     pc.chunk_slot_timeout = chunk_slot_timeout;
     pc.replacements = text::Replacements(opts.replacements);
     pc.text_mode = opts.text_mode;
+    pc.uncertain_threshold = cfg.uncertain_p_threshold;
     pc.vocabulary = opts.vocabulary;
     pc.refiner = makeTextRefiner(cfg);
     pc.refiner_timeout = std::chrono::milliseconds(cfg.text_llm_timeout_ms);

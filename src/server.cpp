@@ -170,6 +170,9 @@ ServerConfig configFromEnv() {
     if (auto v = env("WHISPER_NO_SPEECH_THOLD"); !v.empty())
         cfg.whisper_no_speech_thold = std::stof(v);
 
+    if (auto v = env("UNCERTAIN_P_THRESHOLD"); !v.empty())
+        cfg.uncertain_p_threshold = std::stof(v);
+
     if (auto v = env("WHISPER_LOGPROB_THOLD"); !v.empty())
         cfg.whisper_logprob_thold = std::stof(v);
 
@@ -216,7 +219,7 @@ void printUsage(const char* binary) {
               << " [--whisper-beam-size N] [--whisper-threads N]"
               << " [--max-concurrent-inference N] [--model-cache-ttl N]"
               << " [--whisper-initial-prompt TEXT] [--whisper-style-prompt TEXT] [--session-timeout-sec N] [--handshake-timeout-sec N] [--auth-timeout-sec N] [--max-session-sec N] [--shutdown-timeout-sec N]"
-              << " [--whisper-temperature-inc-http F]"
+              << " [--whisper-temperature-inc-http F] [--uncertain-p-threshold F]"
               << " [--vad-model PATH] [--vad-threshold F] [--vad-min-speech-ms N]"
               << " [--vad-min-silence-ms N] [--vad-max-speech-s F] [--vad-speech-pad-ms N]"
               << " [--vad-samples-overlap F]"
@@ -241,7 +244,7 @@ void printUsage(const char* binary) {
     std::cout << "  WHISPER_BEAM_SIZE, WHISPER_THREADS, MAX_CONCURRENT_INFERENCE," << std::endl;
     std::cout << "  MODEL_CACHE_TTL, WHISPER_INITIAL_PROMPT, WHISPER_STYLE_PROMPT, SESSION_TIMEOUT_SEC, HANDSHAKE_TIMEOUT_SEC, AUTH_TIMEOUT_SEC, MAX_SESSION_SEC, SHUTDOWN_TIMEOUT_SEC," << std::endl;
     std::cout << "  WHISPER_TEMPERATURE, WHISPER_TEMPERATURE_INC, WHISPER_TEMPERATURE_INC_HTTP," << std::endl;
-    std::cout << "  WHISPER_NO_SPEECH_THOLD, WHISPER_LOGPROB_THOLD" << std::endl;
+    std::cout << "  WHISPER_NO_SPEECH_THOLD, WHISPER_LOGPROB_THOLD, UNCERTAIN_P_THRESHOLD (0 = off)" << std::endl;
     std::cout << "  MAX_UPLOAD_BYTES, MAX_AUDIO_DURATION_SEC" << std::endl;
     std::cout << "  ENABLE_HTTP_API (default false), ENABLE_METRICS (default true)" << std::endl;
     std::cout << "  ENABLE_VOCABULARY_API (default false), COMMON_WORDS_PATH" << std::endl;
@@ -321,6 +324,8 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.whisper_temperature_inc = std::stof(argv[++i]);
         } else if (arg == "--whisper-temperature-inc-http" && i + 1 < argc) {
             config.whisper_temperature_inc_http = std::stof(argv[++i]);
+        } else if (arg == "--uncertain-p-threshold" && i + 1 < argc) {
+            config.uncertain_p_threshold = std::stof(argv[++i]);
         } else if (arg == "--whisper-no-speech-thold" && i + 1 < argc) {
             config.whisper_no_speech_thold = std::stof(argv[++i]);
         } else if (arg == "--whisper-logprob-thold" && i + 1 < argc) {
@@ -398,6 +403,10 @@ int main(int argc, char* argv[]) {
                        "must be 1-100000, and MAX_QUEUED_AUDIO_SEC a number of seconds above 0");
             return 1;
         }
+        if (!(config.uncertain_p_threshold >= 0.0f && config.uncertain_p_threshold <= 1.0f)) {
+            Log::error("Invalid UNCERTAIN_P_THRESHOLD: must be 0 (off) to 1");
+            return 1;
+        }
         if (config.text_llm_timeout_ms < 1 || config.text_llm_timeout_ms > 10000) {
             Log::error("Invalid TEXT_LLM_TIMEOUT_MS: must be 1-10000");
             return 1;
@@ -433,6 +442,8 @@ int main(int argc, char* argv[]) {
                   "  temperature_inc=" + std::to_string(config.whisper_temperature_inc) +
                   "  no_speech_thold=" + std::to_string(config.whisper_no_speech_thold) +
                   "  logprob_thold=" + std::to_string(config.whisper_logprob_thold));
+        Log::info("Text:    uncertain_p_threshold=" + std::to_string(config.uncertain_p_threshold) +
+                  (config.uncertain_p_threshold > 0 ? "" : " (off)"));
         Log::info("Engine:  VAD segments, each chunk decoded once (protocol 2)");
         if (!config.whisper_initial_prompt.empty()) {
             Log::info("Whisper: initial_prompt=\"" + config.whisper_initial_prompt + "\"");

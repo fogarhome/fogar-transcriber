@@ -412,6 +412,7 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
         for (const auto& kind : final->edits) edits.push_back({{"kind", kind}});   // kinds only
         out["edits"] = std::move(edits);
     }
+    if (!final->uncertain.empty()) out["uncertain"] = uncertainJson(final->uncertain);
     const size_t len = final->text.size();
     l.unlock();
     pipeline.reset();   // before the model reference goes

@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 
+#include "server/SessionOptions.h"
 #include "text/TextRefiner.h"
 #include "text/Uncertain.h"
 
@@ -136,4 +137,17 @@ TEST(UncertainTest, CleanModeMarksOverTheCleanedTextAndLiteralOverTheRawOne) {
 TEST(UncertainTest, ATextFarFromTheWordsKeepsNoFlagsInsteadOfGuessingThem) {
     // A refiner (or anything else) that rewrote the whole text leaves nothing to map the words onto.
     EXPECT_TRUE(markUncertain("otra cosa distinta", {{" uno", 0.1f}, {" dos", 0.1f}}, 0.5, {}).empty());
+}
+
+TEST(UncertainTest, JsonHasOffsetsRoundedProbabilityAndSuggestionOnlyWhenThereIsOne) {
+    std::vector<UncertainWord> v(2);
+    v[0].start = 1; v[0].end = 4; v[0].p = 0.123456f;
+    v[1].start = 5; v[1].end = 9; v[1].p = 0.5f; v[1].suggestion = "Kubernetes";
+    const auto j = uncertainJson(v);
+    ASSERT_EQ(j.size(), 2u);
+    EXPECT_EQ(j[0]["start"], 1);
+    EXPECT_EQ(j[0]["end"], 4);
+    EXPECT_DOUBLE_EQ(j[0]["p"].get<double>(), 0.123);
+    EXPECT_FALSE(j[0].contains("suggestion"));
+    EXPECT_EQ(j[1]["suggestion"], "Kubernetes");
 }
