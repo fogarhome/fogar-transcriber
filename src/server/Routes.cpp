@@ -5,9 +5,11 @@
 #include "server/handlers/HandleMetrics.h"
 #include "server/handlers/HandleTranscribe.h"
 #include "server/handlers/HandleCandidates.h"
+#include "server/handlers/HandleUsageData.h"
 
 HttpRouter buildRouter(const ServerConfig& config,
-                       const std::shared_ptr<ConnectionLimiter>& limiter) {
+                       const std::shared_ptr<ConnectionLimiter>& limiter,
+                       const std::shared_ptr<UsageStore>& usage_store) {
     HttpRouter router;
 
     router.add(http::verb::get, "/health",
@@ -35,6 +37,15 @@ HttpRouter buildRouter(const ServerConfig& config,
             });
     }
 
+    if (usage_store) {
+        for (const auto verb : {http::verb::get, http::verb::delete_}) {
+            router.addPrefix(verb, HandleUsageData::kPrefix,
+                [usage_store](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
+                    HandleUsageData::handle(req, send, cfg, a, *usage_store);
+                });
+        }
+    }
+
     if (config.enable_http_api) {
         router.add(http::verb::post, "/v1/audio/transcriptions",
             [](const auto& req, SendFn send, const ServerConfig& cfg, const std::shared_ptr<AuthManager>& a) {
@@ -50,5 +61,6 @@ std::string enabledEndpoints(const ServerConfig& config) {
     if (config.enable_metrics)  s += ", GET /metrics";
     if (config.enable_http_api) s += ", POST /v1/audio/transcriptions, POST /v1/audio/stream";
     if (config.enable_vocabulary_api) s += ", POST /v1/vocabulary/candidates";
+    if (!config.usage_data_dir.empty()) s += ", GET /v1/data/{subject}, DELETE /v1/data/{subject}";
     return s;
 }

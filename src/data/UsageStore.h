@@ -81,6 +81,7 @@ public:
     std::optional<nlohmann::json> exportSubject(const std::string& subject);
 
     /// Deletes the subject's records. Returns how many were removed (0 = there were none).
+    /// Throws std::runtime_error if they could not be deleted.
     size_t eraseSubject(const std::string& subject);
 
     /// Deletes the records older than the retention, as of `now_ms`. Returns how many.

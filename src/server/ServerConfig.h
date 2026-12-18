@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <cfloat>
 
@@ -59,6 +60,12 @@ struct ServerConfig {
     bool enable_metrics  = true;  // GET /metrics (aggregate counters only)
     bool enable_vocabulary_api = false;   // POST /v1/vocabulary/candidates (text only, no GPU)
     std::string common_words_path;        // one lowercase word per line; empty = no replacement candidates
+
+    // Usage data (text pairs kept only with the user's consent, see data/UsageStore.h). Empty
+    // directory = off: nothing is stored and /v1/data/{subject} does not exist. Needs AUTH_TOKEN.
+    std::string usage_data_dir;
+    int usage_data_retention_days = 90;                      // 0 = keep forever
+    uint64_t usage_data_max_bytes = 1024ull * 1024 * 1024;   // 0 = unlimited
 
     // Optional LLM pass over the final text (TEXT_LLM_URL). Empty = off: no refiner is built and
     // nothing goes over the network. Past the timeout, or on any error, the final keeps the rules' text.

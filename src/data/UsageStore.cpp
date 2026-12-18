@@ -240,10 +240,8 @@ size_t UsageStore::eraseSubject(const std::string& subject) {
         }
     }
     fs::remove_all(dir, ec);   // does not follow symlinks
-    if (ec) {
-        Log::error("Usage store: could not delete a subject's directory");
-        return 0;
-    }
+    // A failed erase must never look like "nothing stored": the caller answers an error.
+    if (ec) throw std::runtime_error("usage store: could not delete the subject's records");
     total_bytes_ -= std::min(total_bytes_, bytes);
     return removed;
 }
