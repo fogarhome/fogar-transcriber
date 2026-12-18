@@ -295,18 +295,21 @@ the replacements or the LLM pass rewrote or removed loses its flag. In `literal`
 and `partial` never carry it. Details: `clients/API_GUIDE.md`.
 
 The threshold comes from the E3 measurement (production model, turbo q8_0 with beam 5, on CPU; 25 real-voice FLEURS clips and 40
-synthetic technical clips, 2307 words, 96 of them wrong):
+synthetic technical clips, 2307 words, 96 of them wrong). The combined figures are pulled up by the synthetic clips, so **read the
+real-voice rows**:
 
 | `UNCERTAIN_P_THRESHOLD` | flags per 100 words | wrong words caught | flags that were real errors |
 |---|---|---|---|
-| 0.5 | 2.0 | 30 % | 63 % |
-| 0.6 | 3.5 | 42 % | 49 % |
-| **0.65** | **4.7** | **51 %** | **45 %** |
-| 0.7 | 5.5 | 55 % | 42 % |
-| 0.8 | 7.7 | 60 % | 33 % |
+| **0.65, real voice only (FLEURS)** | **2.6** | **22 %** | **20 %** |
+| 0.65, synthetic technical clips only | 11.8 | 73 % | 63 % |
+| 0.65, both (65 clips) | 4.7 | 51 % | 45 % |
+| 0.5, both | 2.0 | 30 % | 63 % |
+| 0.7, both | 5.5 | 55 % | 42 % |
+| 0.8, both | 7.7 | 60 % | 33 % |
 
-Flags follow the errors: clean read speech got 2.6 per 100 words at 0.65, technical dictation 11.8. The sample is small and
-the technical clips are synthetic; repeat it with real dictations before trusting the recall. The bench scripts and the full tables live outside the repo
+**On real voice, about 4 of 5 flags at 0.65 are not errors, and only about a fifth of the wrong words are flagged.** Flags follow
+the errors, and the technical clips are synthetic voices with many English terms; the sample is small (41 wrong words on real
+voice). **Clients should not show the marks by default** until the threshold is measured on real dictations. The bench scripts and the full tables live outside the repo
 (`fogar-bench/e3` on the build host).
 
 ## HTTP Endpoints
