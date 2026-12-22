@@ -189,7 +189,7 @@ void TranscriptionPipeline::decodeChunk(const Job& job) {
     slot.reset();  // free the GPU before the callback, which may block on the socket
 
     if (blank(text)) return;
-    if (isHallucination(text) || text.find(text::kVocabularyPrefix) != std::string::npos) {
+    if (isHallucination(text, job.chunk.samples.size()) || text.find(text::kVocabularyPrefix) != std::string::npos) {
         Log::warn("Dropping hallucinated chunk (len=" + std::to_string(text.size()) + ")");
         return;
     }
@@ -280,7 +280,7 @@ void TranscriptionPipeline::maybePartial(std::unique_lock<std::mutex>& lock) {
 
     lock.lock();
     // A chunk or an end arrived meanwhile: this guess is already stale.
-    if (!queue_.empty() || stopping_ || blank(text) || isHallucination(text) ||
+    if (!queue_.empty() || stopping_ || blank(text) || isHallucination(text, audio.size()) ||
         text.find(text::kVocabularyPrefix) != std::string::npos) {
         return;
     }
