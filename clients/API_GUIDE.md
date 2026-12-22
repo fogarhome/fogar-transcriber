@@ -250,6 +250,8 @@ With a session `vocabulary` of `["Kubernetes"]`, a word Whisper was unsure of an
 | `buffer_full` | `false` | Audio was dropped by back-pressure (see `flow_control`) |
 | `queue_full` | `false` | Audio was dropped because the server's decode queue, all sessions together, was full |
 
+**Optional punctuation (off by default).** If the operator sets `PUNCTUATION_PORT`, a long final in Spanish that came out almost without marks (30 words or more, fewer than 5 % of them with a mark) gets punctuation and capitals in `text` from a small local model. Words, spaces and line breaks never change, `raw_text` keeps what Whisper wrote, `edits` does not mention it, and `literal` mode skips it. If that service is slow or down, `text` is the rules' output and the `final` arrives at most 1.7 s later.
+
 **Optional LLM pass (off, not implemented yet: `TEXT_LLM_URL` is currently ignored).** Once the client exists, if the operator sets `TEXT_LLM_URL`, a model may refine `text` once more after the rules (never `raw_text`, never in `literal` mode). It is off by default and clients cannot turn it on. It never costs the client an error: if it is slow (more than `TEXT_LLM_TIMEOUT_MS`, default 800), unreachable or fails, `text` is the rules' output, and the `final` arrives at most that long later. The server writes only counts and sizes to its logs, never `text`, `raw_text`, `edits` or the vocabulary.
 
 ---

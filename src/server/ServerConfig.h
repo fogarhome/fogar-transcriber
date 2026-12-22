@@ -80,4 +80,7 @@ struct ServerConfig {
     // nothing goes over the network. Past the timeout, or on any error, the final keeps the rules' text.
     std::string text_llm_url;
     int text_llm_timeout_ms = 800;
+
+    // Port of the local punctuation service (punctuation/), always on 127.0.0.1. 0 = off.
+    int punctuation_port = 0;
 };

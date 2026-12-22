@@ -63,7 +63,7 @@ public:
         // Text clean-up of the final only (segments and partials are never rewritten).
         std::string text_mode = "clean";                       // "clean" | "literal"
         std::vector<std::string> vocabulary;                   // client terms, for the rules (personal data)
-        std::shared_ptr<text::TextRefiner> refiner;            // optional LLM pass; null = rules only
+        std::shared_ptr<text::TextRefiner> refiner;            // optional pass; null = rules only
         std::chrono::milliseconds refiner_timeout{800};        // past it the final keeps the rules' text
         double uncertain_threshold = 0.0;                      // layer 5: flag words with p below it (0 = off)
         std::function<void()> before_text_rules;               // tests only: runs just before the text rules (may throw)

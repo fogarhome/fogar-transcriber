@@ -218,6 +218,9 @@ ServerConfig configFromEnv() {
     if (auto v = env("TEXT_LLM_TIMEOUT_MS"); !v.empty())
         cfg.text_llm_timeout_ms = std::stoi(v);
 
+    if (auto v = env("PUNCTUATION_PORT"); !v.empty())
+        cfg.punctuation_port = std::stoi(v);
+
     return cfg;
 }
 
@@ -243,6 +246,7 @@ void printUsage(const char* binary) {
               << " [--enable-http-api] [--disable-metrics]"
               << " [--enable-vocabulary-api] [--common-words PATH]"
               << " [--text-llm-url URL] [--text-llm-timeout-ms N]"
+              << " [--punctuation-port N]"
               << " [--usage-data-dir PATH] [--usage-data-retention-days N] [--usage-data-max-bytes N]" << std::endl;
     std::cout << "  --vad-model PATH           VAD (Silero) model file (default: third_party/whisper.cpp/models/ggml-silero-v5.1.2.bin)\n"
               << "  --vad-threshold F          VAD speech probability threshold (default: 0.5)\n"
@@ -264,6 +268,7 @@ void printUsage(const char* binary) {
     std::cout << "  ENABLE_HTTP_API (default false), ENABLE_METRICS (default true)" << std::endl;
     std::cout << "  ENABLE_VOCABULARY_API (default false), COMMON_WORDS_PATH" << std::endl;
     std::cout << "  TEXT_LLM_URL (default empty = off), TEXT_LLM_TIMEOUT_MS (default 800)" << std::endl;
+    std::cout << "  PUNCTUATION_PORT (default 0 = off; the local service of punctuation/)" << std::endl;
     std::cout << "  USAGE_DATA_DIR (default empty = off; needs USAGE_DATA_TOKEN), USAGE_DATA_RETENTION_DAYS (default 90, 0 = forever)," << std::endl;
     std::cout << "  USAGE_DATA_MAX_BYTES (default 1073741824, 0 = unlimited)" << std::endl;
     std::cout << "  LOG_LEVEL=debug (also print whisper.cpp/ggml INFO and DEBUG lines)" << std::endl;
@@ -389,6 +394,8 @@ ServerConfig parseArgs(int argc, char* argv[]) {
             config.text_llm_url = argv[++i];
         } else if (arg == "--text-llm-timeout-ms" && i + 1 < argc) {
             config.text_llm_timeout_ms = std::stoi(argv[++i]);
+        } else if (arg == "--punctuation-port" && i + 1 < argc) {
+            config.punctuation_port = std::stoi(argv[++i]);
         } else {
             // Drop anything after '=': "--auth-token=VALUE" must not print the secret.
             Log::error("Unknown argument: " + arg.substr(0, arg.find('=')));
@@ -432,6 +439,10 @@ int main(int argc, char* argv[]) {
         }
         if (config.text_llm_timeout_ms < 1 || config.text_llm_timeout_ms > 10000) {
             Log::error("Invalid TEXT_LLM_TIMEOUT_MS: must be 1-10000");
+            return 1;
+        }
+        if (config.punctuation_port < 0 || config.punctuation_port > 65535) {
+            Log::error("Invalid PUNCTUATION_PORT: must be 0 (off) to 65535");
             return 1;
         }
         if (!config.text_llm_url.empty()) {

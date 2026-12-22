@@ -92,11 +92,11 @@ TEST(TextRefiner, AnEmptyUrlBuildsNoRefiner) {
     ServerConfig cfg;
     EXPECT_TRUE(cfg.text_llm_url.empty());
     EXPECT_EQ(cfg.text_llm_timeout_ms, 800);
-    EXPECT_EQ(makeTextRefiner(cfg), nullptr);
-    // No HTTP client yet: a configured URL must not build a refiner either (no network,
-    // no held worker thread). The client PR changes this expectation.
+    EXPECT_EQ(makeTextRefiner(cfg, "es"), nullptr);
+    // No LLM client yet: a configured URL must not build a refiner either (no network,
+    // no held worker thread). The PR that adds it changes this expectation.
     cfg.text_llm_url = "http://llm.invalid/refine";
-    EXPECT_EQ(makeTextRefiner(cfg), nullptr);
+    EXPECT_EQ(makeTextRefiner(cfg, "es"), nullptr);
 }
 
 TEST(TextRefiner, TextModeValidation) {

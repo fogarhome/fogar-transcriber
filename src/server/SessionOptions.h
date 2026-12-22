@@ -11,6 +11,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "server/PunctuationClient.h"
 #include "server/ServerConfig.h"
 #include "text/TextRefiner.h"
 #include "text/TextRules.h"
@@ -115,12 +116,13 @@ inline SpeechSegmenter::Config segmenterConfig(const ServerConfig& cfg, const Se
     return sc;
 }
 
-/// The optional LLM pass over the final text. Null (no object, no network) unless TEXT_LLM_URL is
-/// set. shortcut: the HTTP client is not written yet, so even a configured URL builds no refiner
-/// (a no-op one would only hold the worker thread); the timeout/fallback contract is tested with
-/// fakes and ready for the client.
-inline std::shared_ptr<text::TextRefiner> makeTextRefiner(const ServerConfig&) {
-    return nullptr;
+/// The optional pass over the final text: the local punctuation service, only when its port is
+/// configured and only for Spanish, the one language it was measured with ("auto" does not say which
+/// it was). Else null: no object, no thread, no network.
+/// shortcut: there is no LLM client yet, so TEXT_LLM_URL builds nothing.
+inline std::shared_ptr<text::TextRefiner> makeTextRefiner(const ServerConfig& cfg, const std::string& language) {
+    if (cfg.punctuation_port == 0 || language != "es") return nullptr;
+    return std::make_shared<PunctuationClient>(static_cast<uint16_t>(cfg.punctuation_port));
 }
 
 /// Whisper's initial prompt: the server's prompt, its style prompt, the client's prompt, then the
@@ -187,8 +189,9 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
     pc.text_mode = opts.text_mode;
     pc.uncertain_threshold = cfg.uncertain_p_threshold;
     pc.vocabulary = opts.vocabulary;
-    pc.refiner = makeTextRefiner(cfg);
-    pc.refiner_timeout = std::chrono::milliseconds(cfg.text_llm_timeout_ms);
+    pc.refiner = makeTextRefiner(cfg, opts.language);
+    // A little over the client's own deadline, so it is the one that ends (and logs) a slow request.
+    pc.refiner_timeout = PunctuationClient::TIMEOUT + std::chrono::milliseconds(200);
 
     return std::make_unique<TranscriptionPipeline>(
         std::make_unique<SpeechSegmenter>(std::make_unique<SileroFrameVad>(cfg.vad_model_path, cfg.whisper_threads),

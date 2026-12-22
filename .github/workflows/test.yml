@@ -22,6 +22,12 @@ jobs:
       - name: Benchmark tests (no server, no models)
         run: python3 bench/test_bench.py -v
 
+      - name: Punctuation service tests (no model)
+        run: python3 punctuation/test_server.py
+
+      - name: Punctuation service image (build only)
+        run: docker build punctuation
+
       - name: Install dependencies
         run: |
           sudo apt-get update -qq

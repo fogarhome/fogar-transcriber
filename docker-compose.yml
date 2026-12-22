@@ -47,6 +47,31 @@ services:
               count: 1
               capabilities: [ gpu ]
 
+  # Punctuation for long run-on dictation (punctuation/). Off by default: get the model with
+  # punctuation/download-model.sh, set PUNCTUATION_PORT=8007 and COMPOSE_PROFILES=punctuation in .env.
+  # No env_file here: this service must not see the server's tokens.
+  punctuation:
+    profiles: [ punctuation ]
+    build: ./punctuation
+    image: fogar-punctuation:latest
+    container_name: fogar-punctuation
+    network_mode: host   # it only listens on 127.0.0.1
+    environment:
+      PUNCTUATION_PORT: ${PUNCTUATION_PORT:-8007}
+    volumes:
+      - ./models/punctuation:/models:ro
+    read_only: true
+    cap_drop: [ ALL ]
+    security_opt: [ "no-new-privileges:true" ]
+    mem_limit: 1g
+    cpus: 2
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 # Usage data: uncomment this block together with the usage-data mount above, and set USAGE_DATA_DIR=/app/usage-data
 # and USAGE_DATA_TOKEN in .env. A named volume starts out owned by appuser, as /app/usage-data is in the image.
 # volumes:
