@@ -67,7 +67,8 @@ TEST(HallucinationGuard, TwentySecondsOfFastSpeechIsNotHallucination) {
         "va a ser terrible";
     ASSERT_GT(text.size(), 500u);
     EXPECT_FALSE(isHallucination(text, 20 * kRate));
-    EXPECT_TRUE(isHallucination(text, 5 * kRate));
+    EXPECT_FALSE(isHallucination(text, 14 * kRate));   // 40 bytes per second
+    EXPECT_TRUE(isHallucination(text, 13 * kRate));
 }
 
 TEST(HallucinationGuard, APhraseThatComesBackIsNotHallucination) {
@@ -78,4 +79,9 @@ TEST(HallucinationGuard, ALongPhraseInALoopIsHallucination) {
     const std::string loop = "gracias por ver el vídeo ";
     EXPECT_FALSE(isHallucination("hola " + loop + loop + loop, 20 * kRate));
     EXPECT_TRUE(isHallucination("hola " + loop + loop + loop + loop, 20 * kRate));
+}
+
+TEST(HallucinationGuard, ALoopIsSeenThroughItsPunctuationAndCase) {
+    EXPECT_TRUE(isHallucination("Gracias por ver, gracias por ver, gracias por ver, gracias por ver.", 20 * kRate));
+    EXPECT_FALSE(isHallucination("no, no, no, no.", 20 * kRate));
 }

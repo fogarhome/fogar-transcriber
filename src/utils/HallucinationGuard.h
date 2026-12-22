@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <sstream>
 #include <string>
@@ -18,11 +19,23 @@ inline bool isHallucination(const std::string& text, size_t samples) {
     std::vector<std::string> words;
     for (std::string w; ss >> w;) words.push_back(w);
 
+    // A loop's last lap often ends in a full stop: a run of words is compared without case or edge
+    // punctuation. One word alone is not: "no, no, no, no." is speech.
+    std::vector<std::string> bare;
+    for (std::string w : words) {
+        auto word = [](unsigned char c) { return !std::ispunct(c); };
+        w.erase(std::find_if(w.rbegin(), w.rend(), word).base(), w.end());
+        w.erase(w.begin(), std::find_if(w.begin(), w.end(), word));
+        for (char& c : w) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        bare.push_back(std::move(w));
+    }
+
     // `same` = words in a row equal to the one `period` places before: 3 periods of them = 4 repeats.
     for (size_t period = 1; period * 4 <= words.size(); ++period) {
+        const auto& run = period == 1 ? words : bare;
         size_t same = 0;
         for (size_t i = period; i < words.size(); ++i) {
-            same = words[i] == words[i - period] ? same + 1 : 0;
+            same = run[i] == run[i - period] ? same + 1 : 0;
             if (same >= period * 3) return true;
         }
     }
