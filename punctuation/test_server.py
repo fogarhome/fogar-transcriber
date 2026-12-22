@@ -2,6 +2,7 @@
 """Tests of the rules and the HTTP service, with a fake model (no packages, no download)."""
 import http.client
 import re
+import socket
 import threading
 import unittest
 
@@ -56,6 +57,16 @@ class Rules(unittest.TestCase):
         self.assertEqual(server.punctuate(" ".join(words[:25]), fake(stops={words[12]: 0.4})).count("."), 1)
         self.assertEqual(server.punctuate(" ".join(words), fake(stops={words[19]: 0.01})).count("."), 1)
 
+    def test_no_mark_inside_a_figure(self):
+        every = lambda b: [({".": 1.0}, 0.0)] * len(b)
+        self.assertEqual(server.punctuate("a las 10 30 o al 3 5 por", every), "A. Las. 10 30. O. Al. 3 5. Por.")
+        long = " ".join(["1"] * 40)
+        self.assertEqual(server.punctuate(long, every), long + ".")   # nor when a sentence is split
+
+    def test_only_capitals_the_server_accepts(self):
+        every = lambda b: [({"0": 1.0}, 1.0)] * len(b)
+        self.assertEqual(server.punctuate("łukasz œuvre ñu ßa ÿa él", every), "łukasz œuvre Ñu ßa ÿa Él.")
+
     def test_nothing_to_do(self):
         for text in ("", "  \n", "- ...", "¿?"):
             self.assertEqual(server.punctuate(text, fake()), text)
@@ -104,6 +115,19 @@ class Http(unittest.TestCase):
         self.assertEqual(self.ask("POST", "/punctuate", b"\xff")[0], 400)
         self.assertEqual(self.ask("POST", "/punctuate", headers={"Content-Length": "-1"})[0], 411)
         self.assertEqual(self.ask("POST", "/punctuate", headers={"Content-Length": "99999999999"})[0], 413)
+
+    def test_a_silent_connection_does_not_hold_the_others(self):
+        with socket.create_connection(self.server.server_address):
+            self.assertEqual(self.ask("POST", "/punctuate", b"hola"), (200, b"Hola."))
+
+    def test_a_busy_model_is_a_503(self):
+        wait, server.MAX_WAIT = server.MAX_WAIT, 0.05
+        try:
+            with server.Handler.model_free:
+                self.assertEqual(self.ask("POST", "/punctuate", b"hola")[0], 503)
+        finally:
+            server.MAX_WAIT = wait
+        self.assertEqual(self.ask("POST", "/punctuate", b"hola")[0], 200)
 
     def test_a_failing_model_is_a_500(self):
         good = server.Handler.predict

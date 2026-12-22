@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -25,7 +26,7 @@ public:
     static constexpr std::chrono::milliseconds TIMEOUT{1500};
     static constexpr size_t MIN_WORDS = 30;
     static constexpr size_t MIN_MARKED_PERCENT = 5;   // real dictations: bare ones had 0-3.5, good ones 7 or more
-    static constexpr size_t MAX_BYTES = 8 * 1024;     // ~10 min of speech, about 1 s of work
+    static constexpr size_t MAX_BYTES = 6 * 1024;     // ~7 min of speech, about 0.8 s of work
     static constexpr int MAX_IN_FLIGHT = 2;           // all sessions: each one holds a detached thread
 
     explicit PunctuationClient(uint16_t port) : port_(port) {}
@@ -61,7 +62,7 @@ public:
         for (const auto& t : text::pipeline_detail::tokens(text)) {
             size_t b, e;
             text::pipeline_detail::bodyRange(t, b, e);
-            if (b == e) continue;
+            if (std::none_of(t.begin(), t.end(), text::isWordByte)) continue;   // a lone "-" is no word
             ++words;
             marked += b > 0 || e < t.size();
         }
@@ -69,15 +70,13 @@ public:
     }
 
     /// `original` with the marks and capitals of `answer`; nothing if the answer differs in anything
-    /// else. Spaces and line breaks are always the original's, and a word written as in the
-    /// vocabulary keeps its form.
+    /// else. Spaces and line breaks are always the original's, and a one-word vocabulary
+    /// term keeps its form (the words of longer terms are ordinary ones: "pues nada").
     static std::optional<std::string> merge(const std::string& original, const std::string& answer,
                                             const std::vector<std::string>& vocabulary) {
         namespace d = text::pipeline_detail;
         const auto theirs = d::tokens(answer);
-        d::Set terms;
-        for (const auto& term : vocabulary)
-            for (const auto& t : d::tokens(term)) terms.insert(t);
+        const d::Set terms(vocabulary.begin(), vocabulary.end());
         std::string out;
         size_t i = 0, n = 0;
         while (i < original.size()) {

@@ -37,3 +37,18 @@ updates:
       interval: "monthly"
     assignees:
       - "SitoSt"
+
+  # 4. Punctuation service: base image and Python packages. ONNX Runtime sends usage events by
+  # default: before taking an update, check that ORT_DISABLE_TELEMETRY still turns them off.
+  - package-ecosystem: "docker"
+    directory: "/punctuation"
+    schedule:
+      interval: "monthly"
+    assignees:
+      - "SitoSt"
+  - package-ecosystem: "pip"
+    directory: "/punctuation"
+    schedule:
+      interval: "monthly"
+    assignees:
+      - "SitoSt"

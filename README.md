@@ -149,11 +149,11 @@ punctuation/download-model.sh            # ~300 MB into models/punctuation, pinn
 docker compose up -d --build
 ```
 
-- **When it runs:** Spanish sessions (`language: "es"`) in `clean` mode, finals of 30 words or more (up to 8 KB) where fewer than 5 % of the words carry a mark. Every other text stays as it is.
+- **When it runs:** Spanish sessions (`language: "es"`) in `clean` mode, finals of 30 words or more (up to 6 KB) where fewer than 5 % of the words carry a mark. Every other text stays as it is.
 - **What it may change:** marks and capital letters in `text`. The server rebuilds the text from its own words, spaces and line breaks, and drops an answer that changed anything else. `raw_text` keeps what Whisper wrote.
-- **If it is slow or down:** the final goes out with the text it had, at most 1.7 s later. At most two requests run at a time.
+- **If it is slow or down:** the final goes out with the text it had, at most 1.7 s later. The server sends at most two requests at a time.
 - **Known limits:** some full stops land in the wrong place, and few questions are recognised. It does not fix words or accents.
-- **Privacy:** the text goes only to `127.0.0.1`, and neither side logs or stores it.
+- **Privacy:** the text goes only to `127.0.0.1`, and is never logged. The service stores nothing; the opt-in usage data store (`USAGE_DATA_DIR`) keeps the final text as always.
 
 ## CLI Reference
 

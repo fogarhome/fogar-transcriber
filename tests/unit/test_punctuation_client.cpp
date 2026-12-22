@@ -81,6 +81,7 @@ TEST(PunctuationClient, OnlyLongAndAlmostBareTextsNeedIt) {
     EXPECT_FALSE(PunctuationClient::needsPunctuation(words(19) + ", " + words(20) + " fin."));   // 2 of 40 = 5 %
     EXPECT_FALSE(PunctuationClient::needsPunctuation(words(2000)));           // too long: it would be late
     EXPECT_FALSE(PunctuationClient::needsPunctuation(""));
+    EXPECT_FALSE(PunctuationClient::needsPunctuation(words(29) + " - -"));    // dashes are no words
 }
 
 TEST(PunctuationClient, MergeTakesMarksAndCapitalsOnly) {
@@ -89,8 +90,8 @@ TEST(PunctuationClient, MergeTakesMarksAndCapitalsOnly) {
     EXPECT_EQ(merge("ánimo «ya» sigue", "Ánimo, «ya», sigue.", {}), "Ánimo, «ya», sigue.");
     // spaces and line breaks are the original's, whatever the answer does with them
     EXPECT_EQ(merge("- pan\n- leche  fría ", "- pan - leche fría.", {}), "- pan\n- leche  fría. ");
-    // a vocabulary term keeps its form, also when the term has several words
-    EXPECT_EQ(merge("usa npm y home lab", "Usa Npm y Home Lab.", {"npm", "home lab"}), "Usa npm y home lab.");
+    // a one-word vocabulary term keeps its form; the words of a longer one are ordinary words
+    EXPECT_EQ(merge("pues usa npm", "Pues usa Npm.", {"npm", "pues nada"}), "Pues usa npm.");
     EXPECT_EQ(merge("", "", {}), "");
 }
 

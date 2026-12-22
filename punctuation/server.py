@@ -7,10 +7,12 @@ import json
 import os
 import re
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = "127.0.0.1"
 MAX_BYTES = 16 * 1024
+MAX_WAIT = 1.5   # seconds for the model to be free: the client gives up by then
 WINDOW, OVERLAP = 400, 50   # tokens: a long text runs in pieces, or time and memory explode
 
 # The punctuation around a word: the same set as bodyRange() in src/text/TextPipeline.h.
@@ -29,15 +31,23 @@ class Word:
         self.lead, self.trail = token[:at], token[at + len(self.body):]
         self.spoken = any(c.isalnum() for c in self.body)   # not a lone "-", as in a list
         self.before = before      # the whitespace before it, kept as it is
-        self.line_end = False     # a line break follows: no mark is added there
+        self.closed = False       # no mark is added after it: a line break or, after a number, another one follows
+        self.line_end = False
+
+
+def has_digit(s):
+    return any(c.isdigit() for c in s)
 
 
 def split_words(text):
     words, end = [], 0
     for m in re.finditer(r"\S+", text):
         words.append(Word(m.group(), text[end:m.start()]))
-        if len(words) > 1 and "\n" in words[-1].before:
-            words[-2].line_end = True
+        if len(words) > 1:
+            prev, word = words[-2:]
+            prev.line_end = "\n" in word.before
+            # "10 30" or "3 5" may be one figure: a mark inside would change it.
+            prev.closed = prev.line_end or (has_digit(prev.body) and has_digit(word.body))
         end = m.end()
     return words, text[end:]
 
@@ -53,13 +63,13 @@ def choose_marks(words, probs):
         mark = max(p, key=p.get)
         if mark not in (".", ",", "?", ":"):
             mark = "," if p.get(",", 0) > MIN_COMMA else ""
-        marks.append("" if word.trail or word.line_end or not word.spoken else mark)
+        marks.append("" if word.trail or word.closed or not word.spoken else mark)
 
     def split(first, last):
         if last - first + 1 <= MAX_SENTENCE_WORDS:
             return
         free = [i for i in range(first + MIN_SIDE_WORDS, last - MIN_SIDE_WORDS)
-                if words[i].spoken and not words[i].trail]
+                if words[i].spoken and not words[i].trail and not words[i].closed]
         best = max(free, key=lambda i: probs[i][0].get(".", 0), default=None)
         if best is None or probs[best][0].get(".", 0) < MIN_STOP:
             return
@@ -77,6 +87,12 @@ def choose_marks(words, probs):
     return marks
 
 
+def capitalize(body):
+    """With a capital only if the server accepts it: upperFirst() in TextPipeline.h knows ASCII and Latin-1."""
+    first = body[0].upper()
+    return first + body[1:] if len(first) == 1 and ord(first) <= 0xFF else body
+
+
 def punctuate(text, predict):
     words, rest = split_words(text)
     if not any(w.spoken for w in words):
@@ -89,7 +105,7 @@ def punctuate(text, predict):
             first = i
         # Only plain lowercase words get a capital: "llama.cpp", "iOS" and "v5" keep their form.
         if word.body.isalpha() and word.body.islower() and (new or probs[i][1] > 0.5):
-            word.body = word.body[0].upper() + word.body[1:]
+            word.body = capitalize(word.body)
         if mark == "?" and not any("¿" in w.lead for w in words[first:i + 1]):
             words[first].lead = "¿" + words[first].lead
         word.trail += mark
@@ -160,8 +176,9 @@ class Model:
 
 
 class Handler(BaseHTTPRequestHandler):
-    timeout = 2   # seconds without bytes from the client; requests are served one at a time
+    timeout = 2   # seconds without bytes from the client
     predict = None
+    model_free = threading.Lock()   # one text at a time; a slow connection holds only its own thread
 
     def reply(self, status, body=b""):
         self.send_response_only(status)
@@ -183,7 +200,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(413)
         try:
             text = self.rfile.read(int(length)).decode("utf-8")
-            out = punctuate(text, self.predict).encode("utf-8")
+            if not self.model_free.acquire(timeout=MAX_WAIT):
+                return self.reply(503)
+            try:
+                out = punctuate(text, self.predict).encode("utf-8")
+            finally:
+                self.model_free.release()
         except UnicodeDecodeError:
             return self.reply(400)
         except TimeoutError:
@@ -197,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
         pass   # the request line is the client's
 
 
-class Server(HTTPServer):
+class Server(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         print("connection failed:", sys.exc_info()[0].__name__, file=sys.stderr, flush=True)
 
@@ -206,7 +228,7 @@ def main():
     Handler.predict = Model(os.environ.get("PUNCTUATION_MODEL_DIR", "/models"),
                             int(os.environ.get("PUNCTUATION_THREADS", "2")))
     Handler.predict(["hola"])   # loads everything before the first dictation
-    port = int(os.environ.get("PUNCTUATION_PORT") or 8007)
+    port = int(os.environ.get("PUNCTUATION_PORT") or 0) or 8007   # 0 turns the server's side off, not this
     print(f"punctuation ready on {HOST}:{port}", flush=True)
     Server((HOST, port), Handler).serve_forever()
 
