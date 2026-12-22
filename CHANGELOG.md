@@ -1,5 +1,11 @@
 # Changelog
 
+## [5.6.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.5.1...v5.6.0) (2026-12-22)
+
+### Features
+
+* **text:** punctuate long dictation that came out almost bare ([#143](https://github.com/fogarhome/fogar-transcriber/issues/143)) ([f747926](https://github.com/fogarhome/fogar-transcriber/commit/f747926b656892a18de018c0d927edb52b3791cc))
+
 ## [5.5.1](https://github.com/fogarhome/fogar-transcriber/compare/v5.5.0...v5.5.1) (2026-12-22)
 
 ### Bug Fixes
