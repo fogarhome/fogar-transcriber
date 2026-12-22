@@ -1,5 +1,11 @@
 # Changelog
 
+## [5.5.1](https://github.com/fogarhome/fogar-transcriber/compare/v5.5.0...v5.5.1) (2026-12-22)
+
+### Bug Fixes
+
+* **pipeline:** stop dropping long chunks of fast speech ([#142](https://github.com/fogarhome/fogar-transcriber/issues/142)) ([f1ebe70](https://github.com/fogarhome/fogar-transcriber/commit/f1ebe70ed345427c0ae29fe63c614487fce04ee7))
+
 ## [5.5.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.4.0...v5.5.0) (2026-12-18)
 
 ### Features
