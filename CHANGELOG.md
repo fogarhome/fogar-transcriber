@@ -1,5 +1,11 @@
 # Changelog
 
+## [5.6.1](https://github.com/fogarhome/fogar-transcriber/compare/v5.6.0...v5.6.1) (2026-12-23)
+
+### Bug Fixes
+
+* **server:** stop losing audio in long dictation without pauses ([#146](https://github.com/fogarhome/fogar-transcriber/issues/146)) ([cc71f32](https://github.com/fogarhome/fogar-transcriber/commit/cc71f3200caee687aebb54df0e6f2c77b1c84971))
+
 ## [5.6.0](https://github.com/fogarhome/fogar-transcriber/compare/v5.5.1...v5.6.0) (2026-12-22)
 
 ### Features
