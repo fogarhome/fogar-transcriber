@@ -27,7 +27,7 @@ Architecture (WebSocket protocol 2):
 
 Facts to keep in mind (all verified against the code):
 - Auth is a single optional static token (`AUTH_TOKEN` / `--auth-token`, checked in the WebSocket `start` message and the `Authorization: Bearer` header of the HTTP endpoint). There is no external auth API.
-- The streaming audio format is raw float32 little-endian, 16 kHz, mono. When more than 20 s of audio waits to be decoded, incoming chunks are dropped (`flow_control` pause, resume below 10 s).
+- The streaming audio format is raw float32 little-endian, 16 kHz, mono. When more than 40 s of audio waits to be decoded, incoming chunks are dropped (`flow_control` pause, resume below 20 s).
 - Silero VAD is always on and needs `--vad-model`. On the WebSocket path only `--vad-threshold` applies; the other `--vad-*` flags affect only `POST /v1/audio/transcriptions` (`VadGate`). All are CLI-only.
 - A protocol 1 `config` message is rejected with `PROTOCOL_UNSUPPORTED`.
 

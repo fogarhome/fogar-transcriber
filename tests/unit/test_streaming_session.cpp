@@ -738,18 +738,36 @@ TEST_F(StreamingSessionTest, NoGpuInTimeGivesAnIncompleteFinal) {
     EXPECT_EQ(f["reason"], "gpu_timeout");
 }
 
-TEST_F(StreamingSessionTest, BackPressurePausesThenResumesWhenTheQueueDrains) {
+// A chunk cut at its longest (20 s) plus the few seconds after it wait while the worker ends what it
+// was doing: that is normal dictation without pauses, not a client to stop.
+TEST_F(StreamingSessionTest, ALongChunkAndTheNextOneWaitWithoutLosingAudio) {
     useRealModel();
     InferenceLimiter::instance().setMaxConcurrency(1);
     auto held = std::make_unique<InferenceLimiter::Guard>();
     auto client = connect(startServer());
     client.start({{"language", "en"}, {"partials", false}});
     client.sendAudio(concat({jfk_, jfk_, jfk_}));   // ~33 s of speech, nothing decoded yet
+    std::this_thread::sleep_for(1s);                // all of it read before the GPU frees up
+    held.reset();
+    client.sendJson({{"type", "commit"}});
+    const auto msgs = client.recvUntilFinals(1);
+    EXPECT_TRUE(ofType(msgs, "flow_control").empty());
+    EXPECT_TRUE(ofType(msgs, "warning").empty());
+    EXPECT_EQ(msgs.back()["complete"], true);
+}
+
+TEST_F(StreamingSessionTest, BackPressurePausesThenResumesWhenTheQueueDrains) {
+    useRealModel();
+    InferenceLimiter::instance().setMaxConcurrency(1);
+    auto held = std::make_unique<InferenceLimiter::Guard>();
+    auto client = connect(startServer());
+    client.start({{"language", "en"}, {"partials", false}});
+    client.sendAudio(concat({jfk_, jfk_, jfk_, jfk_, jfk_, jfk_}));   // ~66 s of speech, nothing decoded yet
     std::vector<json> msgs;
     while (ofType(msgs, "flow_control").empty()) msgs.push_back(client.recvJson());
     EXPECT_EQ(ofType(msgs, "flow_control").front()["action"], "pause");
     held.reset();                                          // the GPU frees up
-    // resume comes with the next audio frame once the queue has drained below 10 s.
+    // resume comes with the next audio frame once the queue has drained below 20 s.
     std::atomic<bool> resumed{false};
     std::thread keep_sending([&] {
         try {

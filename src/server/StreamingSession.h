@@ -596,8 +596,10 @@ private:
 
     // 1 MB = ~16 s of float32 audio @ 16 kHz, far beyond any legitimate chunk or JSON message.
     static constexpr size_t MAX_MESSAGE_BYTES = 1 * 1024 * 1024;
-    static constexpr double HIGH_WATER_SEC = 20.0;   // queued audio before dropping
-    static constexpr double LOW_WATER_SEC = 10.0;    // queued audio to resume
+    // Twice the longest chunk (segmenterConfig: 20 s): one chunk and the next may wait while the worker
+    // ends a decode. At 20 s, dictation without pauses lost audio.
+    static constexpr double HIGH_WATER_SEC = 40.0;   // queued audio before dropping
+    static constexpr double LOW_WATER_SEC = 20.0;    // queued audio to resume
     static constexpr size_t WARNING_INTERVAL_CHUNKS = 10;
     static constexpr size_t MAX_QUEUED_JOBS = 256;          // pending chunks + finals per session
     static constexpr int MAX_ERRORS_BEFORE_START = 20;

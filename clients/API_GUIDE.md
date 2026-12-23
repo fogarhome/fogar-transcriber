@@ -124,7 +124,7 @@ Limits:
 - One utterance may hold at most **30 min** of audio (`MAX_SESSION_SEC`, default 1800 s): beyond that the server sends `UTTERANCE_TOO_LONG` and closes. `commit` resets the count.
 - A frame smaller than 4 bytes, or whose size is not a multiple of 4, is ignored.
 
-**Back-pressure.** Closed chunks wait in a decode queue. When it holds more than **20 s** of audio, new incoming audio is dropped and the server sends `flow_control` with `action: "pause"` and `warning` messages with `code: "buffer_full"`. Once the queue is below **10 s**, the next audio frame the client sends is accepted and the server sends `flow_control` with `action: "resume"`. The utterance that lost audio ends with `complete: false` and `reason: "buffer_full"`. The queue counts only chunks waiting for the GPU, not the chunk being decoded or the one still open. A client that stays near real time never gets there.
+**Back-pressure.** Closed chunks wait in a decode queue. When it holds more than **40 s** of audio, new incoming audio is dropped and the server sends `flow_control` with `action: "pause"` and `warning` messages with `code: "buffer_full"`. Once the queue is below **20 s**, the next audio frame the client sends is accepted and the server sends `flow_control` with `action: "resume"`. The utterance that lost audio ends with `complete: false` and `reason: "buffer_full"`. The queue counts only chunks waiting for the GPU, not the chunk being decoded or the one still open. A client that stays near real time never gets there.
 
 **Silence.** If an utterance has had speech and then 60 s pass without any (`MAX_SILENCE_SEC`), the server closes it on its own with `reason: "silence_timeout"`, keeping what was said. Keep sending audio while you wait: a silent connection is closed by the 30 s idle timeout above.
 
@@ -278,7 +278,7 @@ Sent when this session's chunks are waiting for a free inference slot.
 {"type": "flow_control", "action": "pause"}
 ```
 
-`pause` is sent when more than 20 s of audio waits to be decoded and the server starts dropping incoming audio; `resume` is sent with the first audio frame accepted after the queue falls below 10 s. It is informational — the server keeps dropping audio while over the limit whether or not the client honors it.
+`pause` is sent when more than 40 s of audio waits to be decoded and the server starts dropping incoming audio; `resume` is sent with the first audio frame accepted after the queue falls below 20 s. It is informational — the server keeps dropping audio while over the limit whether or not the client honors it.
 
 ---
 
@@ -295,7 +295,7 @@ Sent when this session's chunks are waiting for a free inference slot.
 
 | `code` | When it happens |
 |---|---|
-| `buffer_full` | The decode queue is over the 20 s limit and incoming chunks are being dropped. Sent every 10 dropped chunks while saturated, and once more when the episode ends if the last count was not a multiple of 10. `dropped_chunks` counts the current episode and resets afterwards |
+| `buffer_full` | The decode queue is over the 40 s limit and incoming chunks are being dropped. Sent every 10 dropped chunks while saturated, and once more when the episode ends if the last count was not a multiple of 10. `dropped_chunks` counts the current episode and resets afterwards |
 
 ---
 
