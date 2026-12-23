@@ -54,4 +54,4 @@ Provisional guess for the **open chunk only**, replaced by the next `partial` or
 
 ## Back-pressure
 
-`queuedAudioSeconds()` = closed chunks waiting to be decoded. At ≥ 20 s the session drops incoming audio and sends `flow_control` `pause` plus `warning` `buffer_full` (every 10 dropped chunks); below 10 s the read thread sends `resume` with the next accepted frame, and the utterance that lost audio ends with `reason: "buffer_full"`.
+`queuedAudioSeconds()` = closed chunks waiting to be decoded. At ≥ 40 s (twice the longest chunk) the session drops incoming audio and sends `flow_control` `pause` plus `warning` `buffer_full` (every 10 dropped chunks); below 20 s the read thread sends `resume` with the next accepted frame, and the utterance that lost audio ends with `reason: "buffer_full"`.
