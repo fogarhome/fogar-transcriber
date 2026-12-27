@@ -851,6 +851,64 @@ TEST_F(PipelineTest, APartialInFlightAbortsWhenAnotherPipelinesChunkArrives) {
     EXPECT_EQ(sink_.segmentCount(), 1u);   // this session's own chunk is unaffected
 }
 
+TEST_F(PipelineTest, StopCutsAPartialInFlightShort) {
+    log_->block_partials = true;
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 100ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    ASSERT_TRUE(waitFor([&] { return log_->partials_started.load() > 0; }));
+    const auto t0 = std::chrono::steady_clock::now();
+    p->stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1000ms);   // not the 5 s partial
+    EXPECT_EQ(log_->partials_aborted.load(), 1);
+    EXPECT_EQ(sink_.partialCount(), 0u);
+}
+
+// An aborted partial spent nothing worth waiting for: with a 5 s interval, the next one still
+// starts as soon as the other session's chunk is done.
+TEST_F(PipelineTest, AnAbortedPartialDoesNotUseUpItsInterval) {
+    log_->block_partials = true;
+    log_->partial_block = 3000ms;
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 5000ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    ASSERT_TRUE(waitFor([&] { return log_->partials_started.load() == 1; }));
+
+    auto other_log = std::make_shared<FakeDecoderLog>();
+    other_log->chunk_hook = [this] { waitFor([this] { return log_->partials_aborted.load() > 0; }, 2000ms); };
+    Sink other_sink;
+    TranscriptionPipeline other(std::make_unique<SpeechSegmenter>(std::make_unique<ScriptedVad>(), SpeechSegmenter::Config{}),
+                                std::make_unique<FakeDecoder>(other_log), noPartials(), other_sink.callbacks());
+    feedLive(other, tone(1.5));
+    other.commit();
+    ASSERT_TRUE(other_sink.waitFinals(1));
+    EXPECT_EQ(log_->partials_aborted.load(), 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(waitFor([&] { return log_->partials_started.load() == 2; }, 2000ms));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1000ms);
+    p->stop();
+}
+
+// Refused for want of a spare slot: the partial starts once one frees up, not 5 s later.
+TEST_F(PipelineTest, ARefusedPartialDoesNotUseUpItsInterval) {
+    InferenceLimiter::instance().setMaxConcurrency(2);
+    auto held = std::make_unique<InferenceLimiter::Guard>();   // one left: the last, never for a partial
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 5000ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    std::this_thread::sleep_for(300ms);
+    EXPECT_EQ(log_->partials(), 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    held.reset();
+    ASSERT_TRUE(waitFor([&] { return log_->partials() == 1; }, 2000ms));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1000ms);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+}
+
 // Chunks are decoded with no abort check at all, so nothing can cut them short: not a queued
 // job, not another session's chunk, not partials running alongside.
 TEST_F(PipelineTest, ChunksAndFinalsAreNeverAborted) {

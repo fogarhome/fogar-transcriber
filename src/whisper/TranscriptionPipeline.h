@@ -27,8 +27,8 @@
  * - onSegment: a decoded chunk of the current utterance. Never changes later.
  * - onPartial: a guess for the open chunk only (if partials are on). The next
  *   partial or segment replaces it. Partials never delay a chunk: they run only
- *   when no chunk is waiting, only if an inference slot is free right away, and
- *   at most once per partial_interval.
+ *   when no chunk of any session is waiting or decoding, only if an inference slot
+ *   is free right away, and at most once per partial_interval (see below).
  * - onFinal: the utterance is over (commit, endpointing or the silence safety
  *   net). Its raw_text is the concatenation of its segments (with the replacements
  *   applied once over the whole); its text is raw_text after the text rules (and the
@@ -47,8 +47,15 @@
  * it is stale: a chunk or an utterance end is queued here, stop() was called, or a
  * chunk of any session starts waiting. whisper.cpp checks before the encoder, after
  * it and after every decoder step, so a final waits at most for one of those steps
- * instead of the whole partial. An aborted partial is dropped, as a stale one always
- * was. Chunks and finals are never aborted.
+ * instead of the whole partial (at worst one encoder pass). An aborted partial is
+ * dropped, as a stale one always was. Chunks and finals are never aborted.
+ * The priority is process-wide on purpose (confirmed text first): while any session's
+ * chunk waits for or uses the GPU, partials of all sessions pause. A
+ * /v1/audio/stream upload with a backlog decodes chunks back to back, so it pauses
+ * every WebSocket session's partials until it catches up; so do several people
+ * dictating at once whose chunks keep the GPU busy. Only a partial that ran to the end
+ * uses up partial_interval: a refused or aborted one starts again as soon as the GPU is
+ * free.
  * - onBusy: chunks are waiting for an inference slot (true), or not anymore.
  *
  * One worker thread per pipeline decodes in order; whoever feeds audio never
