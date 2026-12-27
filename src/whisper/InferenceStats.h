@@ -79,7 +79,7 @@ private:
                        "Whisper decode passes (WebSocket and HTTP)",
                        std::to_string(passes_.load())) +
                counter("transcription_inference_aborted_passes_total",
-                       "Partial passes aborted because a chunk or the utterance end arrived (included in passes_total)",
+                       "Partial passes aborted because they went stale (a chunk or the utterance end queued, the session stopped, or any session's chunk waiting for or using the GPU); included in passes_total",
                        std::to_string(aborted_passes_.load())) +
                counter("transcription_inference_seconds_total",
                        "Wall time spent inside Whisper decode passes",

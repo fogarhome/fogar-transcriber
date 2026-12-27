@@ -210,7 +210,7 @@ A chunk that decodes to nothing (or to a recognised Whisper hallucination) produ
 {"type": "partial", "utterance": 1, "text": " Hello, this"}
 ```
 
-A guess for the **open chunk only**, not for the whole utterance. The next `partial` or `segment` replaces it. Partials are sent at most about once per second, never delay a chunk, and are skipped (or cut short) while the server decodes confirmed text for any session or no inference slot is free. Not sent when `partials` is `false`.
+A guess for the **open chunk only**, not for the whole utterance. The next `partial` or `segment` replaces it. Partials are sent at most about once per second, never delay a chunk, and are skipped (or cut short) while the server decodes confirmed text for any session or no inference slot is free: while other sessions' segments or a `POST /v1/audio/stream` upload keep the GPU busy, partials pause and resume when it is free. Not sent when `partials` is `false`.
 
 ---
 
