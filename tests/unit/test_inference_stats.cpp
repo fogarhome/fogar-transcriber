@@ -38,3 +38,17 @@ TEST(InferenceStats, CountersAccumulateInSecondsOf16kHzAudio) {
     EXPECT_NEAR(delta("transcription_decoded_audio_seconds_total"), 1.5, 1e-6);
     EXPECT_NEAR(delta("transcription_inference_seconds_total"), 0.25, 1e-6);
 }
+
+TEST(InferenceStats, AnAbortedPassCountsItsTimeButNoDecodedAudio) {
+    auto& stats = InferenceStats::instance();
+    const std::string before = stats.getMetrics();
+
+    stats.addAbortedPass(400000);   // a stale partial, stopped after 0.4 s
+
+    const std::string after = stats.getMetrics();
+    auto delta = [&](const char* name) { return metricValue(after, name) - metricValue(before, name); };
+    EXPECT_DOUBLE_EQ(delta("transcription_inference_passes_total"), 1.0);
+    EXPECT_DOUBLE_EQ(delta("transcription_inference_aborted_passes_total"), 1.0);
+    EXPECT_NEAR(delta("transcription_inference_seconds_total"), 0.4, 1e-6);
+    EXPECT_NEAR(delta("transcription_decoded_audio_seconds_total"), 0.0, 1e-9);
+}
