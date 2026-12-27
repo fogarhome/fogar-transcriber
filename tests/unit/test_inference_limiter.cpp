@@ -156,3 +156,28 @@ TEST_F(InferenceLimiterTest, TryGuardWithTimeoutFailsWhenSlotNeverFrees) {
     InferenceLimiter::TryGuard g(std::chrono::milliseconds(100));
     EXPECT_FALSE(g.acquired());
 }
+
+// Chunk decodes (confirmed text) are counted from any thread, independent of the slots:
+// partials read the count lock-free to yield to them.
+TEST_F(InferenceLimiterTest, ConfirmedDecodesAreCountedWhileTheyWaitOrRun) {
+    auto& limiter = InferenceLimiter::instance();
+    EXPECT_EQ(limiter.confirmedPending(), 0);
+    {
+        InferenceLimiter::ConfirmedDecode a;
+        EXPECT_EQ(limiter.confirmedPending(), 1);
+        std::atomic<bool> counted{false};
+        std::atomic<bool> done{false};
+        std::thread t([&] {
+            InferenceLimiter::ConfirmedDecode b;   // another session's chunk
+            counted = true;
+            while (!done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+        while (!counted) std::this_thread::yield();
+        EXPECT_EQ(limiter.confirmedPending(), 2);
+        EXPECT_TRUE(limiter.hasCapacity());   // no slot taken: it is a priority, not a slot
+        done = true;
+        t.join();
+        EXPECT_EQ(limiter.confirmedPending(), 1);
+    }
+    EXPECT_EQ(limiter.confirmedPending(), 0);
+}

@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
@@ -9,6 +10,10 @@
  *
  * Prevents GPU OOM and massive latency latency spikes by capping
  * the maximum number of simultaneous whisper_full_with_state() executions.
+ *
+ * It also counts confirmed-text decodes (chunks of any session, WebSocket or HTTP
+ * stream) that are waiting for a slot or running. Partials yield to them: a partial
+ * does not start while that count is above zero and aborts when it becomes so.
  */
 class InferenceLimiter {
 public:
@@ -99,6 +104,23 @@ public:
         return active_count_ < max_concurrent_;
     }
 
+    /**
+     * @brief Chunk decodes (confirmed text, all sessions) waiting for a slot or running.
+     *
+     * Lock-free: partials read it from inside whisper's abort callback.
+     */
+    int confirmedPending() const { return confirmed_pending_.load(std::memory_order_acquire); }
+
+    // RAII: counts one chunk decode in confirmedPending() from before it waits for a
+    // slot until its decode returns.
+    class ConfirmedDecode {
+    public:
+        ConfirmedDecode() { InferenceLimiter::instance().confirmed_pending_.fetch_add(1, std::memory_order_acq_rel); }
+        ~ConfirmedDecode() { InferenceLimiter::instance().confirmed_pending_.fetch_sub(1, std::memory_order_acq_rel); }
+        ConfirmedDecode(const ConfirmedDecode&) = delete;
+        ConfirmedDecode& operator=(const ConfirmedDecode&) = delete;
+    };
+
     // RAII guard for exception-safe acquire/release
     class Guard {
     public:
@@ -139,4 +161,5 @@ private:
     std::condition_variable cv_;
     int active_count_ = 0;
     int max_concurrent_ = 4; // Default safe limit for a 8GB GPU
+    std::atomic<int> confirmed_pending_{0};
 };

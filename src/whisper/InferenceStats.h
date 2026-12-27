@@ -30,6 +30,14 @@ public:
         inference_micros_ += static_cast<uint64_t>(micros > 0 ? micros : 0);
     }
 
+    // A partial pass aborted because it went stale (see TranscriptionPipeline). It is
+    // still a pass and its wall time is GPU time spent, but its audio was not decoded,
+    // so decoded_audio_seconds leaves it out (it stays "audio Whisper turned into text").
+    void addAbortedPass(int64_t micros) {
+        ++aborted_passes_;
+        addPass(0, micros);
+    }
+
     // Audio closed into chunks and waiting for the GPU, across all sessions (16 kHz samples).
     void addQueued(int64_t samples) { queued_samples_ += samples; }
     double queuedAudioSeconds() const { return static_cast<double>(queued_samples_.load()) / 16000.0; }
@@ -70,6 +78,9 @@ private:
         return counter("transcription_inference_passes_total",
                        "Whisper decode passes (WebSocket and HTTP)",
                        std::to_string(passes_.load())) +
+               counter("transcription_inference_aborted_passes_total",
+                       "Partial passes aborted because a chunk or the utterance end arrived (included in passes_total)",
+                       std::to_string(aborted_passes_.load())) +
                counter("transcription_inference_seconds_total",
                        "Wall time spent inside Whisper decode passes",
                        seconds(inference_micros_.load(), 1e6)) +
@@ -86,6 +97,7 @@ private:
     InferenceStats& operator=(const InferenceStats&) = delete;
 
     std::atomic<uint64_t> passes_{0};
+    std::atomic<uint64_t> aborted_passes_{0};
     std::atomic<uint64_t> decoded_samples_{0};
     std::atomic<uint64_t> received_samples_{0};
     std::atomic<uint64_t> inference_micros_{0};

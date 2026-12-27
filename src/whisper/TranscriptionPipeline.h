@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -39,10 +40,15 @@
  * With uncertain_threshold > 0 the final also lists the words Whisper was unsure of (`uncertain`,
  * offsets in the final's text). It only marks: text, segments and partials are the same with it off.
  *
- * Partials never delay a chunk of their own session (they run only with the
- * queue empty) and never take the last free inference slot (another session's
- * chunk may need it). A chunk that closes during a partial still waits for that
- * partial's decode, bounded by the open chunk (<= max_chunk_ms of audio).
+ * Partials yield to confirmed text. They run only with this pipeline's queue empty,
+ * never take the last free inference slot (another session's chunk may need it),
+ * and do not start while any session's chunk is waiting for a slot or decoding
+ * (InferenceLimiter::confirmedPending()). A partial in flight is aborted as soon as
+ * it is stale: a chunk or an utterance end is queued here, stop() was called, or a
+ * chunk of any session starts waiting. whisper.cpp checks before the encoder, after
+ * it and after every decoder step, so a final waits at most for one of those steps
+ * instead of the whole partial. An aborted partial is dropped, as a stale one always
+ * was. Chunks and finals are never aborted.
  * - onBusy: chunks are waiting for an inference slot (true), or not anymore.
  *
  * One worker thread per pipeline decodes in order; whoever feeds audio never
@@ -136,6 +142,7 @@ private:
     void decodeChunk(const Job& job);
     void finish(const Job& job);
     void maybePartial(std::unique_lock<std::mutex>& lock);
+    bool partialIsStale() const;        // lock-free: runs inside whisper's abort callback
     std::string promptFor() const;
     bool stopping();
 
@@ -149,7 +156,8 @@ private:
     std::deque<Job> queue_;
     size_t queued_samples_ = 0;
     int feeding_utterance_ = 1;         // utterance the next audio belongs to
-    bool stopping_ = false;
+    std::atomic<bool> stopping_{false}; // written under mutex_, read lock-free by partialIsStale()
+    std::atomic<bool> has_jobs_{false}; // mirror of !queue_.empty(), kept in sync under mutex_
     size_t open_samples_at_last_partial_ = 0;
     std::chrono::steady_clock::time_point last_partial_{};
     std::map<int, std::string> lost_utterances_;   // utterance -> why its audio was dropped
