@@ -69,11 +69,15 @@ public:
     /// (never in a partial, which may hold too little speech).
     const std::string& language() const { return params_.language; }
 
+    /// Tests only: frees the state as whisper_full_with_state() does when it returns -7 and the
+    /// decoder forgets it. The next decode() creates a new one.
+    void dropStateForTesting();
+
 private:
     void collectWords(int n_segments);
 
     whisper_context* ctx_;
-    whisper_state* state_ = nullptr;
+    whisper_state* state_ = nullptr;   // null after whisper freed it (rc -7): recreated lazily
     Params params_;
     std::vector<text::WordProb> words_;
 };

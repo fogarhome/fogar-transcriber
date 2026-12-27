@@ -1055,3 +1055,32 @@ TEST(WhisperChunkDecoderTest, OnlyPartialsAbortAndTheStateStaysUsable) {
     }
     whisper_free(ctx);
 }
+
+// whisper_full_with_state() frees the state when it cannot grow the KV cache (rc -7); the decoder
+// then forgets it. That failure needs an allocation to fail, so the test frees the state the same
+// way and checks that the next decode makes a new one (and the destructor does not free it twice).
+TEST(WhisperChunkDecoderTest, AFreedStateIsRecreatedOnTheNextDecode) {
+    if (!std::filesystem::exists(kSmall) || !std::filesystem::exists(kJfk)) {
+        GTEST_SKIP() << "ggml-small or jfk.wav not found";
+    }
+    whisper_context_params cp = whisper_context_default_params();
+    cp.use_gpu = false;
+    whisper_context* ctx = whisper_init_from_file_with_params(kSmall.c_str(), cp);
+    ASSERT_NE(ctx, nullptr);
+    {
+        WhisperChunkDecoder::Params dp;
+        dp.language = "en";
+        dp.n_threads = 2;
+        WhisperChunkDecoder decoder(ctx, dp);
+        std::vector<float> audio = loadWav(kJfk);
+        ASSERT_GT(audio.size(), static_cast<size_t>(4 * kRate));
+        audio.resize(4 * kRate);   // "And so my fellow Americans"
+        const std::string before = decoder.decode(audio, "", false, {});
+        EXPECT_NE(before.find("fellow"), std::string::npos) << before;
+
+        decoder.dropStateForTesting();
+        EXPECT_EQ(decoder.decode(audio, "", false, {}), before);
+        EXPECT_FALSE(decoder.lastWords().empty());
+    }
+    whisper_free(ctx);
+}

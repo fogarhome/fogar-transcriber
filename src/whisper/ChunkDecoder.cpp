@@ -11,6 +11,10 @@
 
 namespace {
 
+// The one error code of whisper_full_with_state() after which the state is gone: it failed to
+// grow the self-attention KV cache for more decoders and freed the state (whisper.cpp ~7343).
+constexpr int kStateFreed = -7;
+
 // Shared by whisper's encoder_begin and abort callbacks for one pass. Sticky: once the
 // check said stop, every later callback says stop too.
 struct AbortState {
@@ -41,6 +45,11 @@ WhisperChunkDecoder::WhisperChunkDecoder(whisper_context* ctx, Params params)
     if (!state_) throw std::runtime_error("[WhisperChunkDecoder] failed to create whisper state");
 }
 
+void WhisperChunkDecoder::dropStateForTesting() {
+    if (state_) whisper_free_state(state_);
+    state_ = nullptr;
+}
+
 WhisperChunkDecoder::~WhisperChunkDecoder() {
     if (state_) whisper_free_state(state_);
 }
@@ -49,6 +58,11 @@ std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const s
                                         const AbortCheck& abort) {
     words_.clear();
     if (audio.empty()) return {};
+    if (!state_) {
+        // whisper freed it in an earlier call (see kStateFreed): a new one, or this decode fails.
+        state_ = whisper_init_state(ctx_);
+        if (!state_) throw std::runtime_error("[WhisperChunkDecoder] failed to recreate whisper state");
+    }
 
     whisper_full_params p = whisper_full_default_params(
         params_.beam_size > 1 ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY);
@@ -98,6 +112,14 @@ std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const s
     const int rc = whisper_full_with_state(ctx_, state_, p, audio.data(), static_cast<int>(audio.size()));
     const int64_t micros =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (rc == kStateFreed) {
+        // whisper_full_with_state() already called whisper_free_state() on our state: forget the
+        // pointer (freeing it again, or using it, would be a use-after-free).
+        state_ = nullptr;
+        InferenceStats::instance().addPass(audio.size(), micros);   // as any failed pass
+        throw std::runtime_error("[WhisperChunkDecoder] whisper_full failed: " + std::to_string(rc) +
+                                 " (state freed, recreated on the next decode)");
+    }
     // Aborted: whisper returns an error code (stopped after the encoder or a decoder step) or
     // 0 with whatever it had (stopped before an encoder). Either way the guess is stale.
     if (abort_state.fired) {
