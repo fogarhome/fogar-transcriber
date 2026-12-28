@@ -8,6 +8,7 @@
 
 #include "log/WhisperLog.h"
 #include "whisper/InferenceStats.h"
+#include "whisper/StatePool.h"
 
 namespace {
 
@@ -38,31 +39,13 @@ struct AbortLogScope {
 
 }  // namespace
 
-WhisperChunkDecoder::WhisperChunkDecoder(whisper_context* ctx, Params params)
-    : ctx_(ctx), params_(std::move(params)) {
-    if (!ctx_) throw std::invalid_argument("[WhisperChunkDecoder] null whisper context");
-    state_ = whisper_init_state(ctx_);
-    if (!state_) throw std::runtime_error("[WhisperChunkDecoder] failed to create whisper state");
-}
-
-void WhisperChunkDecoder::dropStateForTesting() {
-    if (state_) whisper_free_state(state_);
-    state_ = nullptr;
-}
-
-WhisperChunkDecoder::~WhisperChunkDecoder() {
-    if (state_) whisper_free_state(state_);
-}
+WhisperChunkDecoder::WhisperChunkDecoder(WhisperStatePool& pool, Params params)
+    : pool_(pool), ctx_(pool.ctx()), params_(std::move(params)) {}
 
 std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const std::string& prompt, bool partial,
                                         const AbortCheck& abort) {
     words_.clear();
     if (audio.empty()) return {};
-    if (!state_) {
-        // whisper freed it in an earlier call (see kStateFreed): a new one, or this decode fails.
-        state_ = whisper_init_state(ctx_);
-        if (!state_) throw std::runtime_error("[WhisperChunkDecoder] failed to recreate whisper state");
-    }
 
     whisper_full_params p = whisper_full_default_params(
         params_.beam_size > 1 ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY);
@@ -97,7 +80,7 @@ std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const s
     // Only partials can be aborted: chunks always run to the end, with the same params as
     // without this. whisper_full_with_state() resets what a pass uses at its start (results,
     // mel, decoders, KV cache; no_context clears the past prompt), so an aborted pass leaves
-    // the state fine for the next call.
+    // the state fine for the next call, which may be another session's.
     AbortState abort_state;
     AbortLogScope abort_log_scope;
     if (partial && abort) {
@@ -108,17 +91,22 @@ std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const s
         p.abort_callback_user_data = &abort_state;
     }
 
+    // Borrowed for the call and for reading its results; given back when `lease` goes out of scope.
+    // Any earlier user's text context is already cleared (and no_context clears it anyway).
+    WhisperStatePool::Lease lease = pool_.borrow();
+    whisper_state* state = lease.state();
+
     const auto t0 = std::chrono::steady_clock::now();
-    const int rc = whisper_full_with_state(ctx_, state_, p, audio.data(), static_cast<int>(audio.size()));
+    const int rc = whisper_full_with_state(ctx_, state, p, audio.data(), static_cast<int>(audio.size()));
     const int64_t micros =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     if (rc == kStateFreed) {
-        // whisper_full_with_state() already called whisper_free_state() on our state: forget the
-        // pointer (freeing it again, or using it, would be a use-after-free).
-        state_ = nullptr;
+        // whisper_full_with_state() already called whisper_free_state() on the state: the pool
+        // forgets the pointer (freeing it again, or handing it out, would be a use-after-free).
+        lease.markFreed();
         InferenceStats::instance().addPass(audio.size(), micros);   // as any failed pass
         throw std::runtime_error("[WhisperChunkDecoder] whisper_full failed: " + std::to_string(rc) +
-                                 " (state freed, recreated on the next decode)");
+                                 " (state freed, the pool makes a new one)");
     }
     // Aborted: whisper returns an error code (stopped after the encoder or a decoder step) or
     // 0 with whatever it had (stopped before an encoder). Either way the guess is stale.
@@ -130,29 +118,29 @@ std::string WhisperChunkDecoder::decode(const std::vector<float>& audio, const s
     if (rc != 0) throw std::runtime_error("[WhisperChunkDecoder] whisper_full failed: " + std::to_string(rc));
 
     if (!partial && params_.language == "auto") {
-        const char* detected = whisper_lang_str(whisper_full_lang_id_from_state(state_));
+        const char* detected = whisper_lang_str(whisper_full_lang_id_from_state(state));
         if (detected) params_.language = detected;
     }
 
     std::string text;
-    const int n = whisper_full_n_segments_from_state(state_);
+    const int n = whisper_full_n_segments_from_state(state);
     for (int i = 0; i < n; ++i) {
-        if (const char* t = whisper_full_get_segment_text_from_state(state_, i)) text += t;
+        if (const char* t = whisper_full_get_segment_text_from_state(state, i)) text += t;
     }
-    if (!partial) collectWords(n);
+    if (!partial) collectWords(state, n);
     return text;
 }
 
 // Special tokens (timestamps, end of text) are not text and are skipped; the rest is grouped into
 // words with their probabilities by text::groupWords.
-void WhisperChunkDecoder::collectWords(int n_segments) {
+void WhisperChunkDecoder::collectWords(whisper_state* state, int n_segments) {
     const whisper_token eot = whisper_token_eot(ctx_);
     std::vector<text::TokenProb> tokens;
     for (int s = 0; s < n_segments; ++s) {
-        const int nt = whisper_full_n_tokens_from_state(state_, s);
+        const int nt = whisper_full_n_tokens_from_state(state, s);
         for (int t = 0; t < nt; ++t) {
-            const whisper_token_data d = whisper_full_get_token_data_from_state(state_, s, t);
-            const char* piece = whisper_full_get_token_text_from_state(ctx_, state_, s, t);
+            const whisper_token_data d = whisper_full_get_token_data_from_state(state, s, t);
+            const char* piece = whisper_full_get_token_text_from_state(ctx_, state, s, t);
             if (d.id < eot && piece) tokens.push_back({piece, d.p});
         }
     }

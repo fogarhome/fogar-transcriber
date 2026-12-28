@@ -220,7 +220,7 @@ Limits follow the credential, not the IP: the usual client is one gateway proces
 | Before authentication | `MAX_CONNECTIONS_PER_IP` / `--max-connections-per-ip` | `32` | Connections per IP that have not sent a valid `start` yet (they also get `AUTH_TIMEOUT_SEC`, 10 s); the default fits a gateway reconnecting all its sessions at once. Unauthenticated connections from all IPs together take at most half of `MAX_CONNECTIONS`. Plain HTTP requests (`/health`, `/ready`, `/metrics`) give their slot back as soon as the request is read |
 | After authentication | `MAX_SESSIONS_PER_TOKEN` / `--max-sessions-per-token` | `64` | WebSocket sessions per token. With auth off, everyone who reaches the port shares these 64. Beyond it: `TOO_MANY_SESSIONS` and the connection closes. Per-user quotas are the gateway's job |
 | GPU | `MAX_QUEUED_AUDIO_SEC` / `--max-queued-audio-sec` | `120` | Audio waiting to be decoded, all sessions together. When full, a new `start` gets `QUEUE_FULL` and the connection closes; incoming audio is dropped and the utterance ends with `reason: "queue_full"` |
-| GPU | `MAX_CONCURRENT_INFERENCE` / `--max-concurrent-inference` | `4` | Whisper decodes running at the same time |
+| GPU | `MAX_CONCURRENT_INFERENCE` / `--max-concurrent-inference` | `4` | Whisper decodes running at the same time (1-64), and so VRAM: each slot keeps one whisper state, created on first use and kept until the model unloads (large-v3-turbo: ~236 MiB, ~357 MiB after a beam-search decode), however many sessions are open. With the ~1.2 GB model on a 3 GB GPU, 4 grown states peak near 2.6 GB |
 
 `/metrics` reports `transcription_active_connections`, `transcription_active_sessions`, `transcription_queue_audio_seconds` and `transcription_rejected_total{reason}` (`connections`, `preauth`, `preauth_per_ip`, `sessions_per_credential`, `queue_full` for rejected starts, and `queue_full_audio` / `buffer_full_audio` once per utterance that lost audio). The limits must be positive; the server refuses to start otherwise. A WebSocket upgrade is always a session, whatever its path.
 
@@ -387,6 +387,7 @@ Notes:
 - `ChunkDecoder` (`WhisperChunkDecoder`): one `whisper_full_with_state()` call per chunk
 - `ModelCache`: singleton with reference counting and TTL unload
 - `InferenceLimiter`: semaphore with blocking `acquire()` and non-blocking `try_acquire()`
+- `WhisperStatePool`: the model's whisper states, one per inference slot; each decode borrows one while it holds a slot, so no session owns a state
 - `VadGate`: Silero VAD silence gating for the HTTP path (`POST /v1/audio/transcriptions`)
 
 **Tier 2 — WebSocket / HTTP server** (`src/server/`)
