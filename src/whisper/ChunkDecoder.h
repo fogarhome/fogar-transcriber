@@ -9,6 +9,7 @@
 
 struct whisper_context;
 struct whisper_state;
+class WhisperStatePool;
 
 /// Decodes one chunk of 16 kHz mono audio to text. An interface so the pipeline
 /// can be tested without a model. Not thread-safe: one per session.
@@ -50,13 +51,16 @@ public:
         std::string initial_prompt;   // server-wide vocabulary, put before the per-chunk prompt
     };
 
-    /// `ctx` is shared (owned by ModelCache); the decoder owns its own whisper_state.
-    WhisperChunkDecoder(whisper_context* ctx, Params params);
-    ~WhisperChunkDecoder() override;
+    /// `pool` is shared (owned by ModelCache with the model) and must outlive the decoder. The
+    /// decoder owns no whisper_state: each decode() borrows one from the pool for the call and
+    /// gives it back, so the caller must hold an InferenceLimiter slot around decode().
+    WhisperChunkDecoder(WhisperStatePool& pool, Params params);
+    ~WhisperChunkDecoder() override = default;
 
     WhisperChunkDecoder(const WhisperChunkDecoder&) = delete;
     WhisperChunkDecoder& operator=(const WhisperChunkDecoder&) = delete;
 
+    /// Throws if no state can be borrowed (see WhisperStatePool::borrow).
     /// A partial with `abort` is checked before the encoder, after it and after every
     /// decoder step (whisper.cpp's encoder_begin and abort callbacks). An aborted pass counts
     /// in InferenceStats as a pass with its wall time but no decoded audio.
@@ -69,15 +73,11 @@ public:
     /// (never in a partial, which may hold too little speech).
     const std::string& language() const { return params_.language; }
 
-    /// Tests only: frees the state as whisper_full_with_state() does when it returns -7 and the
-    /// decoder forgets it. The next decode() creates a new one.
-    void dropStateForTesting();
-
 private:
-    void collectWords(int n_segments);
+    void collectWords(whisper_state* state, int n_segments);
 
+    WhisperStatePool& pool_;
     whisper_context* ctx_;
-    whisper_state* state_ = nullptr;   // null after whisper freed it (rc -7): recreated lazily
     Params params_;
     std::vector<text::WordProb> words_;
 };

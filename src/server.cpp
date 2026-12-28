@@ -493,7 +493,8 @@ int main(int argc, char* argv[]) {
         }
 
         // Configure the model cache and inference limiter
-        ModelCache::instance().configure(config.model_cache_ttl);
+        // One whisper state per inference slot: every decode holds a slot while it borrows a state.
+        ModelCache::instance().configure(config.model_cache_ttl, config.max_concurrent_inference);
         InferenceLimiter::instance().setMaxConcurrency(config.max_concurrent_inference);
 
         std::shared_ptr<ssl::context> ssl_ctx;

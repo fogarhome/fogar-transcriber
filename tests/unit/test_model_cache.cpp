@@ -103,6 +103,35 @@ TEST_F(ModelCacheTest, GuardReleasesOnExceptionPath) {
     EXPECT_EQ(ModelCache::instance().refCount(), 0);
 }
 
+// The model comes with one pool of whisper states (as many as inference slots), created with it
+// and freed with it, before the context.
+TEST_F(ModelCacheTest, StatePoolLivesAndDiesWithTheModel) {
+    ModelCache::instance().configure(-1, 2);
+    EXPECT_EQ(ModelCache::instance().statePool(), nullptr);
+    {
+        ModelCache::Guard guard(MODEL_PATH, false);
+        WhisperStatePool* pool = ModelCache::instance().statePool();
+        ASSERT_NE(pool, nullptr);
+        EXPECT_EQ(&guard.pool(), pool);
+        EXPECT_EQ(pool->ctx(), guard.ctx());
+        EXPECT_EQ(pool->size(), 2);
+        EXPECT_EQ(pool->created(), 0);   // states only on first use
+        { WhisperStatePool::Lease l = pool->borrow(); EXPECT_NE(l.state(), nullptr); }
+        EXPECT_EQ(pool->created(), 1);
+    }
+    ModelCache::instance().forceUnload();   // frees the states, then the context
+    EXPECT_EQ(ModelCache::instance().statePool(), nullptr);
+
+    // Unloaded by the TTL too.
+    ModelCache::instance().configure(0, 2);
+    ModelCache::instance().acquire(MODEL_PATH, false);
+    { WhisperStatePool::Lease l = ModelCache::instance().statePool()->borrow(); }
+    ModelCache::instance().release();
+    EXPECT_FALSE(ModelCache::instance().isLoaded());
+    EXPECT_EQ(ModelCache::instance().statePool(), nullptr);
+    ModelCache::instance().configure(-1, 4);
+}
+
 // Regression: exiting the process with the model still cached used to kill CUDA builds.
 // The cache's static destructor freed the GPU buffers after the CUDA runtime had started
 // shutting down ("CUDA error: driver shutting down" -> ggml_abort; exit 139 on `docker stop`).

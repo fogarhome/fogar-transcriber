@@ -2,6 +2,7 @@
 #include "whisper/TranscriptionPipeline.h"
 #include "whisper/InferenceLimiter.h"
 #include "whisper/InferenceStats.h"
+#include "whisper/StatePool.h"
 #include "log/WhisperLog.h"
 
 #include <whisper.h>
@@ -974,6 +975,7 @@ TEST_F(PipelineTest, RealModelTranscribesEachChunkOnce) {
     whisper_context* ctx = whisper_init_from_file_with_params(kBase.c_str(), cp);
     ASSERT_NE(ctx, nullptr);
     {
+        WhisperStatePool pool(ctx, 1);
         WhisperChunkDecoder::Params dp;
         dp.language = "en";
         dp.n_threads = 4;
@@ -984,7 +986,7 @@ TEST_F(PipelineTest, RealModelTranscribesEachChunkOnce) {
         }();
         TranscriptionPipeline p(std::make_unique<SpeechSegmenter>(std::make_unique<SileroFrameVad>(kVad, 2),
                                                                   SpeechSegmenter::Config{}),
-                                std::make_unique<WhisperChunkDecoder>(ctx, dp), noPartials(), sink_.callbacks());
+                                std::make_unique<WhisperChunkDecoder>(pool, dp), noPartials(), sink_.callbacks());
         feedLive(p, loadWav(kJfk));
         p.commit();
         ASSERT_TRUE(sink_.waitFinals(1, 120000ms));
@@ -1012,7 +1014,7 @@ double metric(const std::string& name) {
 }  // namespace
 
 // An abort check that is always true: a partial stops and returns nothing, a chunk ignores it,
-// and the same whisper_state decodes normally after the aborted pass.
+// and the same (pooled) whisper_state decodes normally after the aborted pass.
 TEST(WhisperChunkDecoderTest, OnlyPartialsAbortAndTheStateStaysUsable) {
     if (!std::filesystem::exists(kSmall) || !std::filesystem::exists(kJfk)) {
         GTEST_SKIP() << "ggml-small or jfk.wav not found";
@@ -1022,10 +1024,11 @@ TEST(WhisperChunkDecoderTest, OnlyPartialsAbortAndTheStateStaysUsable) {
     whisper_context* ctx = whisper_init_from_file_with_params(kSmall.c_str(), cp);
     ASSERT_NE(ctx, nullptr);
     {
+        WhisperStatePool pool(ctx, 1);
         WhisperChunkDecoder::Params dp;
         dp.language = "en";
         dp.n_threads = 2;
-        WhisperChunkDecoder decoder(ctx, dp);
+        WhisperChunkDecoder decoder(pool, dp);
         const std::vector<float> audio = loadWav(kJfk);
         ASSERT_FALSE(audio.empty());
         int checks = 0;
@@ -1057,8 +1060,9 @@ TEST(WhisperChunkDecoderTest, OnlyPartialsAbortAndTheStateStaysUsable) {
 }
 
 // whisper_full_with_state() frees the state when it cannot grow the KV cache (rc -7); the decoder
-// then forgets it. That failure needs an allocation to fail, so the test frees the state the same
-// way and checks that the next decode makes a new one (and the destructor does not free it twice).
+// then tells the pool, which forgets it. That failure needs an allocation to fail, so the test
+// frees the pooled state the same way and checks that the next decode gets a new one (and the
+// pool does not free it twice).
 TEST(WhisperChunkDecoderTest, AFreedStateIsRecreatedOnTheNextDecode) {
     if (!std::filesystem::exists(kSmall) || !std::filesystem::exists(kJfk)) {
         GTEST_SKIP() << "ggml-small or jfk.wav not found";
@@ -1068,18 +1072,25 @@ TEST(WhisperChunkDecoderTest, AFreedStateIsRecreatedOnTheNextDecode) {
     whisper_context* ctx = whisper_init_from_file_with_params(kSmall.c_str(), cp);
     ASSERT_NE(ctx, nullptr);
     {
+        WhisperStatePool pool(ctx, 1);
         WhisperChunkDecoder::Params dp;
         dp.language = "en";
         dp.n_threads = 2;
-        WhisperChunkDecoder decoder(ctx, dp);
+        WhisperChunkDecoder decoder(pool, dp);
         std::vector<float> audio = loadWav(kJfk);
         ASSERT_GT(audio.size(), static_cast<size_t>(4 * kRate));
         audio.resize(4 * kRate);   // "And so my fellow Americans"
         const std::string before = decoder.decode(audio, "", false, {});
         EXPECT_NE(before.find("fellow"), std::string::npos) << before;
 
-        decoder.dropStateForTesting();
+        {
+            WhisperStatePool::Lease lease = pool.borrow();
+            whisper_free_state(lease.state());
+            lease.markFreed();
+        }
+        EXPECT_EQ(pool.created(), 0);
         EXPECT_EQ(decoder.decode(audio, "", false, {}), before);
+        EXPECT_EQ(pool.created(), 1);
         EXPECT_FALSE(decoder.lastWords().empty());
     }
     whisper_free(ctx);

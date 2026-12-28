@@ -342,9 +342,12 @@ private:
 
         try {
             if (cfg_.vad_model_path.empty()) throw std::runtime_error("no VAD model configured (--vad-model)");
-            whisper_context* ctx = ModelCache::instance().acquire(cfg_.model_path);
+            ModelCache::instance().acquire(cfg_.model_path);
             model_acquired_ = true;
-            auto pipeline = makePipeline(cfg_, ctx, opts, pipelineCallbacks(), max_silence_ms_, chunk_slot_timeout_,
+            // Valid while this session holds the model (released after the pipeline stops).
+            WhisperStatePool* pool = ModelCache::instance().statePool();
+            if (!pool) throw std::runtime_error("no whisper state pool");
+            auto pipeline = makePipeline(cfg_, *pool, opts, pipelineCallbacks(), max_silence_ms_, chunk_slot_timeout_,
                                          &vocabulary_used);
             vocabulary_used_ = vocabulary_used;   // before any audio: the worker reads it at the first final
             {
