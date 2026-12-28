@@ -109,8 +109,9 @@ public:
             } else {
                 Log::info("Session ended [" + std::to_string(se.code().value()) + "]: " + se.code().message(), session_id_);
             }
-        } catch (std::exception const& e) {
-            Log::error(std::string("Unexpected exception: ") + e.what(), session_id_);
+        } catch (std::exception const&) {
+            // Fixed text: an unexpected exception's message may carry the client's bytes.
+            Log::error("Unexpected exception, session closed", session_id_);
         }
         stopWatchdog();
         releasePipeline();
@@ -167,10 +168,10 @@ private:
         json msg;
         try {
             msg = json::parse(message);
-        } catch (json::parse_error& e) {
+        } catch (json::exception& e) {   // parse_error, and out_of_range for a number too large
             if (tooManyErrorsBeforeStart()) return;
-            // e.what() echoes the bytes it last read (possibly a token): log only id and position.
-            Log::warn("JSON parse error (id=" + std::to_string(e.id) + ", byte=" + std::to_string(e.byte) + ")", session_id_);
+            // e.what() echoes the client's bytes (possibly a token): log only the error id.
+            Log::warn("JSON parse error (id=" + std::to_string(e.id) + ")", session_id_);
             sendError("Invalid JSON", "PARSE_ERROR");
             return;
         }

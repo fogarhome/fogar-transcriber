@@ -495,6 +495,37 @@ TEST_F(StreamingSessionTest, ParseErrorNeverEchoesTheInput) {
     EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
 }
 
+// Every JSON error is a PARSE_ERROR that keeps the session, never an exception that ends
+// it; and the client's bytes never reach the logs (a number too large for a double is a
+// parse error too, with a different exception type).
+TEST_F(StreamingSessionTest, NumberOutOfRangeIsAParseErrorAndNeverLogged) {
+    auto port = startServer(true);
+    const std::string digits(3000, '7');
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    std::vector<std::string> codes;
+    {
+        auto client = connect(port);
+        for (const std::string& raw : {std::string("1e500"), "1" + digits, R"({"type":"start","x":1)" + digits + "}"}) {
+            client.sendText(raw);
+            codes.push_back(client.recvJson().value("code", ""));
+        }
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_EQ(codes, std::vector<std::string>(3, "PARSE_ERROR"));
+    EXPECT_EQ(logs.find(digits.substr(0, 40)), std::string::npos) << "the log repeats the client's digits";
+    EXPECT_EQ(logs.find("1e500"), std::string::npos);
+}
+
+TEST_F(StreamingSessionTest, NumberOutOfRangeAfterStartKeepsTheSession) {
+    auto client = connect(startServer());
+    client.start();
+    client.sendText(R"({"type":"commit","n":1e500})");
+    EXPECT_EQ(client.recvJson()["code"], "PARSE_ERROR");
+    client.sendJson({{"type", "commit"}});
+    EXPECT_EQ(client.recvJson()["type"], "final");
+}
+
 // `type` is client-controlled: it must never reach the logs, and a non-string
 // `type` is an INVALID_MESSAGE, not a dead session.
 TEST_F(StreamingSessionTest, MessageTypeNeverLoggedAndNonStringTypeRejected) {
