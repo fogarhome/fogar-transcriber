@@ -324,3 +324,49 @@ TEST(SessionHandler, ChunkedBodyNotYetSentKeepsThePreauthSlot) {
     expectPendingBodyKeepsPreauthSlot(
         "POST /anything HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
 }
+
+// Content-Length bodies are read like chunked ones: the header parser must not reject
+// them before the route's own limit applies (with Boost 1.74, body_limit(none) made
+// every Content-Length, 0 included, "over the limit"; CI's newer Boost does not).
+TEST(SessionHandler, ContentLengthBodyNotYetSentKeepsThePreauthSlot) {
+    expectPendingBodyKeepsPreauthSlot("POST /anything HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n");
+}
+
+TEST(SessionHandler, BodyWithContentLengthReachesTheRoute) {
+    net::io_context ioc;
+    tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+    ServerConfig config;   // HTTP API off: the smallest body limit
+    HttpRouter router;
+    router.add(http::verb::post, "/echo",
+        [](const http::request<http::string_body>& req, SendFn send, const ServerConfig&,
+           const std::shared_ptr<AuthManager>&) {
+            http::response<http::string_body> res{http::status::ok, req.version()};
+            res.body() = std::to_string(req.body().size());
+            res.prepare_payload();
+            send(res);
+        });
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2, 8);
+    auto auth_manager = std::make_shared<AuthManager>("");
+    for (size_t size : {size_t{0}, size_t{1}, size_t{4096}, SessionHandler::kMaxBodyWithoutHttpApi}) {
+        ASSERT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
+        std::thread server_thread([&]() {
+            tcp::socket socket(ioc);
+            acceptor.accept(socket);
+            SessionHandler::handleSession(std::move(socket), limiter, "127.0.0.1", config, auth_manager, nullptr, router);
+        });
+        tcp::socket client(ioc);
+        client.connect(acceptor.local_endpoint());
+        http::request<http::string_body> req{http::verb::post, "/echo", 11};
+        req.set(http::field::host, "127.0.0.1");
+        req.body() = std::string(size, 'x');
+        req.prepare_payload();
+        boost::system::error_code ec;
+        http::write(client, req, ec);
+        beast::flat_buffer buffer;
+        http::response<http::string_body> res;
+        if (!ec) http::read(client, buffer, res, ec);
+        server_thread.join();
+        EXPECT_FALSE(ec) << size << " bytes: " << ec.message();
+        EXPECT_EQ(res.body(), std::to_string(size));
+    }
+}

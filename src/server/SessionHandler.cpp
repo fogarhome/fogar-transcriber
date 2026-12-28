@@ -1,4 +1,6 @@
 #include "server/SessionHandler.h"
+#include <cstdint>
+#include <limits>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
@@ -29,7 +31,9 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
     http::request_parser<http::empty_body> header;
     // Each route enforces its own body limit below; Beast's default (1 MiB, checked
     // against Content-Length while parsing the header) would drop larger uploads.
-    header.body_limit(boost::none);
+    // A number, not boost::none: with Boost 1.74 (the image's) "none" compares below any
+    // Content-Length, 0 included, so every such request failed here.
+    header.body_limit(std::numeric_limits<std::uint64_t>::max());
     http::read_header(stream, buffer, header);
 
     if (websocket::is_upgrade(header.get())) {
