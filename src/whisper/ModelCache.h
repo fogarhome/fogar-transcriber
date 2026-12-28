@@ -45,12 +45,14 @@ public:
     /**
      * @brief Configure the cache before first use, with the size of the state pool.
      * @param state_pool_size  States in the pool of the next model loaded: the number of inference
-     *                         slots (InferenceLimiter, --max-concurrent-inference). At least 1.
+     *                         slots (InferenceLimiter, --max-concurrent-inference). Ignored if not
+     *                         positive, as InferenceLimiter::setMaxConcurrency() ignores it, so the
+     *                         two keep the same size (the server refuses such a value anyway).
      */
     void configure(int ttl_seconds, int state_pool_size) {
         std::lock_guard<std::mutex> lock(mutex_);
         ttl_seconds_ = ttl_seconds;
-        state_pool_size_ = state_pool_size > 0 ? state_pool_size : 1;
+        if (state_pool_size > 0) state_pool_size_ = state_pool_size;
     }
 
     /**

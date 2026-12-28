@@ -69,17 +69,36 @@ WhisperStatePool::Lease WhisperStatePool::borrow(std::chrono::milliseconds timeo
     const bool used = slot.used;
     lock.unlock();
 
-    // Slow (allocations, possibly on the GPU): outside the lock, the slot is ours.
+    // Slow (allocations, possibly on the GPU): outside the lock, the slot is ours. Whatever happens
+    // here, the slot must end idle again or with a lease: a slot left busy would make the pool one
+    // state short for good, and its destructor (run by ModelCache under its lock) wait forever.
     bool ok = true;
-    if (!state) {
-        state = hooks_.create(ctx_);
-        ok = state != nullptr;
-        if (ok) Log::info("WhisperStatePool: created whisper state " + std::to_string(index + 1) + "/" +
-                          std::to_string(slots_.size()));
-    } else if (used && !hooks_.clear(ctx_, state)) {
-        hooks_.destroy(state);
-        state = nullptr;
-        ok = false;
+    try {
+        if (!state) {
+            state = hooks_.create(ctx_);
+            ok = state != nullptr;
+            if (ok) Log::info("WhisperStatePool: created whisper state " + std::to_string(index + 1) + "/" +
+                              std::to_string(slots_.size()));
+        } else if (used && !hooks_.clear(ctx_, state)) {
+            whisper_state* unusable = state;
+            state = nullptr;
+            ok = false;
+            hooks_.destroy(unusable);
+        }
+    } catch (...) {
+        // A throw from clear() leaves the state half-cleared: drop it (a new one is made next time).
+        // One created just before a later throw is fresh and stays.
+        if (state && used) {
+            whisper_state* unusable = state;
+            state = nullptr;
+            try { hooks_.destroy(unusable); } catch (...) {}
+        }
+        lock.lock();
+        slot.state = state;
+        slot.used = false;
+        slot.busy = false;
+        cv_.notify_all();
+        throw;
     }
 
     lock.lock();
@@ -121,11 +140,11 @@ int WhisperStatePool::borrowed() const {
 }
 
 namespace {
-// Restores the per-thread abort-log flag (see WhisperLog.h) however the call ends.
-struct AbortLogFlag {
-    bool saved = whisperAbortRequested();
-    AbortLogFlag() { whisperAbortRequested() = true; }
-    ~AbortLogFlag() { whisperAbortRequested() = saved; }
+// Marks this thread's whisper logs as expected (see WhisperLog.h) however the call ends.
+struct QuietWhisperLog {
+    bool saved = whisperQuiet();
+    QuietWhisperLog() { whisperQuiet() = true; }
+    ~QuietWhisperLog() { whisperQuiet() = saved; }
 };
 }  // namespace
 
@@ -156,6 +175,8 @@ bool WhisperStatePool::clearTextContext(whisper_context* ctx, whisper_state* sta
     p.print_realtime = false;
     p.print_special = false;
     p.encoder_begin_callback = [](whisper_context*, whisper_state*, void*) { return false; };
-    AbortLogFlag quiet;             // whisper logs the stop as an ERROR; expected here
+    // whisper logs the stop as an ERROR (and, for distilled models, a no_timestamps WARN): expected
+    // on every reuse, so dropped even with LOG_LEVEL=debug.
+    QuietWhisperLog quiet;
     return whisper_full_with_state(ctx, state, p, nullptr, 0) == 0;
 }

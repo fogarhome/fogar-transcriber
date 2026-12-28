@@ -26,7 +26,7 @@ struct ServerConfig {
 
     int whisper_beam_size = 1;          // beam search size (1 = greedy, fastest for streaming)
     int whisper_threads = 4;            // threads per transcription
-    int max_concurrent_inference = 4;   // Max simultaneous whisper decodes
+    int max_concurrent_inference = 4;   // Max simultaneous whisper decodes, and whisper states kept in VRAM (one per slot)
     int model_cache_ttl = 300;          // seconds to keep model after last session (0 = immediate, -1 = forever)
     std::string whisper_initial_prompt; // optional initial prompt for decoder guidance
     std::string whisper_style_prompt;   // optional writing-style example; used only with a session vocabulary
@@ -84,3 +84,11 @@ struct ServerConfig {
     // Port of the local punctuation service (punctuation/), always on 127.0.0.1. 0 = off.
     int punctuation_port = 0;
 };
+
+/// The inference slot count sizes both InferenceLimiter and the whisper state pool (one state per
+/// slot, kept in VRAM): they must agree, so a value either would ignore or clamp is refused at
+/// startup. "" if valid.
+inline std::string maxConcurrentInferenceError(int n) {
+    if (n < 1 || n > 64) return "Invalid MAX_CONCURRENT_INFERENCE: must be 1-64 (each slot keeps a whisper state in VRAM)";
+    return "";
+}

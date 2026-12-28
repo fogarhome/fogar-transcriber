@@ -42,3 +42,15 @@ TEST(WhisperLog, AbortLinesAreDroppedOnlyDuringAnAbort) {
     EXPECT_TRUE(whisperLogKeeps(GGML_LOG_LEVEL_ERROR, decode, true, true, last));
     EXPECT_FALSE(whisperLogKeeps(GGML_LOG_LEVEL_INFO, "info\n", false, true, last));
 }
+
+// The state pool's clear call stops whisper on purpose on every reuse of a state: everything it
+// logs is dropped, at any level and in debug mode too.
+TEST(WhisperLog, QuietCallsLogNothingEvenInDebug) {
+    bool last = true;
+    const char* begin = "whisper_full_with_state: encoder_begin_callback returned false - aborting\n";
+    EXPECT_FALSE(whisperLogKeeps(GGML_LOG_LEVEL_ERROR, begin, true, false, last, true));
+    EXPECT_FALSE(whisperLogKeeps(GGML_LOG_LEVEL_CONT, "\n", true, false, last, true));
+    EXPECT_FALSE(whisperLogKeeps(GGML_LOG_LEVEL_WARN, "forcing no_timestamps\n", false, false, last, true));
+    EXPECT_TRUE(whisperLogKeeps(GGML_LOG_LEVEL_ERROR, begin, true, false, last));   // not quiet: debug shows it
+    EXPECT_FALSE(whisperQuiet());
+}

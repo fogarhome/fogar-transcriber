@@ -13,6 +13,8 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
@@ -166,6 +168,85 @@ TEST(WhisperStatePoolTest, AStateThatCannotBeMadeOrClearedFailsOnlyThatBorrow) {
     f.fail_clear = false;
     { pool.borrow(); }
     EXPECT_EQ(f.created, 2);
+}
+
+// whisper_init_state() and the clear call allocate: a throw (bad_alloc) must leave the slot free.
+// A slot left busy would make the pool one state short for good, and its destructor (run by
+// ModelCache under its lock on unload) wait forever: this test would hang at the end of the scope.
+TEST(WhisperStatePoolTest, AThrowWhileMakingOrClearingAStateFreesTheSlot) {
+    FakeStates f;
+    {
+        WhisperStatePool::Hooks hooks = f.hooks();
+        bool throw_create = true, throw_clear = false;
+        auto create = hooks.create;
+        auto clear = hooks.clear;
+        hooks.create = [&, create](whisper_context* c) -> whisper_state* {
+            if (throw_create) throw std::bad_alloc();
+            return create(c);
+        };
+        hooks.clear = [&, clear](whisper_context* c, whisper_state* s) {
+            if (throw_clear) throw std::bad_alloc();
+            return clear(c, s);
+        };
+        WhisperStatePool pool(fakeCtx(), 1, hooks);
+        EXPECT_THROW(pool.borrow(50ms), std::bad_alloc);
+        EXPECT_EQ(pool.borrowed(), 0);
+        EXPECT_EQ(pool.created(), 0);
+
+        throw_create = false;
+        { pool.borrow(50ms); }
+        throw_clear = true;   // a half-cleared state is freed, not handed out
+        EXPECT_THROW(pool.borrow(50ms), std::bad_alloc);
+        EXPECT_EQ(pool.borrowed(), 0);
+        EXPECT_EQ(pool.created(), 0);
+        EXPECT_EQ(f.destroyed, 1);
+
+        throw_clear = false;
+        { WhisperStatePool::Lease l = pool.borrow(50ms); EXPECT_NE(l.state(), nullptr); }
+        EXPECT_EQ(f.created, 2);
+    }
+    EXPECT_TRUE(f.alive.empty());
+}
+
+// N borrowers at once on a pool of N: never two holding the same state.
+TEST(WhisperStatePoolTest, ConcurrentBorrowersNeverShareAState) {
+    FakeStates f;
+    std::mutex hooks_mutex;   // the fake hooks are not thread-safe; the pool calls them unlocked
+    WhisperStatePool::Hooks hooks = f.hooks();
+    auto create = hooks.create;
+    auto clear = hooks.clear;
+    hooks.create = [&, create](whisper_context* c) {
+        std::lock_guard<std::mutex> l(hooks_mutex);
+        return create(c);
+    };
+    hooks.clear = [&, clear](whisper_context* c, whisper_state* st) {
+        std::lock_guard<std::mutex> l(hooks_mutex);
+        return clear(c, st);
+    };
+    constexpr int kThreads = 4;
+    WhisperStatePool pool(fakeCtx(), kThreads, hooks);
+    std::mutex held_mutex;
+    std::set<whisper_state*> held;
+    std::atomic<bool> shared{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 200; ++i) {
+                WhisperStatePool::Lease l = pool.borrow(5000ms);
+                {
+                    std::lock_guard<std::mutex> g(held_mutex);
+                    if (!held.insert(l.state()).second) shared = true;
+                }
+                std::this_thread::yield();
+                std::lock_guard<std::mutex> g(held_mutex);
+                held.erase(l.state());
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    EXPECT_FALSE(shared);
+    EXPECT_LE(f.created, kThreads);
+    EXPECT_EQ(pool.borrowed(), 0);
 }
 
 TEST(WhisperStatePoolTest, FreesEveryStateWhenDestroyed) {

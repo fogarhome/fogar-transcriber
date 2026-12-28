@@ -23,6 +23,14 @@ inline bool& whisperAbortRequested() {
     return requested;
 }
 
+/// Per thread: a whisper call on this thread logs only expected lines, dropped at any log level.
+/// Set by WhisperStatePool around the call that clears a reused state (stopped on purpose before
+/// its encoder, once per reuse: an ERROR line per chunk otherwise, with LOG_LEVEL=debug).
+inline bool& whisperQuiet() {
+    thread_local bool quiet = false;
+    return quiet;
+}
+
 /// The ERROR lines whisper_full_with_state() prints while it unwinds after its abort or
 /// encoder_begin callback stopped it. Expected then, so not worth a line per abort.
 inline bool isWhisperAbortLine(const char* text) {
@@ -36,7 +44,13 @@ inline bool isWhisperAbortLine(const char* text) {
 
 /// whisperLogPasses, except that the known abort lines are dropped (outside debug) while
 /// `aborting`. The same lines outside an abort are real failures and still pass.
-inline bool whisperLogKeeps(ggml_log_level level, const char* text, bool debug, bool aborting, bool& last) {
+/// `quiet` (whisperQuiet()) drops everything, at any level, CONT fragments included.
+inline bool whisperLogKeeps(ggml_log_level level, const char* text, bool debug, bool aborting, bool& last,
+                            bool quiet = false) {
+    if (quiet) {
+        last = false;
+        return false;
+    }
     if (!debug && aborting && level == GGML_LOG_LEVEL_ERROR && isWhisperAbortLine(text)) {
         last = false;   // and any CONT fragment of it
         return false;
@@ -52,7 +66,8 @@ inline void installWhisperLogFilter(bool debug) {
     whisper_log_set(
         [](ggml_log_level level, const char* text, void* user_data) {
             thread_local bool last = false;
-            if (whisperLogKeeps(level, text, *static_cast<const bool*>(user_data), whisperAbortRequested(), last)) {
+            if (whisperLogKeeps(level, text, *static_cast<const bool*>(user_data), whisperAbortRequested(), last,
+                                whisperQuiet())) {
                 std::fputs(text, stderr);
             }
         },
