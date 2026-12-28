@@ -160,6 +160,6 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     int active_count_ = 0;
-    int max_concurrent_ = 4; // Default safe limit for a 8GB GPU
+    int max_concurrent_ = 2; // Same default as ServerConfig: two decodes at once fit a 3 GB GPU and beat four sharing it
     std::atomic<int> confirmed_pending_{0};
 };
