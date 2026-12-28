@@ -365,9 +365,9 @@ Form fields:
 |---|---|---|
 | `file` | yes | Audio in any container/codec FFmpeg/libav can decode |
 | `model` | yes | Required for OpenAI compatibility; the value is ignored — the server always uses the model loaded with `--model` |
-| `language` | no | ISO 639-1 code; default `auto` |
+| `language` | no | ISO 639-1 code or Whisper's full name (`english`); empty or `auto` detects it (default); anything else → 400 |
 | `prompt` | no | Decoder initial prompt; falls back to `--whisper-initial-prompt` |
-| `temperature` | no | `0.0`–`1.0`; out of range → 400; a non-numeric value is ignored. Default `--whisper-temperature`; the fallback increment is `--whisper-temperature-inc-http` |
+| `temperature` | no | `0.0`–`1.0`; out of range or `nan` → 400; a non-numeric value is ignored. Default `--whisper-temperature`; the fallback increment is `--whisper-temperature-inc-http` |
 | `task` | no | `transcribe` (default) or `translate` (any other value behaves as `transcribe`) |
 | `response_format` | no | `json` (default) → `{"text": ...}`; `text` → `text/plain`; `verbose_json` → `id`, `created_at`, `task`, `language`, `duration`, `text` and `segments` (each with `start`, `end`, `text`, `no_speech_prob`); any other value → 400 |
 
