@@ -5,9 +5,11 @@
 #include <future>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <whisper.h>
 #include <ggml-backend.h>
 #include "log/Log.h"
+#include "whisper/StatePool.h"
 
 /**
  * @brief Singleton cache for the whisper model context.
@@ -18,8 +20,10 @@
  *
  * Thread-safe: all public methods are protected by a mutex.
  *
- * Sessions create their own whisper_state via whisper_init_state() for
- * thread-safe concurrent inference on the shared (read-only) model weights.
+ * The model comes with its WhisperStatePool: one whisper_state per inference slot, shared by
+ * all sessions, so VRAM is the model plus at most that many states however many sessions are
+ * open. A decode borrows a state from statePool() while it holds an InferenceLimiter slot. The
+ * pool is freed with the model, before whisper_free().
  */
 class ModelCache {
 public:
@@ -36,6 +40,17 @@ public:
     void configure(int ttl_seconds) {
         std::lock_guard<std::mutex> lock(mutex_);
         ttl_seconds_ = ttl_seconds;
+    }
+
+    /**
+     * @brief Configure the cache before first use, with the size of the state pool.
+     * @param state_pool_size  States in the pool of the next model loaded: the number of inference
+     *                         slots (InferenceLimiter, --max-concurrent-inference). At least 1.
+     */
+    void configure(int ttl_seconds, int state_pool_size) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ttl_seconds_ = ttl_seconds;
+        state_pool_size_ = state_pool_size > 0 ? state_pool_size : 1;
     }
 
     /**
@@ -64,6 +79,7 @@ public:
         // Different model requested while one is loaded — unload first
         if (ctx_) {
             Log::info("ModelCache: unloading previous model: " + loaded_path_);
+            pool_.reset();   // its states belong to ctx_
             whisper_free(ctx_);
             ctx_ = nullptr;
             loaded_path_.clear();
@@ -80,10 +96,29 @@ public:
             throw std::runtime_error("[ModelCache] Failed to load whisper model: " + model_path);
         }
 
+        // States are created on first use, so loading costs no more VRAM than before.
+        pool_ = std::make_unique<WhisperStatePool>(ctx_, state_pool_size_);
+
         loaded_path_ = model_path;
         ref_count_ = 1;
         logDevice(use_gpu);
         return ctx_;
+    }
+
+    /**
+     * @brief The state pool of the loaded model, or null if none is loaded.
+     *
+     * Valid as long as the caller holds a reference (acquire() or Guard), like the context.
+     */
+    WhisperStatePool* statePool() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pool_.get();
+    }
+
+    /// States in the pool of the next model loaded (configure()).
+    int statePoolSize() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return state_pool_size_;
     }
 
     /// whisper.cpp reports its device at INFO, which the log filter drops: say it here,
@@ -170,14 +205,16 @@ public:
     class Guard {
     public:
         explicit Guard(const std::string& path, bool use_gpu = true)
-            : ctx_(ModelCache::instance().acquire(path, use_gpu)) {}
+            : ctx_(ModelCache::instance().acquire(path, use_gpu)), pool_(ModelCache::instance().statePool()) {}
         ~Guard() { ModelCache::instance().release(); }
         whisper_context* ctx() const { return ctx_; }
+        WhisperStatePool& pool() const { return *pool_; }
         Guard(const Guard&) = delete;
         Guard& operator=(const Guard&) = delete;
         Guard(Guard&&) = delete;
     private:
         whisper_context* ctx_;
+        WhisperStatePool* pool_;
     };
 
     // Non-copyable
@@ -193,8 +230,9 @@ public:
         cv_.notify_all();
         if (unload_future_.valid())
             unload_future_.get();
-        // Do not free ctx_ here: at static-destruction time the CUDA runtime may be shutting
-        // down and cudaFree aborts. The OS reclaims the memory at exit.
+        // Do not free ctx_ or the pool's states here: at static-destruction time the CUDA runtime
+        // may be shutting down and cudaFree aborts. The OS reclaims the memory at exit.
+        (void)pool_.release();
     }
 
 private:
@@ -203,6 +241,7 @@ private:
     void unloadLocked() {
         if (ctx_) {
             Log::info("ModelCache: unloading model: " + loaded_path_);
+            pool_.reset();   // its states belong to ctx_: freed first
             whisper_free(ctx_);
             ctx_ = nullptr;
             loaded_path_.clear();
@@ -240,9 +279,11 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     whisper_context* ctx_ = nullptr;
+    std::unique_ptr<WhisperStatePool> pool_;   // states of ctx_; reset before whisper_free(ctx_)
     std::string loaded_path_;
     int ref_count_ = 0;
     int ttl_seconds_ = 300; // default 5 minutes
+    int state_pool_size_ = 4; // InferenceLimiter's default slot count
     bool unload_pending_ = false; // always accessed under mutex_
     bool shutdown_ = false;       // set true in destructor; signals timer task to exit without unloading
     std::future<void> unload_future_;
