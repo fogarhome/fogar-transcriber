@@ -53,8 +53,6 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
         return;
     }
 
-    guard.releasePreauth();   // a plain HTTP request is not a pending session
-
     // Every other route takes a small body, read whole. Only the opt-in OpenAI-style
     // endpoint takes an upload; otherwise no unauthenticated client makes us buffer 25 MB.
     const size_t limit = config.enable_http_api         ? config.max_upload_bytes
@@ -73,6 +71,9 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
     // The whole request is in hand: the handler's own work is not a client trickling
     // bytes, so the deadline ends here and not before the body (#81).
     handshake_watchdog.disarm();
+    // Only now is it a plain HTTP request and not a pending connection: until the body
+    // is in, it counts against the pre-auth limits like any unauthenticated client.
+    guard.releasePreauth();
 
     SendFn send = [&](http::response<http::string_body> res) { http::write(stream, res); };
     if (!router.dispatch(req, send, config, auth_manager)) {

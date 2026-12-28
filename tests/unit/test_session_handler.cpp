@@ -268,3 +268,59 @@ TEST(SessionHandler, StartBeyondTheCredentialsSessionLimitIsRejected) {
     EXPECT_TRUE(ec);
     server_thread.join();
 }
+
+namespace {
+
+// Opens one connection from 127.0.0.1, has handleSession() serve it and sends `head`
+// (a request header whose body never comes). Returns false if the limiter refused it.
+struct PendingRequests {
+    net::io_context ioc;
+    tcp::acceptor acceptor{ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0)};
+    ServerConfig config;
+    HttpRouter router;
+    std::shared_ptr<ConnectionLimiter> limiter;
+    std::shared_ptr<AuthManager> auth = std::make_shared<AuthManager>(std::string(40, 'k'));
+    std::vector<std::unique_ptr<tcp::socket>> clients;
+    std::vector<std::thread> sessions;
+
+    explicit PendingRequests(std::shared_ptr<ConnectionLimiter> l) : limiter(std::move(l)) {
+        config.handshake_timeout_sec = 2;
+    }
+    ~PendingRequests() {
+        boost::system::error_code ec;
+        for (auto& c : clients) c->close(ec);
+        for (auto& t : sessions) t.join();
+    }
+    bool open(const std::string& ip, const std::string& head) {
+        clients.push_back(std::make_unique<tcp::socket>(ioc));
+        clients.back()->connect(acceptor.local_endpoint());
+        tcp::socket s(ioc);
+        acceptor.accept(s);
+        if (!limiter->tryAcquireConnection(ip)) return false;
+        sessions.emplace_back([this, ip, s = std::move(s)]() mutable {
+            SessionHandler::handleSession(std::move(s), limiter, ip, config, auth, nullptr, router);
+        });
+        if (!head.empty()) net::write(*clients.back(), net::buffer(head));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));   // the header is read
+        return true;
+    }
+};
+
+void expectPendingBodyKeepsPreauthSlot(const std::string& head) {
+    // 1 unauthenticated connection per IP, 2 in total, 4 connections.
+    PendingRequests p(std::make_shared<ConnectionLimiter>(4, 1, 8));
+    ASSERT_TRUE(p.open("127.0.0.1", head));
+    EXPECT_FALSE(p.open("127.0.0.1", head))
+        << "a request still waiting for its body no longer counts as unauthenticated";
+    EXPECT_TRUE(p.open("10.0.0.2", ""))   // the gateway, from elsewhere
+        << "one IP filled the connection slots";
+}
+
+} // namespace
+
+// The pre-auth limits hold until the whole request is in hand: a client that sends a
+// header and then trickles (or never sends) the body is still unauthenticated.
+TEST(SessionHandler, ChunkedBodyNotYetSentKeepsThePreauthSlot) {
+    expectPendingBodyKeepsPreauthSlot(
+        "POST /anything HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+}
