@@ -25,7 +25,7 @@ protected:
 
     void TearDown() override {
         ModelCache::instance().forceUnload();
-        ModelCache::instance().configure(300, 4); // restore the defaults
+        ModelCache::instance().configure(300, 2); // restore the defaults
     }
 };
 
@@ -184,6 +184,6 @@ TEST(ModelCacheConfig, PoolAndLimiterKeepTheSameSizeOnAnInvalidSlotCount) {
     EXPECT_EQ(maxConcurrentInferenceError(4), "");
     EXPECT_EQ(maxConcurrentInferenceError(64), "");
     EXPECT_NE(maxConcurrentInferenceError(65), "");
-    InferenceLimiter::instance().setMaxConcurrency(4);
+    InferenceLimiter::instance().setMaxConcurrency(2);
     ModelCache::instance().configure(300, 4);
 }

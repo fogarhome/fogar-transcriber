@@ -107,3 +107,7 @@ TEST(HttpRouterTest, PrefixRouteMatchesWhatFollowsAndOnlyItsMethod) {
     EXPECT_FALSE(dispatch(http::verb::get, "/v1/dat"));
     EXPECT_EQ(calls, 2);
 }
+
+TEST(ServerConfigTest, DefaultsToTwoConcurrentInferences) {
+    EXPECT_EQ(ServerConfig{}.max_concurrent_inference, 2);
+}

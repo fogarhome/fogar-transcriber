@@ -26,7 +26,7 @@ struct ServerConfig {
 
     int whisper_beam_size = 1;          // beam search size (1 = greedy, fastest for streaming)
     int whisper_threads = 4;            // threads per transcription
-    int max_concurrent_inference = 4;   // Max simultaneous whisper decodes, and whisper states kept in VRAM (one per slot)
+    int max_concurrent_inference = 2;   // Max simultaneous whisper decodes, and whisper states kept in VRAM (one per slot)
     int model_cache_ttl = 300;          // seconds to keep model after last session (0 = immediate, -1 = forever)
     std::string whisper_initial_prompt; // optional initial prompt for decoder guidance
     std::string whisper_style_prompt;   // optional writing-style example; used only with a session vocabulary
