@@ -230,7 +230,7 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
         reply(error(http::status::too_many_requests, "Too many sessions for this credential", "TOO_MANY_SESSIONS", ver));
         return;
     }
-    if (InferenceStats::instance().queuedAudioSeconds() >= cfg.max_queued_audio_sec) {
+    if (InferenceStats::instance().queueFull(cfg.max_queued_audio_sec)) {
         InferenceStats::instance().addRejected("queue_full");
         auto res = error(http::status::service_unavailable, "The server is busy, try again later", "QUEUE_FULL", ver);
         res.set(http::field::retry_after, "5");
@@ -361,7 +361,7 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 last_data = std::chrono::steady_clock::now();
             }
-            if (InferenceStats::instance().queuedAudioSeconds() >= cfg.max_queued_audio_sec) {
+            if (InferenceStats::instance().queueFull(cfg.max_queued_audio_sec)) {
                 if (pipeline->markAudioLost("queue_full")) InferenceStats::instance().addRejected("queue_full_audio");
                 continue;
             }

@@ -1,6 +1,6 @@
 # Integration guide — fogar-transcriber API
 
-The server exposes a WebSocket endpoint that receives streaming audio and returns real-time transcriptions. The same port also serves HTTP (`/health`, `/ready`, `/metrics`, and, when enabled, the OpenAI-compatible `POST /v1/audio/transcriptions` and the streaming upload `POST /v1/audio/stream` described below; see the [README](../README.md#http-endpoints)). The server listens on `127.0.0.1` by default and is meant to sit behind fogar-gateway.
+The server exposes a WebSocket endpoint that receives streaming audio and returns real-time transcriptions. The same port also serves HTTP (`/health`, `/ready`, `/metrics`, and, when enabled, the OpenAI-compatible `POST /v1/audio/transcriptions` and the streaming upload `POST /v1/audio/stream` described below; see the [README](../README.md#http-endpoints)). `GET /ready` answers 503 `{"status": "busy"}` only when the global queue of audio waiting for the GPU is full (`MAX_QUEUED_AUDIO_SEC`), the same condition under which a new session is refused with `QUEUE_FULL`; busy decode slots alone still answer 200. The server listens on `127.0.0.1` by default and is meant to sit behind fogar-gateway.
 
 This guide describes **WebSocket protocol 2**. Protocol 1 (`config` / `end` / `transcription`) is no longer supported.
 

@@ -3,6 +3,8 @@
 #include "server/ServerConfig.h"
 #include "server/Routes.h"
 #include "server/ConnectionLimiter.h"
+#include "whisper/InferenceLimiter.h"
+#include "whisper/InferenceStats.h"
 #include <optional>
 
 namespace http = boost::beast::http;
@@ -110,4 +112,47 @@ TEST(HttpRouterTest, PrefixRouteMatchesWhatFollowsAndOnlyItsMethod) {
 
 TEST(ServerConfigTest, DefaultsToTwoConcurrentInferences) {
     EXPECT_EQ(ServerConfig{}.max_concurrent_inference, 2);
+}
+
+namespace {
+http::status readyStatus(const ServerConfig& cfg) {
+    return statusFor(cfg, http::verb::get, "/ready");
+}
+// Puts the global GPU queue at `sec` seconds of audio and takes it back on destruction.
+struct QueuedAudio {
+    int64_t samples;
+    explicit QueuedAudio(double sec) : samples(static_cast<int64_t>(sec * 16000)) {
+        InferenceStats::instance().addQueued(samples);
+    }
+    ~QueuedAudio() { InferenceStats::instance().addQueued(-samples); }
+};
+} // namespace
+
+TEST(ReadyTest, ReadyWhenAllSlotsTakenButQueueBelowLimit) {
+    ServerConfig cfg;
+    auto& lim = InferenceLimiter::instance();
+    lim.setMaxConcurrency(2);
+    lim.acquire();
+    lim.acquire();
+    ASSERT_FALSE(lim.hasCapacity());
+    {
+        QueuedAudio q(cfg.max_queued_audio_sec - 1);
+        EXPECT_EQ(readyStatus(cfg), http::status::ok);
+    }
+    lim.release();
+    lim.release();
+}
+
+TEST(ReadyTest, BusyWhenQueuedAudioReachesLimit) {
+    ServerConfig cfg;
+    cfg.max_queued_audio_sec = 10;
+    {
+        QueuedAudio q(9);
+        EXPECT_EQ(readyStatus(cfg), http::status::ok);
+    }
+    {
+        QueuedAudio q(10);   // exactly the limit: a new session start is refused too
+        EXPECT_EQ(readyStatus(cfg), http::status::service_unavailable);
+    }
+    EXPECT_EQ(readyStatus(cfg), http::status::ok);
 }

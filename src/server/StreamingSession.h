@@ -316,7 +316,7 @@ private:
         on_authenticated_ = nullptr;   // the slot is held until the connection closes
 
         // The GPU is the shared resource: no new sessions while its queue is full.
-        if (InferenceStats::instance().queuedAudioSeconds() >= cfg_.max_queued_audio_sec) {
+        if (InferenceStats::instance().queueFull(cfg_.max_queued_audio_sec)) {
             InferenceStats::instance().addRejected("queue_full");
             Log::warn("Decode queue full, start rejected", session_id_);
             sendError("The server is busy, try again later", "QUEUE_FULL");
@@ -479,7 +479,7 @@ private:
 
         // Back-pressure: this session's queue, or every session's, is behind the GPU.
         const double queued = pipeline_->queuedAudioSeconds();
-        const bool global_full = InferenceStats::instance().queuedAudioSeconds() >= cfg_.max_queued_audio_sec;
+        const bool global_full = InferenceStats::instance().queueFull(cfg_.max_queued_audio_sec);
         if (flow_paused_ && queued < LOW_WATER_SEC && !global_full) {
             // Sent with the next frame after the queue drains (the watchdog never writes).
             const size_t dropped = dropped_chunks_;

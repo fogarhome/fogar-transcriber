@@ -41,6 +41,9 @@ public:
     // Audio closed into chunks and waiting for the GPU, across all sessions (16 kHz samples).
     void addQueued(int64_t samples) { queued_samples_ += samples; }
     double queuedAudioSeconds() const { return static_cast<double>(queued_samples_.load()) / 16000.0; }
+    // The one definition of "the GPU queue is full" (MAX_QUEUED_AUDIO_SEC): new sessions are
+    // refused with QUEUE_FULL, new audio is dropped, and /ready answers busy.
+    bool queueFull(double max_queued_audio_sec) const { return queuedAudioSeconds() >= max_queued_audio_sec; }
 
     // Something refused or dropped because a limit was reached; `reason` is a fixed label.
     void addRejected(const std::string& reason) {
