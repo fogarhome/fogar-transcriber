@@ -590,10 +590,16 @@ int main(int argc, char* argv[]) {
                 continue;
             }
 
-            std::string client_ip = socket.remote_endpoint().address().to_string();
+            const auto peer = SessionHandler::peerAddress(socket);
+            if (!peer) {
+                Log::info("Connection closed by the client before it was served");
+                continue;
+            }
+            const std::string& client_ip = *peer;
             if (!limiter->tryAcquireConnection(client_ip)) {
                 Log::warn("Connection rejected (limit reached): " + client_ip);
-                socket.close();
+                boost::system::error_code close_ec;
+                socket.close(close_ec);
                 continue;
             }
 
@@ -601,6 +607,9 @@ int main(int argc, char* argv[]) {
 
             try {
                 auto done = std::make_shared<std::atomic<bool>>(false);
+                // Room first: once the thread exists nothing below may throw (a joinable
+                // std::thread being destroyed ends the process).
+                session_threads.reserve(session_threads.size() + 1);
                 std::thread t([s = std::move(socket), &limiter, client_ip, &config, &auth_manager,
                                &ssl_ctx, &router, &usage_store, done]() mutable {
                     SessionHandler::handleSession(std::move(s), limiter, client_ip, config,

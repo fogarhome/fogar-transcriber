@@ -110,19 +110,34 @@ void handleSession(tcp::socket socket,
     // before any std::move below — it's the same OS-level fd regardless of
     // which C++ wrapper currently owns it.
     const int fd = socket.native_handle();
-    HandshakeWatchdog handshake_watchdog(fd, config.handshake_timeout_sec);
 
     try {
+        // Declared before the watchdog so it is destroyed (closing the fd) after it: a
+        // late shutdown must never hit a number already given to another connection.
+        std::optional<ssl::stream<tcp::socket>> ssl_stream;
+        // Inside the try: without a thread for the deadline (e.g. a thread limit) the
+        // connection is dropped; an exception out of this thread would end the process.
+        HandshakeWatchdog handshake_watchdog(fd, config.handshake_timeout_sec);
         if (ssl_ctx) {
-            ssl::stream<tcp::socket> ssl_stream(std::move(socket), *ssl_ctx);
-            ssl_stream.handshake(ssl::stream_base::server);
-            serve(ssl_stream, fd, handshake_watchdog, guard, config, auth_manager, router, usage_store);
+            ssl_stream.emplace(std::move(socket), *ssl_ctx);
+            ssl_stream->handshake(ssl::stream_base::server);
+            serve(*ssl_stream, fd, handshake_watchdog, guard, config, auth_manager, router, usage_store);
         } else {
             serve(socket, fd, handshake_watchdog, guard, config, auth_manager, router, usage_store);
         }
     } catch (std::exception& e) {
         Log::error("Session exception from " + client_ip + ": " + e.what());
     }
+}
+
+std::optional<std::string> peerAddress(tcp::socket& socket) {
+    boost::system::error_code ec;
+    const auto peer = socket.remote_endpoint(ec);
+    if (ec) {
+        socket.close(ec);
+        return std::nullopt;
+    }
+    return peer.address().to_string();
 }
 
 } // namespace SessionHandler

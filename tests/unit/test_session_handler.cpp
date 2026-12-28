@@ -11,6 +11,10 @@
 #include "server/ServerConfig.h"
 #include <chrono>
 #include <thread>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <nlohmann/json.hpp>
 
 namespace beast = boost::beast;
@@ -369,4 +373,86 @@ TEST(SessionHandler, BodyWithContentLengthReachesTheRoute) {
         EXPECT_FALSE(ec) << size << " bytes: " << ec.message();
         EXPECT_EQ(res.body(), std::to_string(size));
     }
+}
+
+namespace {
+// True if RLIMIT_NPROC refuses new threads here (it does not for a privileged user).
+bool threadLimitApplies() {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::alarm(10);   // never hang the suite
+        rlimit one{1, 1};
+        ::setrlimit(RLIMIT_NPROC, &one);
+        pthread_t t;
+        const int rc = ::pthread_create(&t, nullptr, [](void*) -> void* { return nullptr; }, nullptr);
+        ::_exit(rc == 0 ? 1 : 0);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// The death-test child: serves one connection with no thread allowed. Exits 0 if
+// handleSession returned, 3 if it threw.
+[[noreturn]] void serveWithoutThreads() {
+    net::io_context ioc;
+    tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+    tcp::socket client(ioc);
+    client.connect(acceptor.local_endpoint());
+    tcp::socket server(ioc);
+    acceptor.accept(server);
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2, 8);
+    limiter->tryAcquireConnection("127.0.0.1");
+    ServerConfig config;
+    HttpRouter router;
+    auto auth_manager = std::make_shared<AuthManager>("");
+    rlimit one{1, 1};
+    ::setrlimit(RLIMIT_NPROC, &one);
+    try {
+        SessionHandler::handleSession(std::move(server), limiter, "127.0.0.1", config, auth_manager,
+                                      nullptr, router);
+    } catch (...) {
+        std::_Exit(3);   // out of a session thread this would be std::terminate
+    }
+    std::_Exit(0);
+}
+}  // namespace
+
+// handleSession never throws: if the thread for the handshake deadline cannot be
+// created, the connection is dropped (an exception out of a session thread would
+// terminate the whole server). RLIMIT_NPROC in the death-test child refuses new threads.
+TEST(SessionHandler, NoThreadForTheHandshakeDeadlineDropsTheConnection) {
+    if (!threadLimitApplies()) GTEST_SKIP() << "RLIMIT_NPROC does not apply to this user";
+    GTEST_FLAG_SET(death_test_style, "threadsafe");   // the child runs this test alone
+    EXPECT_EXIT(serveWithoutThreads(), ::testing::ExitedWithCode(0), "");
+}
+
+// A client may reset the connection between the TCP handshake and the moment the server
+// asks for its address. That costs this one connection, never the accept loop (asking
+// with the throwing overload ended the whole process).
+TEST(SessionHandler, PeerThatResetBeforeBeingServedIsDroppedWithoutThrowing) {
+    net::io_context ioc;
+    tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+    {
+        tcp::socket client(ioc);
+        client.connect(acceptor.local_endpoint());
+        client.set_option(net::socket_base::linger(true, 0));   // close() sends a reset
+        client.close();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    tcp::socket reset(ioc);
+    acceptor.accept(reset);   // still handed over by the kernel
+    boost::system::error_code ec;
+    reset.remote_endpoint(ec);
+    ASSERT_TRUE(ec) << "the kernel still knows the peer: this test cannot tell anything";
+    std::optional<std::string> ip;
+    EXPECT_NO_THROW(ip = SessionHandler::peerAddress(reset));
+    EXPECT_FALSE(ip.has_value());
+    EXPECT_FALSE(reset.is_open());
+
+    tcp::socket client(ioc);
+    client.connect(acceptor.local_endpoint());
+    tcp::socket live(ioc);
+    acceptor.accept(live);
+    EXPECT_EQ(SessionHandler::peerAddress(live), std::optional<std::string>("127.0.0.1"));
 }
