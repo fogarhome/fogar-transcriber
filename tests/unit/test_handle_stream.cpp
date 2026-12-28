@@ -373,6 +373,19 @@ TEST_F(HandleStreamTest, AContentLengthBodyWorksToo) {
     EXPECT_NE(res.body().find("country"), std::string::npos);
 }
 
+// A body that does not end on a whole float32 sample lost audio: the answer says so.
+TEST_F(HandleStreamTest, ABodyNotMadeOfWholeSamplesIsIncomplete) {
+    cfg_.model_path = kModels + "for-tests-ggml-tiny.bin";   // silence: no inference
+    auto port = serveOnce();
+    auto parts = split(silence(1.0));
+    parts.back() += std::string(2, '\0');
+    auto r = post(port, "/v1/audio/stream", parts);
+    TearDownServer();
+    ASSERT_EQ(r.status, 200) << r.body.dump();
+    EXPECT_EQ(r.body["complete"], false) << r.body.dump();
+    EXPECT_EQ(r.body["reason"], "invalid_audio") << r.body.dump();
+}
+
 TEST_F(HandleStreamTest, AFullQueueIs503AndAFullCredentialIs429) {
     InferenceStats::instance().addQueued(16000 * 600);
     auto port = serveOnce();

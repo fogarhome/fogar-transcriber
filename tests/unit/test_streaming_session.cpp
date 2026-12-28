@@ -771,6 +771,25 @@ TEST_F(StreamingSessionTest, ReadingNeverWaitsForInferenceAndBusyIsReported) {
     EXPECT_EQ(msgs.back()["complete"], true);
 }
 
+// A frame that is not whole float32 samples cannot be used: it is dropped, and the
+// utterance says so (complete:false), never a final that looks whole.
+TEST_F(StreamingSessionTest, AFrameNotMadeOfWholeSamplesMakesTheFinalIncomplete) {
+    auto client = connect(startServer());
+    client.start({{"partials", false}});
+    client.sendBinary({});   // an empty frame loses nothing
+    client.sendJson({{"type", "commit"}});
+    EXPECT_EQ(client.recvUntilFinals(1).back()["complete"], true);
+    std::vector<unsigned char> frame = toBytes(silence(1.0));
+    frame.resize(frame.size() + 2);   // 2 bytes over: not a multiple of 4
+    client.sendBinary(frame);
+    client.sendJson({{"type", "commit"}});
+    auto f = client.recvUntilFinals(1).back();
+    EXPECT_EQ(f["complete"], false) << f.dump();
+    EXPECT_EQ(f["reason"], "invalid_audio") << f.dump();
+    client.sendJson({{"type", "commit"}});   // the next utterance starts whole again
+    EXPECT_EQ(client.recvUntilFinals(1).back()["complete"], true);
+}
+
 TEST_F(StreamingSessionTest, NoGpuInTimeGivesAnIncompleteFinal) {
     useRealModel();
     chunk_slot_timeout_ = 300ms;

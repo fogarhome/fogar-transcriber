@@ -480,8 +480,11 @@ private:
             sendError("Session not started. Send 'start' first.", "NOT_STARTED");
             return;
         }
-        if (size < sizeof(float) || size % sizeof(float) != 0) {
+        if (size == 0) return;   // nothing sent, nothing lost
+        if (size % sizeof(float) != 0) {
             Log::warn("Binary frame not aligned to float32 (" + std::to_string(size) + " bytes), ignoring", session_id_);
+            // The final must not look whole; one count per utterance, like the other losses.
+            if (pipeline_->markAudioLost("invalid_audio")) InferenceStats::instance().addRejected("invalid_audio");
             return;
         }
 
@@ -555,6 +558,7 @@ private:
             pipeline_->feed(pcm.data(), pcm.size());
         } catch (std::exception& e) {
             Log::error(std::string("Audio processing failed: ") + e.what(), session_id_);
+            pipeline_->markAudioLost("decode_error");   // that audio is not in the final
             sendError("Audio processing failed", "AUDIO_ERROR");
         }
     }

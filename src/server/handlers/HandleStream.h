@@ -394,6 +394,10 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
             Log::info("HandleStream: client left before the end of the body");
             return;
         }
+        // 1-3 bytes left over are not a whole sample: audio was lost, the answer says so.
+        if (!ended_early && !carry.empty() && pipeline->markAudioLost("invalid_audio")) {
+            InferenceStats::instance().addRejected("invalid_audio");
+        }
         if (!ended_early) pipeline->commit();
     } catch (const std::exception& e) {
         Log::error(std::string("HandleStream: ") + e.what());
