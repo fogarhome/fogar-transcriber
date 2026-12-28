@@ -2,6 +2,7 @@
 #include "whisper/TranscriptionPipeline.h"
 #include "whisper/InferenceLimiter.h"
 #include "whisper/InferenceStats.h"
+#include "log/WhisperLog.h"
 
 #include <whisper.h>
 
@@ -47,6 +48,15 @@ struct FakeDecoderLog {
     int partial_calls = 0;
     std::function<std::string(size_t samples, int call)> respond;
     std::function<std::vector<text::WordProb>(const std::string& text)> words;   // per-word probabilities of a chunk's text
+    // Set before the pipeline starts. With block_partials a partial decode runs until its abort
+    // check fires (then returns "", like WhisperChunkDecoder) or partial_block elapses, so a
+    // test that fails waits a few seconds instead of hanging.
+    bool block_partials = false;
+    std::chrono::milliseconds partial_block{5000};
+    std::function<void()> chunk_hook;    // runs before each chunk decode, outside the lock (may block)
+    std::atomic<int> partials_started{0};
+    std::atomic<int> partials_aborted{0};
+    std::atomic<int> chunks_with_abort{0};   // chunk decodes given a non-empty abort check
 
     std::vector<size_t> chunkSizes() { std::lock_guard<std::mutex> l(m); return sizes; }
     int partials() { std::lock_guard<std::mutex> l(m); return partial_calls; }
@@ -56,8 +66,22 @@ class FakeDecoder : public ChunkDecoder {
 public:
     explicit FakeDecoder(std::shared_ptr<FakeDecoderLog> log, std::chrono::milliseconds delay = 0ms)
         : log_(std::move(log)), delay_(delay) {}
-    std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial) override {
+    std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial,
+                       const AbortCheck& abort) override {
         std::this_thread::sleep_for(delay_);
+        if (partial && log_->block_partials) {
+            ++log_->partials_started;
+            const auto deadline = std::chrono::steady_clock::now() + log_->partial_block;
+            while (!(abort && abort()) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
+            if (abort && abort()) {
+                ++log_->partials_aborted;
+                return {};
+            }
+        }
+        if (!partial) {
+            if (abort) ++log_->chunks_with_abort;
+            if (log_->chunk_hook) log_->chunk_hook();
+        }
         std::lock_guard<std::mutex> l(log_->m);
         if (partial) {
             ++log_->partial_calls;
@@ -79,6 +103,16 @@ private:
 
 std::vector<float> tone(double s, float v = 1.0f) { return std::vector<float>(static_cast<size_t>(s * kRate), v); }
 
+template <class Pred>
+bool waitFor(Pred pred, std::chrono::milliseconds timeout = 3000ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
 // Collects callbacks and lets a test wait for finals.
 struct Sink {
     std::mutex m;
@@ -96,6 +130,7 @@ struct Sink {
         return out;
     }
     size_t partialCount() { std::lock_guard<std::mutex> l(m); return partials.size(); }
+    size_t segmentCount() { std::lock_guard<std::mutex> l(m); return segments.size(); }
 
     TranscriptionPipeline::Callbacks callbacks() {
         TranscriptionPipeline::Callbacks cb;
@@ -720,6 +755,189 @@ TEST_F(PipelineTest, QueuedAudioIsReportedForBackPressure) {
     EXPECT_DOUBLE_EQ(p->queuedAudioSeconds(), 0.0);
 }
 
+// ── Partials yield to confirmed text ────────────────────────────────────────
+
+// The partial below would run for 5 s; the commit aborts it and the final arrives at once.
+TEST_F(PipelineTest, APartialInFlightIsAbortedByACommitAndDoesNotDelayTheFinal) {
+    log_->block_partials = true;
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 100ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    ASSERT_TRUE(waitFor([&] { return log_->partials_started.load() > 0; }));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1, 4000ms));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1000ms);
+    EXPECT_EQ(log_->partials_aborted.load(), 1);
+    EXPECT_EQ(sink_.partialCount(), 0u);          // the aborted guess is dropped
+    EXPECT_EQ(sink_.segmentCount(), 1u);
+    EXPECT_TRUE(sink_.finals[0].complete);
+}
+
+TEST_F(PipelineTest, AChunkThatClosesDuringAPartialAbortsIt) {
+    log_->block_partials = true;
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 100ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    ASSERT_TRUE(waitFor([&] { return log_->partials_started.load() > 0; }));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    feedLive(*p, tone(0.6, 0.0f));   // the pause closes the chunk
+    ASSERT_TRUE(waitFor([&] { return sink_.segmentCount() == 1; }, 4000ms));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1000ms);
+    EXPECT_EQ(log_->partials_aborted.load(), 1);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.partialCount(), 0u);
+}
+
+// Another session's chunk holds a slot and decodes (as a slow GPU would): this session gets
+// no partial meanwhile, even with free slots, and gets them again once that chunk is done.
+TEST_F(PipelineTest, APartialDoesNotStartWhileAnotherPipelinesChunkDecodes) {
+    auto other_log = std::make_shared<FakeDecoderLog>();
+    std::atomic<bool> release{false};
+    other_log->chunk_hook = [&] { waitFor([&] { return release.load(); }, 5000ms); };
+    Sink other_sink;
+    TranscriptionPipeline other(std::make_unique<SpeechSegmenter>(std::make_unique<ScriptedVad>(), SpeechSegmenter::Config{}),
+                                std::make_unique<FakeDecoder>(other_log), noPartials(), other_sink.callbacks());
+    feedLive(other, tone(1.5));
+    other.commit();
+    ASSERT_TRUE(waitFor([] { return InferenceLimiter::instance().confirmedPending() == 1; }));
+
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 100ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.0), /*real_time=*/true);
+    EXPECT_EQ(log_->partials(), 0);
+    EXPECT_TRUE(InferenceLimiter::instance().hasCapacity());   // a slot was free: priority, not slots
+
+    release = true;
+    ASSERT_TRUE(other_sink.waitFinals(1));
+    EXPECT_EQ(InferenceLimiter::instance().confirmedPending(), 0);
+    feedLive(*p, tone(1.0), /*real_time=*/true);
+    EXPECT_GT(log_->partials(), 0);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+}
+
+TEST_F(PipelineTest, APartialInFlightAbortsWhenAnotherPipelinesChunkArrives) {
+    log_->block_partials = true;
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 100ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    ASSERT_TRUE(waitFor([&] { return log_->partials_started.load() > 0; }));
+
+    auto other_log = std::make_shared<FakeDecoderLog>();
+    // That chunk takes a while, as a real decode does (an instant one could slip between two checks).
+    other_log->chunk_hook = [this] { waitFor([this] { return log_->partials_aborted.load() > 0; }, 2000ms); };
+    Sink other_sink;
+    TranscriptionPipeline other(std::make_unique<SpeechSegmenter>(std::make_unique<ScriptedVad>(), SpeechSegmenter::Config{}),
+                                std::make_unique<FakeDecoder>(other_log), noPartials(), other_sink.callbacks());
+    const auto t0 = std::chrono::steady_clock::now();
+    feedLive(other, tone(1.5));
+    other.commit();
+    ASSERT_TRUE(waitFor([&] { return log_->partials_aborted.load() == 1; }, 4000ms));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1000ms);
+    ASSERT_TRUE(other_sink.waitFinals(1));
+    EXPECT_TRUE(other_sink.finals[0].complete);
+    EXPECT_EQ(sink_.partialCount(), 0u);
+
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+    EXPECT_EQ(sink_.segmentCount(), 1u);   // this session's own chunk is unaffected
+}
+
+TEST_F(PipelineTest, StopCutsAPartialInFlightShort) {
+    log_->block_partials = true;
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 100ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    ASSERT_TRUE(waitFor([&] { return log_->partials_started.load() > 0; }));
+    const auto t0 = std::chrono::steady_clock::now();
+    p->stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1000ms);   // not the 5 s partial
+    EXPECT_EQ(log_->partials_aborted.load(), 1);
+    EXPECT_EQ(sink_.partialCount(), 0u);
+}
+
+// An aborted partial spent nothing worth waiting for: with a 5 s interval, the next one still
+// starts as soon as the other session's chunk is done.
+TEST_F(PipelineTest, AnAbortedPartialDoesNotUseUpItsInterval) {
+    log_->block_partials = true;
+    log_->partial_block = 3000ms;
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 5000ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    ASSERT_TRUE(waitFor([&] { return log_->partials_started.load() == 1; }));
+
+    auto other_log = std::make_shared<FakeDecoderLog>();
+    other_log->chunk_hook = [this] { waitFor([this] { return log_->partials_aborted.load() > 0; }, 2000ms); };
+    Sink other_sink;
+    TranscriptionPipeline other(std::make_unique<SpeechSegmenter>(std::make_unique<ScriptedVad>(), SpeechSegmenter::Config{}),
+                                std::make_unique<FakeDecoder>(other_log), noPartials(), other_sink.callbacks());
+    feedLive(other, tone(1.5));
+    other.commit();
+    ASSERT_TRUE(other_sink.waitFinals(1));
+    EXPECT_EQ(log_->partials_aborted.load(), 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(waitFor([&] { return log_->partials_started.load() == 2; }, 2000ms));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1000ms);
+    p->stop();
+}
+
+// Refused for want of a spare slot: the partial starts once one frees up, not 5 s later.
+TEST_F(PipelineTest, ARefusedPartialDoesNotUseUpItsInterval) {
+    InferenceLimiter::instance().setMaxConcurrency(2);
+    auto held = std::make_unique<InferenceLimiter::Guard>();   // one left: the last, never for a partial
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 5000ms;
+    auto p = make({}, cfg);
+    feedLive(*p, tone(1.5));
+    std::this_thread::sleep_for(300ms);
+    EXPECT_EQ(log_->partials(), 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    held.reset();
+    ASSERT_TRUE(waitFor([&] { return log_->partials() == 1; }, 2000ms));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1000ms);
+    p->commit();
+    ASSERT_TRUE(sink_.waitFinals(1));
+}
+
+// Chunks are decoded with no abort check at all, so nothing can cut them short: not a queued
+// job, not another session's chunk, not partials running alongside.
+TEST_F(PipelineTest, ChunksAndFinalsAreNeverAborted) {
+    TranscriptionPipeline::Config cfg;
+    cfg.partial_interval = 100ms;
+    auto p = make({}, cfg, /*delay=*/50ms);
+    auto other_log = std::make_shared<FakeDecoderLog>();
+    Sink other_sink;
+    TranscriptionPipeline other(std::make_unique<SpeechSegmenter>(std::make_unique<ScriptedVad>(), SpeechSegmenter::Config{}),
+                                std::make_unique<FakeDecoder>(other_log, 50ms), cfg, other_sink.callbacks());
+    auto audio = tone(2.0); auto s = tone(0.6, 0.0f); auto b = tone(1.5);
+    audio.insert(audio.end(), s.begin(), s.end()); audio.insert(audio.end(), b.begin(), b.end());
+    for (size_t i = 0; i < audio.size(); i += 1600) {
+        p->feed(audio.data() + i, std::min<size_t>(1600, audio.size() - i));
+        other.feed(audio.data() + i, std::min<size_t>(1600, audio.size() - i));
+        std::this_thread::sleep_for(50ms);
+    }
+    p->commit();
+    p->commit();   // a job queued behind the chunks
+    other.commit();
+    ASSERT_TRUE(sink_.waitFinals(2));
+    ASSERT_TRUE(other_sink.waitFinals(1));
+    EXPECT_EQ(log_->chunks_with_abort.load(), 0);
+    EXPECT_EQ(other_log->chunks_with_abort.load(), 0);
+    EXPECT_EQ(sink_.segmentTexts(), (std::vector<std::string>{" c22", " c18"}));
+    EXPECT_EQ(other_sink.segmentTexts(), (std::vector<std::string>{" c22", " c18"}));
+    EXPECT_TRUE(sink_.finals[0].complete);
+}
+
 // ── Real model ──────────────────────────────────────────────────────────────
 
 namespace {
@@ -778,6 +996,91 @@ TEST_F(PipelineTest, RealModelTranscribesEachChunkOnce) {
         const double passes = std::stod(m.substr(m.find("\n" + key) + key.size() + 1)) - passes0;
         EXPECT_GE(passes, static_cast<double>(sink_.segments.size()));   // dropped chunks still cost a pass
         EXPECT_LE(passes, 4.0);                                          // ~11 s of speech: a few chunks, each once
+    }
+    whisper_free(ctx);
+}
+
+namespace {
+const std::string kSmall = std::string(PROJECT_ROOT) + "/third_party/whisper.cpp/models/ggml-small.bin";
+
+double metric(const std::string& name) {
+    const std::string m = InferenceStats::instance().getMetrics();
+    const std::string key = "\n" + name + " ";
+    const size_t at = m.find(key);
+    return at == std::string::npos ? -1.0 : std::stod(m.substr(at + key.size()));
+}
+}  // namespace
+
+// An abort check that is always true: a partial stops and returns nothing, a chunk ignores it,
+// and the same whisper_state decodes normally after the aborted pass.
+TEST(WhisperChunkDecoderTest, OnlyPartialsAbortAndTheStateStaysUsable) {
+    if (!std::filesystem::exists(kSmall) || !std::filesystem::exists(kJfk)) {
+        GTEST_SKIP() << "ggml-small or jfk.wav not found";
+    }
+    whisper_context_params cp = whisper_context_default_params();
+    cp.use_gpu = false;
+    whisper_context* ctx = whisper_init_from_file_with_params(kSmall.c_str(), cp);
+    ASSERT_NE(ctx, nullptr);
+    {
+        WhisperChunkDecoder::Params dp;
+        dp.language = "en";
+        dp.n_threads = 2;
+        WhisperChunkDecoder decoder(ctx, dp);
+        const std::vector<float> audio = loadWav(kJfk);
+        ASSERT_FALSE(audio.empty());
+        int checks = 0;
+        const ChunkDecoder::AbortCheck always = [&checks] { ++checks; return true; };
+
+        const double passes0 = metric("transcription_inference_passes_total");
+        const double aborted0 = metric("transcription_inference_aborted_passes_total");
+        const double decoded0 = metric("transcription_decoded_audio_seconds_total");
+        EXPECT_EQ(decoder.decode(audio, "", true, always), "");
+        EXPECT_EQ(checks, 1);   // stopped before the encoder
+        EXPECT_DOUBLE_EQ(metric("transcription_inference_passes_total") - passes0, 1.0);
+        EXPECT_DOUBLE_EQ(metric("transcription_inference_aborted_passes_total") - aborted0, 1.0);
+        EXPECT_NEAR(metric("transcription_decoded_audio_seconds_total") - decoded0, 0.0, 1e-6);
+
+        const std::string chunk = decoder.decode(audio, "", false, always);
+        EXPECT_NE(chunk.find("country"), std::string::npos) << chunk;
+        EXPECT_EQ(checks, 1);   // never asked
+        EXPECT_FALSE(decoder.lastWords().empty());
+
+        // Aborted after the encoder (the first check passes), then a plain chunk again.
+        int calls = 0;
+        const ChunkDecoder::AbortCheck second = [&calls] { return ++calls >= 2; };
+        EXPECT_EQ(decoder.decode(audio, "", true, second), "");
+        EXPECT_GE(calls, 2);
+        EXPECT_EQ(decoder.decode(audio, "", false, {}), chunk);
+        EXPECT_FALSE(whisperAbortRequested());   // the log filter is back to normal
+    }
+    whisper_free(ctx);
+}
+
+// whisper_full_with_state() frees the state when it cannot grow the KV cache (rc -7); the decoder
+// then forgets it. That failure needs an allocation to fail, so the test frees the state the same
+// way and checks that the next decode makes a new one (and the destructor does not free it twice).
+TEST(WhisperChunkDecoderTest, AFreedStateIsRecreatedOnTheNextDecode) {
+    if (!std::filesystem::exists(kSmall) || !std::filesystem::exists(kJfk)) {
+        GTEST_SKIP() << "ggml-small or jfk.wav not found";
+    }
+    whisper_context_params cp = whisper_context_default_params();
+    cp.use_gpu = false;
+    whisper_context* ctx = whisper_init_from_file_with_params(kSmall.c_str(), cp);
+    ASSERT_NE(ctx, nullptr);
+    {
+        WhisperChunkDecoder::Params dp;
+        dp.language = "en";
+        dp.n_threads = 2;
+        WhisperChunkDecoder decoder(ctx, dp);
+        std::vector<float> audio = loadWav(kJfk);
+        ASSERT_GT(audio.size(), static_cast<size_t>(4 * kRate));
+        audio.resize(4 * kRate);   // "And so my fellow Americans"
+        const std::string before = decoder.decode(audio, "", false, {});
+        EXPECT_NE(before.find("fellow"), std::string::npos) << before;
+
+        decoder.dropStateForTesting();
+        EXPECT_EQ(decoder.decode(audio, "", false, {}), before);
+        EXPECT_FALSE(decoder.lastWords().empty());
     }
     whisper_free(ctx);
 }

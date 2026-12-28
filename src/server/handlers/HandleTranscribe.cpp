@@ -290,7 +290,9 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
                 std::chrono::steady_clock::now() - t_start).count());
 
         if (rc != 0) {
-            whisper_free_state(state);
+            // -7: whisper_full_with_state() already freed the state (it could not grow the KV
+            // cache for more decoders); freeing it again would be a double free.
+            if (rc != -7) whisper_free_state(state);
             Log::error("HandleTranscribe: whisper returned " + std::to_string(rc));
             send(makeError(http::status::internal_server_error,
                            "Whisper inference failed", "server_error", ver));

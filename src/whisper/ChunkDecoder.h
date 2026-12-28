@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,9 +15,18 @@ struct whisper_state;
 class ChunkDecoder {
 public:
     virtual ~ChunkDecoder() = default;
+    /// Says whether a partial decode in flight should stop. Called from the decoding thread,
+    /// many times per pass: it must be cheap and lock-free.
+    using AbortCheck = std::function<bool()>;
+
     /// `prompt` is the text that precedes the chunk (may be empty). `partial` marks a
     /// throwaway guess over the open chunk. Throws on failure.
-    virtual std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial) = 0;
+    ///
+    /// `abort` (may be empty) only applies to partials and is ignored otherwise: chunks are
+    /// never aborted. Once it returns true the decode stops as soon as it can and returns
+    /// "" (an aborted partial is not a failure and does not throw).
+    virtual std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial,
+                               const AbortCheck& abort) = 0;
 
     /// Per-word probabilities of the last decode() that returned, in order, so that the words
     /// joined are its text. Empty if the decoder has none (the default). Personal data.
@@ -47,7 +57,11 @@ public:
     WhisperChunkDecoder(const WhisperChunkDecoder&) = delete;
     WhisperChunkDecoder& operator=(const WhisperChunkDecoder&) = delete;
 
-    std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial) override;
+    /// A partial with `abort` is checked before the encoder, after it and after every
+    /// decoder step (whisper.cpp's encoder_begin and abort callbacks). An aborted pass counts
+    /// in InferenceStats as a pass with its wall time but no decoded audio.
+    std::string decode(const std::vector<float>& audio, const std::string& prompt, bool partial,
+                       const AbortCheck& abort) override;
 
     const std::vector<text::WordProb>& lastWords() const override { return words_; }
 
@@ -55,11 +69,15 @@ public:
     /// (never in a partial, which may hold too little speech).
     const std::string& language() const { return params_.language; }
 
+    /// Tests only: frees the state as whisper_full_with_state() does when it returns -7 and the
+    /// decoder forgets it. The next decode() creates a new one.
+    void dropStateForTesting();
+
 private:
     void collectWords(int n_segments);
 
     whisper_context* ctx_;
-    whisper_state* state_ = nullptr;
+    whisper_state* state_ = nullptr;   // null after whisper freed it (rc -7): recreated lazily
     Params params_;
     std::vector<text::WordProb> words_;
 };
