@@ -15,6 +15,7 @@
 #include <unistd.h> // environ
 #include "server/SessionHandler.h"
 #include "server/ServerConfig.h"
+#include "server/TlsConfig.h"
 #include "server/ConnectionLimiter.h"
 #include "server/AuthManager.h"
 #include "whisper/ModelCache.h"
@@ -439,6 +440,10 @@ int main(int argc, char* argv[]) {
         }
         if (config.text_llm_timeout_ms < 1 || config.text_llm_timeout_ms > 10000) {
             Log::error("Invalid TEXT_LLM_TIMEOUT_MS: must be 1-10000");
+            return 1;
+        }
+        if (auto err = tlsConfigError(config.cert_path, config.key_path); !err.empty()) {
+            Log::error(err);
             return 1;
         }
         if (config.punctuation_port < 0 || config.punctuation_port > 65535) {

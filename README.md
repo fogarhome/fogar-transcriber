@@ -163,7 +163,7 @@ docker compose up -d --build
 | `--bind ADDR` | `127.0.0.1` | Bind address. Non-loopback needs `--auth-token` or `--allow-no-auth` |
 | `--port N` | `9001` | TCP port |
 | `--cert FILE` | — | TLS certificate (enables WSS) |
-| `--key FILE` | — | TLS private key |
+| `--key FILE` | — | TLS private key. Set both or neither: with only one the server refuses to start |
 | `--auth-token TOKEN` | — | Static token (32+ characters) — constant-time comparison. Empty = auth disabled |
 | `--allow-no-auth` | off | Allow an empty token on a non-loopback bind |
 | `--enable-http-api` | off | Serve `POST /v1/audio/transcriptions` and `POST /v1/audio/stream` |
