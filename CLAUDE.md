@@ -62,7 +62,7 @@ Auth is a single static `AUTH_TOKEN` / `--auth-token`; empty disables auth. Any 
 
 Secure defaults (v3.0.0), all enforced in code and covered by tests:
 - Binds to `127.0.0.1` by default. On a non-loopback bind the server refuses to start without `AUTH_TOKEN` unless `ALLOW_NO_AUTH=true` / `--allow-no-auth`. A token shorter than 32 characters is always refused (`AuthManager::startupError`).
-- HTTP routes come from `server/Routes.cpp`: `/health` and `/ready` always (fogar-gateway polls `/ready`), `/metrics` unless `ENABLE_METRICS=false`, `POST /v1/audio/transcriptions` only with `ENABLE_HTTP_API=true` (it feeds client files to FFmpeg).
+- HTTP routes come from `server/Routes.cpp`: `/health` and `/ready` always (fogar-gateway polls `/ready`; 503 `busy` only when the global audio queue is at `MAX_QUEUED_AUDIO_SEC`, i.e. when a new session would get `QUEUE_FULL`, not when the inference slots are taken), `/metrics` unless `ENABLE_METRICS=false`, `POST /v1/audio/transcriptions` only with `ENABLE_HTTP_API=true` (it feeds client files to FFmpeg).
 - WebSocket: messages over 1 MB are rejected by Beast while reading; a valid `start` must arrive within `AUTH_TIMEOUT_SEC` (10); one utterance holds at most `MAX_SESSION_SEC` (1800) of audio, then `UTTERANCE_TOO_LONG` closes the connection.
 - Never log client-controlled values (tokens, transcripts, the `type` field): log lengths, ids or fixed text.
 

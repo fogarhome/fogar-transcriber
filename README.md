@@ -340,7 +340,7 @@ The same port serves both WebSocket and HTTP (see [Secure defaults](#secure-defa
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Returns `{"status": "ok"}` — always 200 if the process is alive |
-| `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503) based on inference capacity |
+| `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503) `busy` only when the global queue of audio waiting for the GPU is at `MAX_QUEUED_AUDIO_SEC` (the same condition under which a new session `start` is refused with `QUEUE_FULL`); all inference slots taken with the queue below the limit is still `ready`. fogar-gateway polls it |
 | `GET /metrics` | Prometheus text format — active inferences, connections, model load state. On by default; `ENABLE_METRICS=false` turns it off |
 | `POST /v1/vocabulary/candidates` | Vocabulary and replacement candidates from a user's corrections (text only, no GPU, stateless). Off unless `ENABLE_VOCABULARY_API=true`; see `clients/API_GUIDE.md` |
 | `GET /v1/data/{subject}`, `DELETE /v1/data/{subject}` | Export or erase the texts stored with a user's consent, for the gateway only (Bearer token required). Exist only with `USAGE_DATA_DIR`; see `clients/API_GUIDE.md` |
