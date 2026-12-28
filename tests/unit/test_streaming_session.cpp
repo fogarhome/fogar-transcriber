@@ -517,6 +517,22 @@ TEST_F(StreamingSessionTest, NumberOutOfRangeIsAParseErrorAndNeverLogged) {
     EXPECT_EQ(logs.find("1e500"), std::string::npos);
 }
 
+// Nesting deeper than any valid message is refused before it is built in memory.
+TEST_F(StreamingSessionTest, NestingDeeperThanAnyMessageIsAParseError) {
+    auto client = connect(startServer());
+    client.sendText(std::string(100, '[') + std::string(100, ']'));
+    EXPECT_EQ(client.recvJson()["code"], "PARSE_ERROR");
+    client.sendText(R"({"type":"x","s":"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["})");   // inside a string: fine
+    EXPECT_EQ(client.recvJson()["code"], "NOT_STARTED");
+    client.sendText(R"({"type":"x","s":"\\\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["})");   // escapes do not end it
+    EXPECT_EQ(client.recvJson()["code"], "NOT_STARTED");
+    std::string wide = "[";
+    for (int i = 0; i < 5000; ++i) wide += "{},";
+    client.sendText(wide + "{}]");   // shallow, but more values than any message holds
+    EXPECT_EQ(client.recvJson()["code"], "PARSE_ERROR");
+    client.start({{"replacements", {{{"id", "r1"}, {"from", "a"}, {"to", "b"}}}}});
+}
+
 TEST_F(StreamingSessionTest, NumberOutOfRangeAfterStartKeepsTheSession) {
     auto client = connect(startServer());
     client.start();

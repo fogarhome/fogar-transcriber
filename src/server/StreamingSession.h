@@ -164,9 +164,36 @@ private:
         return true;
     }
 
+    // Deeper or wider than any valid message ("start" nests 3 levels and holds about a
+    // thousand values). Checked before parsing: 1 MB of "[[[[..." or "[{},{},..." would
+    // otherwise build hundreds of thousands of values, without a token.
+    static constexpr int MAX_JSON_DEPTH = 16;
+    static constexpr int MAX_JSON_VALUES = 4096;
+    static bool tooDeep(const std::string& message) {
+        int depth = 0, values = 0;
+        bool in_string = false, escaped = false;
+        for (char c : message) {
+            if (in_string) {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') in_string = false;
+            } else if (c == '"') {
+                in_string = true;
+            } else if (c == '[' || c == '{') {
+                if (++depth > MAX_JSON_DEPTH || ++values > MAX_JSON_VALUES) return true;
+            } else if (c == ',') {
+                if (++values > MAX_JSON_VALUES) return true;
+            } else if (c == ']' || c == '}') {
+                --depth;
+            }
+        }
+        return false;
+    }
+
     void handleJsonMessage(const std::string& message) {
         json msg;
         try {
+            if (tooDeep(message)) throw json::parse_error::create(101, 0, "nesting too deep", nullptr);
             msg = json::parse(message);
         } catch (json::exception& e) {   // parse_error, and out_of_range for a number too large
             if (tooManyErrorsBeforeStart()) return;
