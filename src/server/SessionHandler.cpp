@@ -79,13 +79,18 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
     // is in, it counts against the pre-auth limits like any unauthenticated client.
     guard.releasePreauth();
 
-    SendFn send = [&](http::response<http::string_body> res) { http::write(stream, res); };
+    // The response gets a deadline of its own: a client that does not read must not hold
+    // this thread and its connection slot (SO_SNDTIMEO does not work with Asio, #68).
+    SendFn send = [&](http::response<http::string_body> res) {
+        HandshakeWatchdog write_deadline(fd, responseWriteTimeoutSec(config.handshake_timeout_sec, res.body().size()));
+        http::write(stream, res);
+    };
     if (!router.dispatch(req, send, config, auth_manager)) {
         http::response<http::string_body> res{http::status::not_found, req.version()};
         res.set(http::field::content_type, "application/json");
         res.body() = R"({"error":{"message":"Not found","type":"not_found"}})";
         res.prepare_payload();
-        http::write(stream, res);
+        send(std::move(res));
     }
 }
 

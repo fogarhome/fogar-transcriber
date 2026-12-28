@@ -182,7 +182,7 @@ docker compose up -d --build
 | `--max-sessions-per-token N` | `64` | WebSocket sessions per token (all sessions when auth is off) |
 | `--max-queued-audio-sec N` | `120` | Audio waiting for the GPU, all sessions; beyond it audio is dropped |
 | `--session-timeout-sec N` | `30` | Idle session timeout |
-| `--handshake-timeout-sec N` | `10` | Seconds to complete the TLS / HTTP-upgrade handshake before the socket is closed |
+| `--handshake-timeout-sec N` | `10` | Seconds to complete the TLS / HTTP-upgrade handshake (and to read a plain HTTP request whole) before the socket is closed. An HTTP response gets the same, plus 1 s per 256 KiB, to be written |
 | `--auth-timeout-sec N` | `10` | Seconds after the WebSocket upgrade to send a valid `start` (0 = off) |
 | `--max-session-sec N` | `1800` | Maximum audio in one utterance, before `commit` (0 = unlimited) |
 | `--shutdown-timeout-sec N` | `10` | Graceful shutdown wait |

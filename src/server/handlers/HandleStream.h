@@ -25,6 +25,7 @@
 #include "log/Log.h"
 #include "server/AuthManager.h"
 #include "server/ConnectionGuard.h"
+#include "server/HandshakeWatchdog.h"
 #include "server/ServerConfig.h"
 #include "server/SessionOptions.h"
 #include "server/SocketUtil.h"
@@ -173,9 +174,15 @@ bool waitReadable(NativeHandle fd, std::chrono::milliseconds wait, Stop stop) {
 /// client still sends, so the kernel does not answer it with a reset that would make
 /// the client lose the response (it may still be uploading).
 template <class Stream, class NativeHandle>
-void replyAndClose(Stream& stream, NativeHandle fd, http::response<http::string_body> res) {
+void replyAndClose(Stream& stream, NativeHandle fd, http::response<http::string_body> res, int write_timeout_sec) {
     boost::system::error_code ec;
-    http::write(stream, res, ec);
+    try {
+        // A client that does not read must not hold the session (SO_SNDTIMEO does not work with Asio).
+        HandshakeWatchdog write_deadline(fd, responseWriteTimeoutSec(write_timeout_sec, res.body().size()));
+        http::write(stream, res, ec);
+    } catch (const std::exception&) {   // no thread for the deadline: do not write without one
+        return;
+    }
     if (ec) return;
     ::shutdown(fd, SHUT_WR);
     // Raw, non-blocking reads that discard: a TLS read could block forever on half a
@@ -199,7 +206,9 @@ void handle(Stream& stream, boost::beast::flat_buffer& buffer, http::request_par
             NativeHandle fd) {
     const auto& req = header.get();
     const unsigned ver = req.version();
-    auto reply = [&](http::response<http::string_body> res) { replyAndClose(stream, fd, std::move(res)); };
+    auto reply = [&](http::response<http::string_body> res) {
+        replyAndClose(stream, fd, std::move(res), cfg.handshake_timeout_sec);
+    };
 
     // ── Who, may they start a session now, and is the request well formed? ─
     const std::string token = AuthManager::bearerToken(std::string(req[http::field::authorization]));

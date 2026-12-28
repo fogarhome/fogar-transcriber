@@ -10,6 +10,7 @@
 #include "server/AuthManager.h"
 #include "server/ServerConfig.h"
 #include <chrono>
+#include <future>
 #include <thread>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -425,6 +426,47 @@ TEST(SessionHandler, NoThreadForTheHandshakeDeadlineDropsTheConnection) {
     if (!threadLimitApplies()) GTEST_SKIP() << "RLIMIT_NPROC does not apply to this user";
     GTEST_FLAG_SET(death_test_style, "threadsafe");   // the child runs this test alone
     EXPECT_EXIT(serveWithoutThreads(), ::testing::ExitedWithCode(0), "");
+}
+
+// A response is written under a deadline too: a client that sends a request and then
+// never reads cannot hold the thread and the connection slot for ever.
+TEST(SessionHandler, ResponseToAClientThatNeverReadsIsCut) {
+    net::io_context ioc;
+    tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+    ServerConfig config;
+    config.handshake_timeout_sec = 1;
+    HttpRouter router;
+    router.add(http::verb::get, "/big",
+        [](const http::request<http::string_body>& req, SendFn send, const ServerConfig&,
+           const std::shared_ptr<AuthManager>&) {
+            http::response<http::string_body> res{http::status::ok, req.version()};
+            res.body() = std::string(256 << 10, 'x');   // far more than the socket buffers: deadline 1 + 1 s
+            res.prepare_payload();
+            send(res);
+        });
+    auto limiter = std::make_shared<ConnectionLimiter>(8, 2, 8);
+    ASSERT_TRUE(limiter->tryAcquireConnection("127.0.0.1"));
+    auto auth_manager = std::make_shared<AuthManager>("");
+
+    tcp::socket client(ioc);
+    client.open(tcp::v4());
+    client.set_option(net::socket_base::receive_buffer_size(4096));
+    client.connect(acceptor.local_endpoint());
+    std::promise<void> returned;
+    auto done = returned.get_future();
+    std::thread server_thread([&]() {
+        tcp::socket socket(ioc);
+        acceptor.accept(socket);
+        socket.set_option(net::socket_base::send_buffer_size(4096));
+        SessionHandler::handleSession(std::move(socket), limiter, "127.0.0.1", config, auth_manager, nullptr, router);
+        returned.set_value();
+    });
+    net::write(client, net::buffer(std::string("GET /big HTTP/1.1\r\nHost: x\r\n\r\n")));
+    const bool cut = done.wait_for(std::chrono::seconds(6)) == std::future_status::ready;
+    boost::system::error_code ec;
+    client.close(ec);   // unblocks the server if it was not cut
+    server_thread.join();
+    EXPECT_TRUE(cut) << "the server waited for ever on a client that does not read";
 }
 
 // A client may reset the connection between the TCP handshake and the moment the server
