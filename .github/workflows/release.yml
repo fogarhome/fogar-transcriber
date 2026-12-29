@@ -20,3 +20,6 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    with:
+      # Empty: the bot commits nothing back to main (the version is the git tag).
+      commit-assets: ""

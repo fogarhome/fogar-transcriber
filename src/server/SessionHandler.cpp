@@ -1,4 +1,6 @@
 #include "server/SessionHandler.h"
+#include <cstdint>
+#include <limits>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
@@ -29,7 +31,9 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
     http::request_parser<http::empty_body> header;
     // Each route enforces its own body limit below; Beast's default (1 MiB, checked
     // against Content-Length while parsing the header) would drop larger uploads.
-    header.body_limit(boost::none);
+    // A number, not boost::none: with Boost 1.74 (the image's) "none" compares below any
+    // Content-Length, 0 included, so every such request failed here.
+    header.body_limit(std::numeric_limits<std::uint64_t>::max());
     http::read_header(stream, buffer, header);
 
     if (websocket::is_upgrade(header.get())) {
@@ -53,8 +57,6 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
         return;
     }
 
-    guard.releasePreauth();   // a plain HTTP request is not a pending session
-
     // Every other route takes a small body, read whole. Only the opt-in OpenAI-style
     // endpoint takes an upload; otherwise no unauthenticated client makes us buffer 25 MB.
     const size_t limit = config.enable_http_api         ? config.max_upload_bytes
@@ -73,14 +75,22 @@ void serve(Stream& stream, int fd, HandshakeWatchdog& handshake_watchdog, Connec
     // The whole request is in hand: the handler's own work is not a client trickling
     // bytes, so the deadline ends here and not before the body (#81).
     handshake_watchdog.disarm();
+    // Only now is it a plain HTTP request and not a pending connection: until the body
+    // is in, it counts against the pre-auth limits like any unauthenticated client.
+    guard.releasePreauth();
 
-    SendFn send = [&](http::response<http::string_body> res) { http::write(stream, res); };
+    // The response gets a deadline of its own: a client that does not read must not hold
+    // this thread and its connection slot (SO_SNDTIMEO does not work with Asio, #68).
+    SendFn send = [&](http::response<http::string_body> res) {
+        HandshakeWatchdog write_deadline(fd, responseWriteTimeoutSec(config.handshake_timeout_sec, res.body().size()));
+        http::write(stream, res);
+    };
     if (!router.dispatch(req, send, config, auth_manager)) {
         http::response<http::string_body> res{http::status::not_found, req.version()};
         res.set(http::field::content_type, "application/json");
         res.body() = R"({"error":{"message":"Not found","type":"not_found"}})";
         res.prepare_payload();
-        http::write(stream, res);
+        send(std::move(res));
     }
 }
 
@@ -105,19 +115,34 @@ void handleSession(tcp::socket socket,
     // before any std::move below — it's the same OS-level fd regardless of
     // which C++ wrapper currently owns it.
     const int fd = socket.native_handle();
-    HandshakeWatchdog handshake_watchdog(fd, config.handshake_timeout_sec);
 
     try {
+        // Declared before the watchdog so it is destroyed (closing the fd) after it: a
+        // late shutdown must never hit a number already given to another connection.
+        std::optional<ssl::stream<tcp::socket>> ssl_stream;
+        // Inside the try: without a thread for the deadline (e.g. a thread limit) the
+        // connection is dropped; an exception out of this thread would end the process.
+        HandshakeWatchdog handshake_watchdog(fd, config.handshake_timeout_sec);
         if (ssl_ctx) {
-            ssl::stream<tcp::socket> ssl_stream(std::move(socket), *ssl_ctx);
-            ssl_stream.handshake(ssl::stream_base::server);
-            serve(ssl_stream, fd, handshake_watchdog, guard, config, auth_manager, router, usage_store);
+            ssl_stream.emplace(std::move(socket), *ssl_ctx);
+            ssl_stream->handshake(ssl::stream_base::server);
+            serve(*ssl_stream, fd, handshake_watchdog, guard, config, auth_manager, router, usage_store);
         } else {
             serve(socket, fd, handshake_watchdog, guard, config, auth_manager, router, usage_store);
         }
     } catch (std::exception& e) {
         Log::error("Session exception from " + client_ip + ": " + e.what());
     }
+}
+
+std::optional<std::string> peerAddress(tcp::socket& socket) {
+    boost::system::error_code ec;
+    const auto peer = socket.remote_endpoint(ec);
+    if (ec) {
+        socket.close(ec);
+        return std::nullopt;
+    }
+    return peer.address().to_string();
 }
 
 } // namespace SessionHandler

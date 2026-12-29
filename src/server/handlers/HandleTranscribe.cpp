@@ -19,6 +19,9 @@
 #include <ctime>
 #include <random>
 #include <chrono>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
 
 using json = nlohmann::json;
 namespace http = boost::beast::http;
@@ -43,7 +46,15 @@ http::response<http::string_body> makeError(http::status status,
                                              const std::string& type,
                                              unsigned version) {
     json err = {{"error", {{"message", message}, {"type", type}}}};
-    return makeJson(status, err.dump(), version);
+    return makeJson(status, err.dump(-1, ' ', false, json::error_handler_t::replace), version);
+}
+
+bool isWhisperLanguage(const std::string& lang) {
+    if (lang.empty() || lang == "auto") return true;
+    for (int i = 0; i <= whisper_lang_max_id(); ++i) {
+        if (lang == whisper_lang_str(i) || lang == whisper_lang_str_full(i)) return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -121,12 +132,25 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
     }
     static const std::unordered_set<std::string> kSupportedFormats{"json", "text", "verbose_json"};
     if (!kSupportedFormats.count(response_format)) {
-        send(makeError(http::status::bad_request,
-                       "response_format '" + response_format + "' is not supported. "
-                       "Supported values: json, text, verbose_json",
+        send(makeError(http::status::bad_request,   // never echoed: it is the client's text
+                       "response_format is not supported. Supported values: json, text, verbose_json",
                        "invalid_request_error", ver));
         return;
     }
+    // ── 3c. language: checked before the (costly) decode ──────────────────────
+    std::string language = "auto";
+    if (parts.count("language")) {
+        language.assign(parts.at("language").data.begin(),
+                        parts.at("language").data.end());
+    }
+
+    // What whisper_lang_id() accepts (code or full name; empty or "auto" detect it),
+    // checked without calling it: it logs an unknown value, and client text stays out of logs.
+    if (!isWhisperLanguage(language)) {
+        send(makeError(http::status::bad_request, "Unknown language", "invalid_request_error", ver));
+        return;
+    }
+
     // ── 4. Decode audio ───────────────────────────────────────────────────────
     std::vector<float> pcm;
     try {
@@ -150,12 +174,6 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
 
     // ── 4c. Request fields needed on every path, including the VAD no-speech
     //        short-circuit below (verbose_json reports them regardless). ─────
-    std::string language = "auto";
-    if (parts.count("language")) {
-        language.assign(parts.at("language").data.begin(),
-                        parts.at("language").data.end());
-    }
-
     std::string task = "transcribe";
     if (parts.count("task")) {
         task.assign(parts.at("task").data.begin(),
@@ -166,18 +184,19 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
     // later determines there's no speech to decode at all.
     std::optional<float> temperature_override;
     if (parts.count("temperature")) {
+        std::optional<float> val;
         try {
-            std::string t(parts.at("temperature").data.begin(),
-                          parts.at("temperature").data.end());
-            float val = std::stof(t);
-            if (val < 0.0f || val > 1.0f) {
-                send(makeError(http::status::bad_request,
-                               "temperature must be between 0.0 and 1.0",
-                               "invalid_request_error", ver));
-                return;
-            }
-            temperature_override = val;
-        } catch (...) { /* ignore invalid value, use default */ }
+            val = std::stof(std::string(parts.at("temperature").data.begin(), parts.at("temperature").data.end()));
+        } catch (const std::out_of_range&) {
+            val = std::numeric_limits<float>::infinity();   // beyond a float: out of range below
+        } catch (...) { /* non-numeric: ignored, the default applies */ }
+        if (val && (!std::isfinite(*val) || *val < 0.0f || *val > 1.0f)) {   // NaN fails every comparison
+            send(makeError(http::status::bad_request,
+                           "temperature must be between 0.0 and 1.0",
+                           "invalid_request_error", ver));
+            return;
+        }
+        temperature_override = val;
     }
 
     InferenceStats::instance().addReceived(pcm.size());
@@ -352,7 +371,7 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
     }
 
     if (response_format == "json") {
-        send(makeJson(http::status::ok, json{{"text", text}}.dump(), ver));
+        send(makeJson(http::status::ok, json{{"text", text}}.dump(-1, ' ', false, json::error_handler_t::replace), ver));
         return;
     }
 
@@ -390,5 +409,6 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
         {"text",       text},
         {"segments",   segs}
     };
-    send(makeJson(http::status::ok, vj.dump(), ver));
+    // Whisper can split a UTF-8 character, and language/task are echoed: replace, never throw.
+    send(makeJson(http::status::ok, vj.dump(-1, ' ', false, json::error_handler_t::replace), ver));
 }

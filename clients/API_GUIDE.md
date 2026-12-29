@@ -122,7 +122,7 @@ Limits:
 - A valid `start` must arrive within **10 s** of connecting (`AUTH_TIMEOUT_SEC`).
 - A connection with no message at all for **30 s** (`SESSION_TIMEOUT_SEC`) is closed.
 - One utterance may hold at most **30 min** of audio (`MAX_SESSION_SEC`, default 1800 s): beyond that the server sends `UTTERANCE_TOO_LONG` and closes. `commit` resets the count.
-- A frame smaller than 4 bytes, or whose size is not a multiple of 4, is ignored.
+- An empty frame is ignored. A frame whose size is not a multiple of 4 is dropped, and the utterance ends with `complete: false` and `reason: "invalid_audio"`.
 
 **Back-pressure.** Closed chunks wait in a decode queue. When it holds more than **40 s** of audio, new incoming audio is dropped and the server sends `flow_control` with `action: "pause"` and `warning` messages with `code: "buffer_full"`. Once the queue is below **20 s**, the next audio frame the client sends is accepted and the server sends `flow_control` with `action: "resume"`. The utterance that lost audio ends with `complete: false` and `reason: "buffer_full"`. The queue counts only chunks waiting for the GPU, not the chunk being decoded or the one still open. A client that stays near real time never gets there.
 
@@ -246,9 +246,10 @@ With a session `vocabulary` of `["Kubernetes"]`, a word Whisper was unsure of an
 | `endpointing` | `true` | Endpointing fired (`start.endpointing`) |
 | `silence_timeout` | `true` | 60 s without speech (`MAX_SILENCE_SEC`) |
 | `gpu_timeout` | `false` | A chunk got no inference slot within the wait limit and was dropped |
-| `decode_error` | `false` | Whisper failed on a chunk |
+| `decode_error` | `false` | Whisper failed on a chunk, or an audio frame could not be processed (`AUDIO_ERROR`) |
 | `buffer_full` | `false` | Audio was dropped by back-pressure (see `flow_control`) |
 | `queue_full` | `false` | Audio was dropped because the server's decode queue, all sessions together, was full |
+| `invalid_audio` | `false` | A frame (or, in `POST /v1/audio/stream`, the end of the body) was not whole float32 samples and was dropped |
 
 **Optional punctuation (off by default).** If the operator sets `PUNCTUATION_PORT`, a long final in Spanish that came out almost without marks (30 words or more, fewer than 5 % of them with a mark) gets punctuation and capitals in `text` from a small local model. Words, spaces and line breaks never change, `raw_text` keeps what Whisper wrote, `edits` does not mention it, and `literal` mode skips it. If that service is slow or down, `text` is the rules' output and the `final` arrives at most 1.7 s later.
 

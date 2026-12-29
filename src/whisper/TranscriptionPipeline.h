@@ -35,7 +35,7 @@
  *   optional refiner), so it may differ from the segments, which are never rewritten. complete:false with
  *   reason "gpu_timeout" (a chunk got no inference slot in time),
  *   "decode_error" (Whisper failed on a chunk) or the reason the caller gave
- *   to markAudioLost ("buffer_full", "queue_full") when audio was lost.
+ *   to markAudioLost ("buffer_full", "queue_full", "invalid_audio") when audio was lost.
  *
  * With uncertain_threshold > 0 the final also lists the words Whisper was unsure of (`uncertain`,
  * offsets in the final's text). It only marks: text, segments and partials are the same with it off.
