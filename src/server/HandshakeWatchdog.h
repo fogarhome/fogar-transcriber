@@ -1,7 +1,11 @@
 #pragma once
 #include "server/SocketUtil.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -18,6 +22,13 @@
 // per-connection background thread that force-shuts the socket down if
 // disarm() isn't called before the deadline. Safe to disarm() multiple
 // times, including after it has already fired.
+// Deadline for writing a response of `bytes`: the handshake's, plus one second per
+// 256 KiB so a large legitimate answer (a data export) still reaches a slow client.
+inline int responseWriteTimeoutSec(int handshake_timeout_sec, size_t bytes) {
+    const int64_t total = int64_t{handshake_timeout_sec} + static_cast<int64_t>(std::min<size_t>(bytes / (256 * 1024), 86400));
+    return static_cast<int>(std::min<int64_t>(total, std::numeric_limits<int>::max()));
+}
+
 class HandshakeWatchdog {
 public:
     template <class NativeHandle>

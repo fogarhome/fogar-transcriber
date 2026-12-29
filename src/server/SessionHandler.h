@@ -2,6 +2,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>
 #include <memory>
+#include <optional>
 #include <string>
 #include "server/HttpRouter.h"
 
@@ -29,4 +30,9 @@ namespace SessionHandler {
                        std::shared_ptr<boost::asio::ssl::context> ssl_ctx,
                        const HttpRouter& router,
                        const std::shared_ptr<UsageStore>& usage_store = nullptr);
+
+    // The IP of an accepted socket's peer, or nothing (and the socket closed) if the
+    // peer is already gone: a client may reset the connection before it is served.
+    // Never throws.
+    std::optional<std::string> peerAddress(boost::asio::ip::tcp::socket& socket);
 }

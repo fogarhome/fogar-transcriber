@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "server/AuthManager.h"
 #include "server/ServerConfig.h"
+#include "server/TlsConfig.h"
 
 // Removing the external auth API must leave the two remaining modes unchanged:
 // no token = auth disabled (any token accepted), static token = exact match only.
@@ -86,4 +87,12 @@ TEST(AuthManagerTest, BearerTokenIsWhatFollowsTheSchemeAndNothingElse) {
     for (const char* other : {"", "Bearer", "bearer abc", "Basic abc", "Token Bearer abc", " Bearer abc"}) {
         EXPECT_EQ(AuthManager::bearerToken(other), "") << other;
     }
+}
+
+// Half a TLS setup refuses to start instead of serving plain ws:// (the operator meant TLS).
+TEST(TlsConfig, OnlyCertOrOnlyKeyIsAnError) {
+    EXPECT_EQ(tlsConfigError("", ""), "");
+    EXPECT_NE(tlsConfigError("server.crt", ""), "");
+    EXPECT_NE(tlsConfigError("", "server.key"), "");
+    EXPECT_EQ(tlsConfigError("server.crt", "server.key"), "");
 }

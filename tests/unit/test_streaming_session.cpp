@@ -495,6 +495,53 @@ TEST_F(StreamingSessionTest, ParseErrorNeverEchoesTheInput) {
     EXPECT_EQ(logs.find("zq9w"), std::string::npos) << logs;
 }
 
+// Every JSON error is a PARSE_ERROR that keeps the session, never an exception that ends
+// it; and the client's bytes never reach the logs (a number too large for a double is a
+// parse error too, with a different exception type).
+TEST_F(StreamingSessionTest, NumberOutOfRangeIsAParseErrorAndNeverLogged) {
+    auto port = startServer(true);
+    const std::string digits(3000, '7');
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    std::vector<std::string> codes;
+    {
+        auto client = connect(port);
+        for (const std::string& raw : {std::string("1e500"), "1" + digits, R"({"type":"start","x":1)" + digits + "}"}) {
+            client.sendText(raw);
+            codes.push_back(client.recvJson().value("code", ""));
+        }
+    }
+    std::string logs = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_EQ(codes, std::vector<std::string>(3, "PARSE_ERROR"));
+    EXPECT_EQ(logs.find(digits.substr(0, 40)), std::string::npos) << "the log repeats the client's digits";
+    EXPECT_EQ(logs.find("1e500"), std::string::npos);
+}
+
+// Nesting deeper than any valid message is refused before it is built in memory.
+TEST_F(StreamingSessionTest, NestingDeeperThanAnyMessageIsAParseError) {
+    auto client = connect(startServer());
+    client.sendText(std::string(100, '[') + std::string(100, ']'));
+    EXPECT_EQ(client.recvJson()["code"], "PARSE_ERROR");
+    client.sendText(R"({"type":"x","s":"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["})");   // inside a string: fine
+    EXPECT_EQ(client.recvJson()["code"], "NOT_STARTED");
+    client.sendText(R"({"type":"x","s":"\\\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["})");   // escapes do not end it
+    EXPECT_EQ(client.recvJson()["code"], "NOT_STARTED");
+    std::string wide = "[";
+    for (int i = 0; i < 5000; ++i) wide += "{},";
+    client.sendText(wide + "{}]");   // shallow, but more values than any message holds
+    EXPECT_EQ(client.recvJson()["code"], "PARSE_ERROR");
+    client.start({{"replacements", {{{"id", "r1"}, {"from", "a"}, {"to", "b"}}}}});
+}
+
+TEST_F(StreamingSessionTest, NumberOutOfRangeAfterStartKeepsTheSession) {
+    auto client = connect(startServer());
+    client.start();
+    client.sendText(R"({"type":"commit","n":1e500})");
+    EXPECT_EQ(client.recvJson()["code"], "PARSE_ERROR");
+    client.sendJson({{"type", "commit"}});
+    EXPECT_EQ(client.recvJson()["type"], "final");
+}
+
 // `type` is client-controlled: it must never reach the logs, and a non-string
 // `type` is an INVALID_MESSAGE, not a dead session.
 TEST_F(StreamingSessionTest, MessageTypeNeverLoggedAndNonStringTypeRejected) {
@@ -722,6 +769,25 @@ TEST_F(StreamingSessionTest, ReadingNeverWaitsForInferenceAndBusyIsReported) {
     EXPECT_EQ(status.front()["state"], "busy");
     EXPECT_EQ(status.back()["state"], "ok");
     EXPECT_EQ(msgs.back()["complete"], true);
+}
+
+// A frame that is not whole float32 samples cannot be used: it is dropped, and the
+// utterance says so (complete:false), never a final that looks whole.
+TEST_F(StreamingSessionTest, AFrameNotMadeOfWholeSamplesMakesTheFinalIncomplete) {
+    auto client = connect(startServer());
+    client.start({{"partials", false}});
+    client.sendBinary({});   // an empty frame loses nothing
+    client.sendJson({{"type", "commit"}});
+    EXPECT_EQ(client.recvUntilFinals(1).back()["complete"], true);
+    std::vector<unsigned char> frame = toBytes(silence(1.0));
+    frame.resize(frame.size() + 2);   // 2 bytes over: not a multiple of 4
+    client.sendBinary(frame);
+    client.sendJson({{"type", "commit"}});
+    auto f = client.recvUntilFinals(1).back();
+    EXPECT_EQ(f["complete"], false) << f.dump();
+    EXPECT_EQ(f["reason"], "invalid_audio") << f.dump();
+    client.sendJson({{"type", "commit"}});   // the next utterance starts whole again
+    EXPECT_EQ(client.recvUntilFinals(1).back()["complete"], true);
 }
 
 TEST_F(StreamingSessionTest, NoGpuInTimeGivesAnIncompleteFinal) {

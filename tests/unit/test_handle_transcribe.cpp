@@ -682,3 +682,86 @@ TEST_F(HandleTranscribeTest, HttpTemperatureIncUsesHttpOnlyConfigField) {
 
     EXPECT_EQ(res.result(), http::status::ok);
 }
+
+// ── Field checks that need no Whisper model (they answer before any inference) ──
+
+namespace {
+
+std::string multipart(const std::vector<std::pair<std::string, std::string>>& fields) {
+    std::string body;
+    for (const auto& [name, value] : fields) {
+        body += "--bnd\r\nContent-Disposition: form-data; name=\"" + name + "\"";
+        if (name == "file") body += "; filename=\"audio.wav\"\r\nContent-Type: audio/wav";
+        body += "\r\n\r\n" + value + "\r\n";
+    }
+    return body + "--bnd--\r\n";
+}
+
+http::response<http::string_body> transcribe(const std::vector<std::pair<std::string, std::string>>& fields,
+                                             const ServerConfig& config) {
+    http::request<http::string_body> req{http::verb::post, "/v1/audio/transcriptions", 11};
+    req.set(http::field::content_type, "multipart/form-data; boundary=bnd");
+    req.body() = multipart(fields);
+    req.prepare_payload();
+    http::response<http::string_body> res;
+    HandleTranscribe::handle(req, [&](http::response<http::string_body> r) { res = std::move(r); },
+                             config, std::make_shared<AuthManager>(""));
+    return res;
+}
+
+std::string silentWav() {
+    auto wav = makeSilentWav(0.5f);
+    return std::string(wav.begin(), wav.end());
+}
+
+ServerConfig noModelConfig() {
+    ServerConfig config;
+    config.model_path = "/nonexistent/model.bin";   // reaching inference would be a 500
+    return config;
+}
+
+}  // namespace
+
+TEST(HandleTranscribeFields, TemperatureMustBeANumberInRange) {
+    for (const std::string t : {"nan", "NaN", "-nan", "inf", "-inf", "1e50"}) {
+        auto res = transcribe({{"file", silentWav()}, {"model", "whisper-1"}, {"temperature", t}}, noModelConfig());
+        EXPECT_EQ(res.result(), http::status::bad_request) << t;
+        EXPECT_NE(res.body().find("temperature must be"), std::string::npos) << res.body();
+    }
+}
+
+TEST(HandleTranscribeFields, UnknownLanguageIs400WithoutEchoingIt) {
+    for (const std::string lang : {"zq", "zqzq-long", "\xff\xfe"}) {
+        auto res = transcribe({{"file", silentWav()}, {"model", "whisper-1"}, {"language", lang}}, noModelConfig());
+        EXPECT_EQ(res.result(), http::status::bad_request) << lang;
+        EXPECT_NE(res.body().find("Unknown language"), std::string::npos) << res.body();
+        EXPECT_EQ(res.body().find(lang), std::string::npos) << res.body();
+    }
+}
+
+TEST(HandleTranscribeFields, WhatWhisperAcceptsIsStillAccepted) {
+    for (const std::string lang : {"es", "english", "auto", ""}) {
+        auto res = transcribe({{"file", silentWav()}, {"model", "whisper-1"}, {"language", lang}}, noModelConfig());
+        EXPECT_EQ(res.body().find("Unknown language"), std::string::npos) << "'" << lang << "': " << res.body();
+    }
+}
+
+TEST(HandleTranscribeFields, UnsupportedResponseFormatIsNotEchoed) {
+    const std::string format = "zq" + std::string(4096, 'x');
+    auto res = transcribe({{"file", silentWav()}, {"model", "whisper-1"}, {"response_format", format}}, noModelConfig());
+    EXPECT_EQ(res.result(), http::status::bad_request);
+    EXPECT_EQ(res.body().find("zqxxxx"), std::string::npos);
+    EXPECT_LT(res.body().size(), 512u);
+}
+
+// Invalid UTF-8 in an echoed field must still give an answer, never an exception that
+// closes the connection without one.
+TEST(HandleTranscribeFields, InvalidUtf8InAnEchoedFieldStillAnswers) {
+    if (!std::filesystem::exists(VAD_MODEL_PATH)) GTEST_SKIP() << "VAD model not found";
+    ServerConfig config = noModelConfig();
+    config.vad_model_path = VAD_MODEL_PATH;   // silence: answered without inference
+    http::response<http::string_body> res;
+    EXPECT_NO_THROW(res = transcribe({{"file", silentWav()}, {"model", "whisper-1"},
+                                      {"response_format", "verbose_json"}, {"task", "\xff"}}, config));
+    EXPECT_EQ(res.result(), http::status::ok);
+}

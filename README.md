@@ -163,7 +163,7 @@ docker compose up -d --build
 | `--bind ADDR` | `127.0.0.1` | Bind address. Non-loopback needs `--auth-token` or `--allow-no-auth` |
 | `--port N` | `9001` | TCP port |
 | `--cert FILE` | — | TLS certificate (enables WSS) |
-| `--key FILE` | — | TLS private key |
+| `--key FILE` | — | TLS private key. Set both or neither: with only one the server refuses to start |
 | `--auth-token TOKEN` | — | Static token (32+ characters) — constant-time comparison. Empty = auth disabled |
 | `--allow-no-auth` | off | Allow an empty token on a non-loopback bind |
 | `--enable-http-api` | off | Serve `POST /v1/audio/transcriptions` and `POST /v1/audio/stream` |
@@ -182,7 +182,7 @@ docker compose up -d --build
 | `--max-sessions-per-token N` | `64` | WebSocket sessions per token (all sessions when auth is off) |
 | `--max-queued-audio-sec N` | `120` | Audio waiting for the GPU, all sessions; beyond it audio is dropped |
 | `--session-timeout-sec N` | `30` | Idle session timeout |
-| `--handshake-timeout-sec N` | `10` | Seconds to complete the TLS / HTTP-upgrade handshake before the socket is closed |
+| `--handshake-timeout-sec N` | `10` | Seconds to complete the TLS / HTTP-upgrade handshake (and to read a plain HTTP request whole) before the socket is closed. An HTTP response gets the same, plus 1 s per 256 KiB, to be written |
 | `--auth-timeout-sec N` | `10` | Seconds after the WebSocket upgrade to send a valid `start` (0 = off) |
 | `--max-session-sec N` | `1800` | Maximum audio in one utterance, before `commit` (0 = unlimited) |
 | `--shutdown-timeout-sec N` | `10` | Graceful shutdown wait |
@@ -222,7 +222,7 @@ Limits follow the credential, not the IP: the usual client is one gateway proces
 | GPU | `MAX_QUEUED_AUDIO_SEC` / `--max-queued-audio-sec` | `120` | Audio waiting to be decoded, all sessions together. When full, a new `start` gets `QUEUE_FULL` and the connection closes; incoming audio is dropped and the utterance ends with `reason: "queue_full"` |
 | GPU | `MAX_CONCURRENT_INFERENCE` / `--max-concurrent-inference` | `4` | Whisper decodes running at the same time |
 
-`/metrics` reports `transcription_active_connections`, `transcription_active_sessions`, `transcription_queue_audio_seconds` and `transcription_rejected_total{reason}` (`connections`, `preauth`, `preauth_per_ip`, `sessions_per_credential`, `queue_full` for rejected starts, and `queue_full_audio` / `buffer_full_audio` once per utterance that lost audio). The limits must be positive; the server refuses to start otherwise. A WebSocket upgrade is always a session, whatever its path.
+`/metrics` reports `transcription_active_connections`, `transcription_active_sessions`, `transcription_queue_audio_seconds` and `transcription_rejected_total{reason}` (`connections`, `preauth`, `preauth_per_ip`, `sessions_per_credential`, `queue_full` for rejected starts, and `queue_full_audio` / `buffer_full_audio` / `invalid_audio` once per utterance that lost audio). The limits must be positive; the server refuses to start otherwise. A WebSocket upgrade is always a session, whatever its path.
 
 `TRUSTED_PROXY_HOSTS` / `TRUSTED_PROXY_REFRESH_SEC` were removed: the token identifies the gateway, so it needs no IP exemption. The server logs a warning and ignores them if they are set; the `--trusted-proxy-*` flags are rejected.
 
@@ -290,7 +290,7 @@ ws.send(float_samples.tobytes())
 | `ready` | Session started (includes `protocol`, `session_id`, `config`) |
 | `segment` | A confirmed chunk (`utterance`, `index`, `text`, `start_ms`, `end_ms`, relative to the start of the utterance). Never changes |
 | `partial` | Provisional guess for the open chunk only (`utterance`, `text`), at most about once per second. The next `partial` or `segment` replaces it |
-| `final` | End of an utterance (`utterance`, `text` = concatenation of its segments, `complete`, optional `reason`). `reason` is absent for a client `commit`; otherwise `endpointing` or `silence_timeout` (`complete: true`), `gpu_timeout`, `decode_error`, `buffer_full` or `queue_full` (`complete: false`, audio was lost). A commit with no new audio gives an empty final |
+| `final` | End of an utterance (`utterance`, `text` = concatenation of its segments, `complete`, optional `reason`). `reason` is absent for a client `commit`; otherwise `endpointing` or `silence_timeout` (`complete: true`), `gpu_timeout`, `decode_error`, `buffer_full`, `queue_full` or `invalid_audio` (`complete: false`, audio was lost). A commit with no new audio gives an empty final |
 | `status` | `state: "busy"` (with `reason: "gpu_saturated"`) when this session's chunks are waiting for an inference slot; `state: "ok"` once one frees up |
 | `warning` | Non-fatal issue. `code: "buffer_full"` when the decode queue is saturated — sent every 10 dropped chunks while it stays saturated (field `dropped_chunks`, resets to 0 each time the queue drains and a new saturation episode starts) |
 | `flow_control` | `action: "pause"` when more than 20s of audio waits to be decoded and the server starts dropping incoming audio; `action: "resume"` with the first audio frame accepted once it drains below 10s. Informational — the server keeps dropping audio while over the limit regardless of whether the client honors this signal |
@@ -365,9 +365,9 @@ Form fields:
 |---|---|---|
 | `file` | yes | Audio in any container/codec FFmpeg/libav can decode |
 | `model` | yes | Required for OpenAI compatibility; the value is ignored — the server always uses the model loaded with `--model` |
-| `language` | no | ISO 639-1 code; default `auto` |
+| `language` | no | ISO 639-1 code or Whisper's full name (`english`); empty or `auto` detects it (default); anything else → 400 |
 | `prompt` | no | Decoder initial prompt; falls back to `--whisper-initial-prompt` |
-| `temperature` | no | `0.0`–`1.0`; out of range → 400; a non-numeric value is ignored. Default `--whisper-temperature`; the fallback increment is `--whisper-temperature-inc-http` |
+| `temperature` | no | `0.0`–`1.0`; out of range or `nan` → 400; a non-numeric value is ignored. Default `--whisper-temperature`; the fallback increment is `--whisper-temperature-inc-http` |
 | `task` | no | `transcribe` (default) or `translate` (any other value behaves as `transcribe`) |
 | `response_format` | no | `json` (default) → `{"text": ...}`; `text` → `text/plain`; `verbose_json` → `id`, `created_at`, `task`, `language`, `duration`, `text` and `segments` (each with `start`, `end`, `text`, `no_speech_prob`); any other value → 400 |
 

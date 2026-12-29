@@ -109,8 +109,9 @@ public:
             } else {
                 Log::info("Session ended [" + std::to_string(se.code().value()) + "]: " + se.code().message(), session_id_);
             }
-        } catch (std::exception const& e) {
-            Log::error(std::string("Unexpected exception: ") + e.what(), session_id_);
+        } catch (std::exception const&) {
+            // Fixed text: an unexpected exception's message may carry the client's bytes.
+            Log::error("Unexpected exception, session closed", session_id_);
         }
         stopWatchdog();
         releasePipeline();
@@ -163,14 +164,41 @@ private:
         return true;
     }
 
+    // Deeper or wider than any valid message ("start" nests 3 levels and holds about a
+    // thousand values). Checked before parsing: 1 MB of "[[[[..." or "[{},{},..." would
+    // otherwise build hundreds of thousands of values, without a token.
+    static constexpr int MAX_JSON_DEPTH = 16;
+    static constexpr int MAX_JSON_VALUES = 4096;
+    static bool tooDeep(const std::string& message) {
+        int depth = 0, values = 0;
+        bool in_string = false, escaped = false;
+        for (char c : message) {
+            if (in_string) {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') in_string = false;
+            } else if (c == '"') {
+                in_string = true;
+            } else if (c == '[' || c == '{') {
+                if (++depth > MAX_JSON_DEPTH || ++values > MAX_JSON_VALUES) return true;
+            } else if (c == ',') {
+                if (++values > MAX_JSON_VALUES) return true;
+            } else if (c == ']' || c == '}') {
+                --depth;
+            }
+        }
+        return false;
+    }
+
     void handleJsonMessage(const std::string& message) {
         json msg;
         try {
+            if (tooDeep(message)) throw json::parse_error::create(101, 0, "nesting too deep", nullptr);
             msg = json::parse(message);
-        } catch (json::parse_error& e) {
+        } catch (json::exception& e) {   // parse_error, and out_of_range for a number too large
             if (tooManyErrorsBeforeStart()) return;
-            // e.what() echoes the bytes it last read (possibly a token): log only id and position.
-            Log::warn("JSON parse error (id=" + std::to_string(e.id) + ", byte=" + std::to_string(e.byte) + ")", session_id_);
+            // e.what() echoes the client's bytes (possibly a token): log only the error id.
+            Log::warn("JSON parse error (id=" + std::to_string(e.id) + ")", session_id_);
             sendError("Invalid JSON", "PARSE_ERROR");
             return;
         }
@@ -452,8 +480,11 @@ private:
             sendError("Session not started. Send 'start' first.", "NOT_STARTED");
             return;
         }
-        if (size < sizeof(float) || size % sizeof(float) != 0) {
+        if (size == 0) return;   // nothing sent, nothing lost
+        if (size % sizeof(float) != 0) {
             Log::warn("Binary frame not aligned to float32 (" + std::to_string(size) + " bytes), ignoring", session_id_);
+            // The final must not look whole; one count per utterance, like the other losses.
+            if (pipeline_->markAudioLost("invalid_audio")) InferenceStats::instance().addRejected("invalid_audio");
             return;
         }
 
@@ -527,6 +558,7 @@ private:
             pipeline_->feed(pcm.data(), pcm.size());
         } catch (std::exception& e) {
             Log::error(std::string("Audio processing failed: ") + e.what(), session_id_);
+            pipeline_->markAudioLost("decode_error");   // that audio is not in the final
             sendError("Audio processing failed", "AUDIO_ERROR");
         }
     }
