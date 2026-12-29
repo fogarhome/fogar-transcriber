@@ -188,7 +188,7 @@ docker compose up -d --build
 | `--shutdown-timeout-sec N` | `10` | Graceful shutdown wait |
 | `--whisper-beam-size N` | `1` | Beam size (1 = greedy, fastest) |
 | `--whisper-threads N` | `4` | CPU threads per inference |
-| `--max-concurrent-inference N` | `4` | Max simultaneous Whisper decodes |
+| `--max-concurrent-inference N` | `2` | Max simultaneous Whisper decodes |
 | `--model-cache-ttl N` | `300` | Seconds to keep model loaded after last session (-1 = forever) |
 | `--whisper-initial-prompt TEXT` | — | Decoder initial prompt for vocabulary guidance |
 | `--whisper-style-prompt TEXT` | — | Short example of the written style, used only in sessions with a `vocabulary` (`WHISPER_STYLE_PROMPT`) |
@@ -220,7 +220,7 @@ Limits follow the credential, not the IP: the usual client is one gateway proces
 | Before authentication | `MAX_CONNECTIONS_PER_IP` / `--max-connections-per-ip` | `32` | Connections per IP that have not sent a valid `start` yet (they also get `AUTH_TIMEOUT_SEC`, 10 s); the default fits a gateway reconnecting all its sessions at once. Unauthenticated connections from all IPs together take at most half of `MAX_CONNECTIONS`. Plain HTTP requests (`/health`, `/ready`, `/metrics`) give their slot back as soon as the request is read |
 | After authentication | `MAX_SESSIONS_PER_TOKEN` / `--max-sessions-per-token` | `64` | WebSocket sessions per token. With auth off, everyone who reaches the port shares these 64. Beyond it: `TOO_MANY_SESSIONS` and the connection closes. Per-user quotas are the gateway's job |
 | GPU | `MAX_QUEUED_AUDIO_SEC` / `--max-queued-audio-sec` | `120` | Audio waiting to be decoded, all sessions together. When full, a new `start` gets `QUEUE_FULL` and the connection closes; incoming audio is dropped and the utterance ends with `reason: "queue_full"` |
-| GPU | `MAX_CONCURRENT_INFERENCE` / `--max-concurrent-inference` | `4` | Whisper decodes running at the same time |
+| GPU | `MAX_CONCURRENT_INFERENCE` / `--max-concurrent-inference` | `2` | Whisper decodes running at the same time (1-64), and so VRAM: each slot keeps one whisper state, created on first use and kept until the model unloads (large-v3-turbo: ~236 MiB, ~357 MiB after a beam-search decode), however many sessions are open. With the ~1.2 GB model on a 3 GB GPU, 2 slots peak at about the model plus 2 grown states, ~1.9 GB (4 would peak near 2.6 GB). Measured on a GTX 1060: with 4 decodes at once each takes 2-2.4 s instead of 0.9-1.1 s, and with 4 people dictating at once the final p50 goes from 3.2 s to 1.5 s with 2 slots |
 
 `/metrics` reports `transcription_active_connections`, `transcription_active_sessions`, `transcription_queue_audio_seconds` and `transcription_rejected_total{reason}` (`connections`, `preauth`, `preauth_per_ip`, `sessions_per_credential`, `queue_full` for rejected starts, and `queue_full_audio` / `buffer_full_audio` / `invalid_audio` once per utterance that lost audio). The limits must be positive; the server refuses to start otherwise. A WebSocket upgrade is always a session, whatever its path.
 
@@ -340,7 +340,7 @@ The same port serves both WebSocket and HTTP (see [Secure defaults](#secure-defa
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Returns `{"status": "ok"}` — always 200 if the process is alive |
-| `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503) based on inference capacity |
+| `GET /ready` | Returns `{"status": "ready"}` (200) or `{"status": "busy"}` (503). `busy` only when the global queue of audio waiting for the GPU is at `MAX_QUEUED_AUDIO_SEC` (the same condition under which a new session `start` is refused with `QUEUE_FULL`); all inference slots taken with the queue below the limit is still `ready`. fogar-gateway polls it |
 | `GET /metrics` | Prometheus text format — active inferences, connections, model load state. On by default; `ENABLE_METRICS=false` turns it off |
 | `POST /v1/vocabulary/candidates` | Vocabulary and replacement candidates from a user's corrections (text only, no GPU, stateless). Off unless `ENABLE_VOCABULARY_API=true`; see `clients/API_GUIDE.md` |
 | `GET /v1/data/{subject}`, `DELETE /v1/data/{subject}` | Export or erase the texts stored with a user's consent, for the gateway only (Bearer token required). Exist only with `USAGE_DATA_DIR`; see `clients/API_GUIDE.md` |
@@ -387,6 +387,7 @@ Notes:
 - `ChunkDecoder` (`WhisperChunkDecoder`): one `whisper_full_with_state()` call per chunk
 - `ModelCache`: singleton with reference counting and TTL unload
 - `InferenceLimiter`: semaphore with blocking `acquire()` and non-blocking `try_acquire()`
+- `WhisperStatePool`: the model's whisper states, one per inference slot; each decode borrows one while it holds a slot, so no session owns a state
 - `VadGate`: Silero VAD silence gating for the HTTP path (`POST /v1/audio/transcriptions`)
 
 **Tier 2 — WebSocket / HTTP server** (`src/server/`)

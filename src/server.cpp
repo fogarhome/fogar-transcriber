@@ -434,6 +434,10 @@ int main(int argc, char* argv[]) {
                        "must be 1-100000, and MAX_QUEUED_AUDIO_SEC a number of seconds above 0");
             return 1;
         }
+        if (auto err = maxConcurrentInferenceError(config.max_concurrent_inference); !err.empty()) {
+            Log::error(err);
+            return 1;
+        }
         if (!(config.uncertain_p_threshold >= 0.0f && config.uncertain_p_threshold <= 1.0f)) {
             Log::error("Invalid UNCERTAIN_P_THRESHOLD: must be 0 (off) to 1");
             return 1;
@@ -498,7 +502,8 @@ int main(int argc, char* argv[]) {
         }
 
         // Configure the model cache and inference limiter
-        ModelCache::instance().configure(config.model_cache_ttl);
+        // One whisper state per inference slot: every decode holds a slot while it borrows a state.
+        ModelCache::instance().configure(config.model_cache_ttl, config.max_concurrent_inference);
         InferenceLimiter::instance().setMaxConcurrency(config.max_concurrent_inference);
 
         std::shared_ptr<ssl::context> ssl_ctx;

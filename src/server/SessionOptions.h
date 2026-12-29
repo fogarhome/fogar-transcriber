@@ -17,6 +17,7 @@
 #include "text/TextRules.h"
 #include "whisper/ChunkDecoder.h"
 #include "whisper/SpeechSegmenter.h"
+#include "whisper/StatePool.h"
 #include "whisper/TranscriptionPipeline.h"
 
 class UsageStore;
@@ -152,14 +153,16 @@ inline nlohmann::json uncertainJson(const std::vector<text::UncertainWord>& word
 }
 
 /// The pipeline for one session: Silero segmenter, Whisper decoder with the server's
-/// parameters plus the client's prompt. `ctx` is the shared model (ModelCache).
-inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& cfg, whisper_context* ctx,
+/// parameters plus the client's prompt. `pool` holds the shared model's states (ModelCache):
+/// the session owns none, each decode borrows one.
+inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& cfg, WhisperStatePool& pool,
                                                            const SessionOptions& opts,
                                                            TranscriptionPipeline::Callbacks callbacks,
                                                            int max_silence_ms,
                                                            std::chrono::milliseconds chunk_slot_timeout,
                                                            int* vocabulary_used = nullptr) {
     if (cfg.vad_model_path.empty()) throw std::runtime_error("no VAD model configured (--vad-model)");
+    whisper_context* ctx = pool.ctx();
 
     // Counted with the model's own tokenizer: whisper.cpp keeps only the last 224
     // prompt tokens and drops the start silently.
@@ -196,5 +199,5 @@ inline std::unique_ptr<TranscriptionPipeline> makePipeline(const ServerConfig& c
     return std::make_unique<TranscriptionPipeline>(
         std::make_unique<SpeechSegmenter>(std::make_unique<SileroFrameVad>(cfg.vad_model_path, cfg.whisper_threads),
                                           segmenterConfig(cfg, opts, max_silence_ms)),
-        std::make_unique<WhisperChunkDecoder>(ctx, dp), pc, std::move(callbacks));
+        std::make_unique<WhisperChunkDecoder>(pool, dp), pc, std::move(callbacks));
 }

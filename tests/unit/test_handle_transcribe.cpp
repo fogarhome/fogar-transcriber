@@ -342,6 +342,30 @@ static std::vector<uint8_t> makePaddedJfkWav(float pad_sec) {
     return out;
 }
 
+// Requests borrow a state from the model's pool and give it back: the second request decodes on
+// the state the first one used (no_context=false here) and gets the very same text.
+TEST_F(HandleTranscribeTest, ConsecutiveRequestsShareAPooledStateAndGetTheSameText) {
+    auto body = makeMultipartBodyWithFormat("bnd", makePaddedJfkWav(0.0f), "text", "en");
+    auto once = [&] {
+        http::request<http::string_body> req{http::verb::post, "/v1/audio/transcriptions", 11};
+        req.set(http::field::content_type, "multipart/form-data; boundary=bnd");
+        req.body() = body;
+        req.prepare_payload();
+        http::response<http::string_body> res;
+        HandleTranscribe::handle(req, [&](http::response<http::string_body> r) { res = std::move(r); },
+                                 config, no_auth);
+        EXPECT_EQ(res.result(), http::status::ok);
+        return res.body();
+    };
+    const std::string first = once();
+    EXPECT_NE(first.find("country"), std::string::npos) << first;
+    EXPECT_EQ(once(), first);
+
+    ModelCache::Guard model(config.model_path);
+    EXPECT_EQ(model.pool().created(), 1);    // one state served both requests
+    EXPECT_EQ(model.pool().borrowed(), 0);   // and went back to the pool
+}
+
 TEST_F(HandleTranscribeTest, TemperatureOutOfRangeUpperReturnsBadRequest) {
     auto body = makeMultipartBodyWithExtraField("bnd", makeSilentWav(0.5f), "temperature", "1.5");
 

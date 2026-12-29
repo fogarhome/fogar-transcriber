@@ -49,6 +49,7 @@ void TranscriptionPipeline::stop() {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
         queue_.clear();          // the client is gone: queued audio is not worth the GPU
+        has_jobs_.store(false, std::memory_order_release);
         InferenceStats::instance().addQueued(-static_cast<int64_t>(queued_samples_));
         queued_samples_ = 0;
     }
@@ -113,7 +114,10 @@ void TranscriptionPipeline::enqueue(std::vector<SpeechSegmenter::Event> events, 
         job.utterance = feeding_utterance_++;
         queue_.push_back(std::move(job));
     }
-    if (!queue_.empty()) cv_.notify_one();
+    if (!queue_.empty()) {
+        has_jobs_.store(true, std::memory_order_release);   // a partial in flight is stale now
+        cv_.notify_one();
+    }
 }
 
 void TranscriptionPipeline::workerLoop() {
@@ -122,6 +126,7 @@ void TranscriptionPipeline::workerLoop() {
         if (!queue_.empty()) {
             Job job = std::move(queue_.front());
             queue_.pop_front();
+            has_jobs_.store(!queue_.empty(), std::memory_order_release);
             if (!job.is_end) {
                 queued_samples_ -= job.chunk.samples.size();
                 InferenceStats::instance().addQueued(-static_cast<int64_t>(job.chunk.samples.size()));
@@ -148,13 +153,22 @@ bool TranscriptionPipeline::stopping() {
 }
 
 void TranscriptionPipeline::decodeChunk(const Job& job) {
+    // Confirmed text goes first: while this chunk waits or decodes, no partial of any
+    // session starts, and one in flight aborts.
+    std::optional<InferenceLimiter::ConfirmedDecode> confirmed;
+    confirmed.emplace();
     // Chunks never skip their turn: wait for a slot, in short slices so stop() is not held up.
     std::optional<InferenceLimiter::TryGuard> slot;
     slot.emplace();
     bool acquired = slot->acquired();
     if (!acquired) {
         slot.reset();
-        if (!busy_) safeCall("onBusy", cb_.onBusy, true);
+        if (!busy_) {
+            // onBusy may block on a socket write: partials elsewhere need not wait for it.
+            confirmed.reset();
+            safeCall("onBusy", cb_.onBusy, true);
+            confirmed.emplace();
+        }
         busy_ = true;
         const auto deadline = std::chrono::steady_clock::now() + cfg_.chunk_slot_timeout;
         while (!acquired && !stopping() && std::chrono::steady_clock::now() < deadline) {
@@ -180,13 +194,14 @@ void TranscriptionPipeline::decodeChunk(const Job& job) {
 
     std::string text;
     try {
-        text = decoder_->decode(job.chunk.samples, promptFor(), false);
+        text = decoder_->decode(job.chunk.samples, promptFor(), false, {});   // never aborted
     } catch (const std::exception& e) {
         decode_error_ = true;
         Log::error(std::string("Chunk decode failed: ") + e.what());
         return;
     }
     slot.reset();  // free the GPU before the callback, which may block on the socket
+    confirmed.reset();
 
     if (blank(text)) return;
     if (isHallucination(text, job.chunk.samples.size()) || text.find(text::kVocabularyPrefix) != std::string::npos) {
@@ -251,35 +266,48 @@ void TranscriptionPipeline::finish(const Job& job) {
     safeCall("onFinal", cb_.onFinal, f);
 }
 
+bool TranscriptionPipeline::partialIsStale() const {
+    return has_jobs_.load(std::memory_order_acquire) || stopping_.load(std::memory_order_acquire) ||
+           InferenceLimiter::instance().confirmedPending() > 0;
+}
+
+// Only a partial that ran to the end uses up partial_interval. One refused (a chunk of some
+// session goes first, or no slot to spare) or aborted (stale) tries again on the worker's next
+// turn (~100 ms), so it starts as soon as the GPU is free again.
 void TranscriptionPipeline::maybePartial(std::unique_lock<std::mutex>& lock) {
     const auto now = std::chrono::steady_clock::now();
     const std::vector<float>& open = segmenter_->openChunk();
     if (segmenter_->openChunkSpeechMs() == 0 || open.size() == open_samples_at_last_partial_ ||
-        now - last_partial_ < cfg_.partial_interval) {
+        now - last_partial_ < cfg_.partial_interval || InferenceLimiter::instance().confirmedPending() > 0) {
         return;
     }
+    // Never wait for a partial, and never take the last free slot: another session's chunk
+    // may need it. Taken before copying the audio, so a refusal costs nothing.
+    std::optional<InferenceLimiter::TryGuard> slot;
+    slot.emplace();
+    if (!slot->acquired() || !InferenceLimiter::instance().hasCapacity() || partialIsStale()) return;
     std::vector<float> audio = open;   // at most max_chunk_ms of audio
     const int utterance = feeding_utterance_;
-    open_samples_at_last_partial_ = open.size();
-    last_partial_ = now;
     lock.unlock();
 
+    // The decode aborts as soon as the guess is stale (checked lock-free: feed() holds
+    // mutex_ while it runs the VAD).
     std::string text;
-    {
-        // Never wait for a partial, and never take the last free slot: another
-        // session's chunk may need it.
-        InferenceLimiter::TryGuard slot;
-        if (slot.acquired() && InferenceLimiter::instance().hasCapacity()) {
-            try {
-                text = decoder_->decode(audio, promptFor(), true);
-            } catch (const std::exception& e) {
-                Log::warn(std::string("Partial decode failed: ") + e.what());
-            }
-        }
+    try {
+        text = decoder_->decode(audio, promptFor(), true, [this] { return partialIsStale(); });
+    } catch (const std::exception& e) {
+        Log::warn(std::string("Partial decode failed: ") + e.what());
     }
+    const bool overtaken = partialIsStale();   // aborted, or stale by the time it finished
+    slot.reset();
 
     lock.lock();
-    // A chunk or an end arrived meanwhile: this guess is already stale.
+    if (!overtaken) {
+        open_samples_at_last_partial_ = audio.size();
+        last_partial_ = now;
+    }
+    // A chunk or an end arrived meanwhile: this guess is already stale (an aborted decode
+    // returns "" and ends here too).
     if (!queue_.empty() || stopping_ || blank(text) || isHallucination(text, audio.size()) ||
         text.find(text::kVocabularyPrefix) != std::string::npos) {
         return;

@@ -262,12 +262,19 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
             return;
         }
 
-        whisper_state* state = whisper_init_state(ctx);
-        if (!state) {
+        // A state from the model's pool, held with the slot for the decode and for reading its
+        // results, given back when `lease` goes out of scope. It comes with no text context from
+        // earlier decodes (no_context=false below would otherwise pick up another request's text).
+        std::optional<WhisperStatePool::Lease> lease;
+        try {
+            lease.emplace(model_guard->pool().borrow());
+        } catch (const std::exception& e) {
+            Log::error(std::string("HandleTranscribe: ") + e.what());
             send(makeError(http::status::internal_server_error,
                            "Failed to initialize whisper state", "server_error", ver));
             return;
         }
+        whisper_state* state = lease->state();
 
         whisper_full_params params = (config.whisper_beam_size > 1)
             ? whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH)
@@ -309,7 +316,9 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
                 std::chrono::steady_clock::now() - t_start).count());
 
         if (rc != 0) {
-            whisper_free_state(state);
+            // -7: whisper_full_with_state() already freed the state (it could not grow the KV
+            // cache for more decoders): the pool must forget it, not hand it out again.
+            if (rc == -7) lease->markFreed();
             Log::error("HandleTranscribe: whisper returned " + std::to_string(rc));
             send(makeError(http::status::internal_server_error,
                            "Whisper inference failed", "server_error", ver));
@@ -338,8 +347,6 @@ void HandleTranscribe::handle(const http::request<http::string_body>& req,
             }
             text += seg;
         }
-
-        whisper_free_state(state);
     }
 
     Log::info("HandleTranscribe: decoded " + std::to_string(pcm.size()) +
