@@ -1,4 +1,4 @@
 # Installed with --no-deps: these three are all the service needs.
-numpy==2.5.5
+numpy==2.6.0
 onnxruntime==1.32.0
 tokenizers==0.23.3
